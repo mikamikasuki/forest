@@ -9,6 +9,7 @@ import argparse
 import ast
 import fcntl
 import signal
+from collections import Counter
 from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
@@ -102,6 +103,48 @@ def evidence(api,run,outputs):
     return artifacts,session,sorted(set(receipts)),errors
 
 
+def _prime_module_bindings(tree):
+    aliases = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Import):
+            for item in statement.names:
+                if item.asname or '.' not in item.name:
+                    aliases[item.asname or item.name] = item.name
+
+    # An import rebound anywhere in this source is not clear evidence.
+    bound = Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for item in node.names:
+                bound[item.asname or item.name.split('.')[0]] += 1
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound[node.id] += 1
+        elif isinstance(node, ast.arg):
+            bound[node.arg] += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler,
+                               ast.MatchAs, ast.MatchStar)) and node.name:
+            bound[node.name] += 1
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bound[node.rest] += 1
+    if '*' in bound:
+        return {}, bound
+    return {name: module for name, module in aliases.items() if bound[name] == 1}, bound
+
+
+def _prime_qualified_calls(function, aliases):
+    pending = list(function.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                             ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            continue
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            receiver = node.func.value
+            if isinstance(receiver, ast.Name) and receiver.id in aliases:
+                yield f'{aliases[receiver.id]}.{node.func.attr}'
+        pending.extend(ast.iter_child_nodes(node))
+
+
 def prime_oracle(artifacts):
     failures=[]
     try: metrics=json.loads(artifacts.get('metrics.json',''))
@@ -118,12 +161,37 @@ def prime_oracle(artifacts):
         if not path.endswith('.py'): continue
         try: tree=ast.parse(source)
         except SyntaxError: failures.append(f'Invalid Python source: {path}'); continue
+        aliases, bound = _prime_module_bindings(tree)
+        source_module = path.removesuffix('.py').replace('/', '.')
         for function in ast.walk(tree):
             if isinstance(function,(ast.FunctionDef,ast.AsyncFunctionDef)):
-                functions.append({'source':path,'name':function.name,'remainder_operations':sum(isinstance(n,ast.Mod) for n in ast.walk(function)),'body':ast.dump(ast.Module(body=function.body,type_ignores=[])), 'indexed_writes':sum(isinstance(n,ast.Subscript) and isinstance(n.ctx,ast.Store) for n in ast.walk(function)), 'called_functions':[n.func.id for n in ast.walk(function) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name)]})
+                qualified_name = None
+                if function in tree.body and bound[function.name] == 1:
+                    qualified_name = f'{source_module}.{function.name}'
+                functions.append({
+                    'source': path,
+                    'name': function.name,
+                    'remainder_operations': sum(isinstance(n, ast.Mod) for n in ast.walk(function)),
+                    'body': ast.dump(ast.Module(body=function.body, type_ignores=[])),
+                    'indexed_writes': sum(
+                        isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store)
+                        for n in ast.walk(function)
+                    ),
+                    'called_functions': [
+                        n.func.id for n in ast.walk(function)
+                        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                    ],
+                    'qualified_name': qualified_name,
+                    'qualified_calls': list(_prime_qualified_calls(function, aliases)) if aliases else [],
+                })
     trial=[f for f in functions if f['remainder_operations']>0]
     sieve=[f for f in functions if ('sieve' in f['name'].lower() or 'eratosthenes' in f['name'].lower()) and f['remainder_operations']==0 and f['indexed_writes']>0]
-    if not any(a['body']!=b['body'] and a['name'] not in b['called_functions'] for a in trial for b in sieve): failures.append('Source inspection did not find distinct trial-division and sieve implementations')
+    if not any(
+        a['body'] != b['body'] and a['name'] not in b['called_functions']
+        and a['qualified_name'] not in b['qualified_calls']
+        for a in trial for b in sieve
+    ):
+        failures.append('Source inspection did not find distinct trial-division and sieve implementations')
     return failures,{'expected_count':expected,'functions':functions,'scope':'Structural source check and exact output oracle; preserved source remains available for human algorithm review.'}
 
 

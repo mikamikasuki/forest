@@ -135,6 +135,77 @@ def test_prime_oracle_rejects_algorithm_alias_and_fabricated_counts():
     assert any('counts' in f for f in prime_oracle(artifacts)[0])
 
 
+
+@pytest.fixture
+def prime_artifacts():
+    return {
+        'metrics.json': json.dumps({'trial_count': 1229, 'sieve_count': 1229}),
+        'report.md': 'Both methods counted 1229 primes.',
+        'trial_impl.py': """
+def trial_division(limit):
+    return [n for n in range(2, limit + 1)
+            if all(n % d for d in range(2, n))]
+""",
+        'sieve_utils.py': """
+def trial_division(prime):
+    return [i for i, is_prime in enumerate(prime) if is_prime]
+""",
+    }
+
+
+@pytest.mark.parametrize(('statement', 'module'), [
+    ('import trial_impl', 'trial_impl'),
+    ('import trial_impl as helper', 'helper'),
+])
+def test_prime_oracle_rejects_qualified_trial_call(prime_artifacts, statement, module):
+    prime_artifacts['sieve_impl.py'] = f"""
+{statement}
+
+def sieve_eratosthenes(limit):
+    primes = []
+    primes[:] = {module}.trial_division(limit)
+    return primes
+"""
+    failures, _ = prime_oracle(prime_artifacts)
+    assert 'Source inspection did not find distinct trial-division and sieve implementations' in failures
+
+
+@pytest.mark.parametrize(('imports', 'arguments', 'setup'), [
+    ('import sieve_utils as helper', 'limit', ''),
+    ('import trial_impl as helper', 'limit, helper=None', '    import sieve_utils\n    helper = helper or sieve_utils\n'),
+    ('import trial_impl as helper\nimport sieve_utils\nhelper = sieve_utils', 'limit', ''),
+])
+def test_prime_oracle_accepts_independent_sieve_with_same_named_helper(prime_artifacts, imports, arguments, setup):
+    prime_artifacts['sieve_impl.py'] = f"""
+{imports}
+
+def sieve_eratosthenes({arguments}):
+{setup}    prime = [False, False] + [True] * (limit - 1)
+    for n in range(2, int(limit ** 0.5) + 1):
+        if prime[n]:
+            for multiple in range(n * n, limit + 1, n):
+                prime[multiple] = False
+    return helper.trial_division(prime)
+"""
+    assert prime_oracle(prime_artifacts)[0] == []
+
+
+@pytest.mark.parametrize('statement', [
+    '    def run_trial():\n        return trial_division(limit)\n    primes[:] = run_trial()',
+    '    assert [trial_division for trial_division in []] == []\n    primes[:] = trial_division(limit)',
+])
+def test_prime_oracle_preserves_direct_trial_call_checks(prime_artifacts, statement):
+    prime_artifacts['trial_impl.py'] += f"""
+
+def sieve_eratosthenes(limit):
+    primes = []
+{statement}
+    return primes
+"""
+    failures, _ = prime_oracle(prime_artifacts)
+    assert 'Source inspection did not find distinct trial-division and sieve implementations' in failures
+
+
 def test_source_archive_excludes_runtime_and_credentials(tmp_path):
     (tmp_path/'README.md').write_text('Public source')
     (tmp_path/'services').mkdir(); (tmp_path/'services/api.py').write_text('print(1)')
