@@ -56,6 +56,94 @@ def _current_task_timeout(config):
         return task.config.get('timeout')
 
 
+# Docker's log copier splits a line longer than this into partial records.
+# Each record gets its own timestamp, and only the line's last record ends
+# with a newline.
+_LOG_FRAGMENT_BYTES = 16 * 1024
+
+
+def _log_records(stream):
+    """Yield (timestamp, payload) for each record of `docker logs --timestamps`.
+
+    A record is `<timestamp> ` followed by its payload, which ends after a
+    newline or after _LOG_FRAGMENT_BYTES bytes, whichever comes first. Parsing
+    by length rather than searching for timestamps keeps task output that
+    happens to contain a timestamp intact.
+    """
+    while True:
+        stamp, byte = bytearray(), b''
+        while len(stamp) < 64:
+            byte = stream.read(1)
+            if not byte or byte == b' ':
+                break
+            stamp += byte
+            if byte == b'\n':
+                break
+        if not byte and not stamp:
+            return
+        if stamp.endswith(b'\n') or len(stamp) == 64:
+            # Not a timestamp prefix; keep the bytes as text of the record.
+            yield '', bytes(stamp) + (b'' if stamp.endswith(b'\n') else stream.readline())
+            continue
+        yield stamp.decode(errors='replace'), _log_payload(stream)
+
+
+_LOG_STAMP = re.compile(rb'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d) ')
+_REPLACEMENT = '\ufffd'.encode()
+
+
+def _stamp_follows(stream):
+    position = stream.tell()
+    upcoming = stream.read(48)
+    stream.seek(position)
+    return bool(_LOG_STAMP.match(upcoming))
+
+
+def _log_payload(stream):
+    """Read one record's payload: up to its newline, or to the end of a fragment.
+
+    A fragment holds 16 KiB of the task's bytes. The local driver returns them
+    as written. json-file replaces each byte that is not part of a complete
+    UTF-8 character with U+FFFD (three bytes), which happens wherever the
+    16 KiB cut falls inside a character. A fragment therefore ends at
+    16 KiB + 2r bytes, where r is at most the number of U+FFFD read so far,
+    and is followed by the next record's timestamp.
+    """
+    payload = stream.readline(_LOG_FRAGMENT_BYTES)
+    if payload.endswith(b'\n') or len(payload) < _LOG_FRAGMENT_BYTES:
+        return payload
+    replacements = payload.count(_REPLACEMENT)
+    while not _stamp_follows(stream):
+        start = len(payload)
+        more = stream.readline(2)
+        payload += more
+        if len(more) < 2 or more.endswith(b'\n'):
+            return payload  # end of line or of the log
+        # Count U+FFFD that end in the new bytes (each is three bytes long).
+        replacements += payload[start - 2:].count(_REPLACEMENT)
+        if (len(payload) - _LOG_FRAGMENT_BYTES) // 2 > replacements:
+            # Each later possible end needs one more replaced byte, and the
+            # U+FFFD count can never catch up again: one complete line.
+            return payload + stream.readline()
+    return payload
+
+
+def _stamp_key(stamp):
+    """Sort key for Docker RFC 3339 timestamps, whose fractions vary in length."""
+    whole, _, fraction = stamp.partition('.')
+    return whole.rstrip('Z'), fraction.rstrip('Z').ljust(9, '0')
+
+
+def _incomplete_utf8_tail(data):
+    """Return how many bytes at the end of data start an unfinished character."""
+    for back in range(1, min(4, len(data)) + 1):
+        byte = data[-back]
+        if byte & 0xC0 != 0x80:
+            need = 2 if byte & 0xE0 == 0xC0 else 3 if byte & 0xF0 == 0xE0 else 4 if byte & 0xF8 == 0xF0 else 1
+            return back if need > back else 0
+    return 0
+
+
 class ContainerRunner:
     def __init__(self, config=None):
         self.config = config or {}
@@ -194,24 +282,65 @@ class ContainerRunner:
                 spool.seek(0)
                 raise RuntimeError('Container log read failed: ' + spool.read(3000).decode(errors='replace'))
             spool.seek(0)
-            text, size, duplicate = [], 0, 0
-            next_cursor = dict(cursor)
-            for raw in spool:
-                stamp, _, payload = raw.partition(b' ')
-                timestamp = stamp.decode(errors='replace')
-                if timestamp == cursor.get('timestamp'):
-                    duplicate += 1
-                    if duplicate <= cursor.get('same_timestamp_lines', 0):
-                        continue
-                if timestamp == next_cursor.get('timestamp'):
-                    next_cursor['same_timestamp_lines'] = next_cursor.get('same_timestamp_lines', 0) + 1
-                else:
-                    next_cursor = {'timestamp': timestamp, 'same_timestamp_lines': 1}
-                text.append(payload.decode(errors='replace'))
-                size += len(payload)
-                if size >= min(max(int(limit), 1), 1_000_000):
+            bound = min(max(int(limit), 1), 1_000_000)
+            # The cursor names a --since timestamp and how many records of that
+            # output were already read (same_timestamp_lines; for in-order
+            # stamps these are the records sharing that timestamp). A record
+            # longer than the bound is returned in pieces, and partial_bytes
+            # says how much of the last counted record was returned.
+            partial = int(cursor.get('partial_bytes') or 0)
+            skip = int(cursor.get('same_timestamp_lines') or 0)
+            out, size, partial_end = bytearray(), 0, None
+            read_stamps = []  # timestamps of the records counted as read
+            last_part = None  # (bytes this record added to out, its end offset)
+            for timestamp, payload in _log_records(spool):
+                index = len(read_stamps) + 1
+                offset = 0
+                if index < skip or (index == skip and not partial):
+                    read_stamps.append(timestamp)
+                    continue
+                if index == skip:
+                    offset = partial
+                read_stamps.append(timestamp)
+                end = min(len(payload), offset + bound - size)
+                if end < len(payload):
+                    # Split on a UTF-8 character boundary. If the bound is
+                    # smaller than the first character, return that whole
+                    # character (at most 3 extra bytes) rather than corrupt it.
+                    boundary = end
+                    while boundary > offset and payload[boundary] & 0xC0 == 0x80:
+                        boundary -= 1
+                    if boundary == offset:
+                        boundary = end
+                        while boundary < len(payload) and payload[boundary] & 0xC0 == 0x80:
+                            boundary += 1
+                    end = boundary
+                out += payload[offset:end]
+                size += end - offset
+                last_part = (end - offset, end)
+                partial_end = end if end < len(payload) else None
+                if partial_end is not None or size >= bound:
                     break
-        return {'text': ''.join(text), 'cursor': next_cursor}
+        # Docker cuts long lines every 16 KiB without regard to UTF-8, so a
+        # character can span two records. Hold back an unfinished character
+        # at the end for the next read, as long as something else is returned.
+        tail = _incomplete_utf8_tail(out)
+        if tail and last_part and last_part[0] > tail and len(out) > tail:
+            del out[-tail:]
+            partial_end = last_part[1] - tail
+        if not read_stamps:
+            return {'text': '', 'cursor': dict(cursor)}
+        # Fragments of one line keep the line's start time, so stamps can go
+        # backwards when stdout and stderr interleave. `docker logs --since T`
+        # starts at the first record stamped at or after T and then follows
+        # log order, so anchor at the latest stamp read and count from the
+        # first record that reaches it.
+        latest = max(read_stamps, key=_stamp_key)
+        first = next(i for i, stamp in enumerate(read_stamps) if _stamp_key(stamp) >= _stamp_key(latest))
+        next_cursor = {'timestamp': latest, 'same_timestamp_lines': len(read_stamps) - first}
+        if partial_end is not None:
+            next_cursor['partial_bytes'] = partial_end
+        return {'text': out.decode(errors='replace'), 'cursor': next_cursor}
 
     def stop(self, job, grace=5):
         info = self._verified(job)
