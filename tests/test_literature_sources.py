@@ -111,7 +111,8 @@ def test_arxiv_gate_waits_for_a_request_held_by_another_process(monkeypatch, tmp
         "    print('held', flush=True)\n"
         "    time.sleep(0.6)\n"
     )
-    env = {**os.environ, "FOREST_DATA_DIR": str(tmp_path), "PYTHONPATH": str(ROOT)}
+    pythonpath = os.pathsep.join(filter(None, [str(ROOT), os.environ.get("PYTHONPATH")]))
+    env = {**os.environ, "FOREST_DATA_DIR": str(tmp_path), "PYTHONPATH": pythonpath}
     child = subprocess.Popen([sys.executable, "-c", holder], cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
     try:
         assert child.stdout.readline().strip() == "held"
