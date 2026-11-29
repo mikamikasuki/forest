@@ -24,6 +24,7 @@ import {
   PageHeading,
 } from "../ui";
 import { demoLink } from "../DemoGuide";
+import { csvCell } from "../shared/csv";
 
 export function DataPage() {
   const { id } = useParams();
@@ -68,12 +69,11 @@ export function DataPage() {
   );
   const exportCSV = () => {
     const fields = ["run_id", "kind", "status", ...metrics];
-    const cell = (v: any) => `"${String(v ?? "").replaceAll('"', '""')}"`;
     const text = [
-      fields.map(cell).join(","),
+      fields.map(csvCell).join(","),
       ...visible.map((r) =>
         [r.id, r.kind, r.status, ...metrics.map((k) => r.metrics?.[k])]
-          .map(cell)
+          .map(csvCell)
           .join(","),
       ),
     ].join("\n");
