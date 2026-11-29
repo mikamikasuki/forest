@@ -54,6 +54,7 @@ def readiness_inputs(root):
     runs = [
         {'id': 'measure', 'kind': 'experiment', 'output_path': 'runs/measure'},
         {'id': 'analysis', 'kind': 'analysis', 'output_path': 'runs/analysis', 'metrics': stats},
+        {'id': 'replication', 'kind': 'analysis', 'output_path': 'runs/replication', 'metrics': stats},
         {'id': 'review', 'kind': 'agent', 'output_path': 'runs/review', 'config': {'role': 'Submission Reviewer'}},
         {'id': 'compile', 'kind': 'paper_compile', 'output_path': 'runs/compile'},
     ]
@@ -70,7 +71,7 @@ def readiness_inputs(root):
         'studies': [{'id': duty, 'argumentative_duty': duty, 'datasets': scope, 'methods': methods, 'scope_rationale': 'Fixture'}
                     for duty, scope, methods in studies],
         'measured_cells': [{**cell, 'run_id': 'measure', 'raw_path': 'observations.json'} for cell in cells],
-        'analysis_run_ids': ['analysis'], 'reviewer_run_ids': ['review'],
+        'analysis_run_ids': ['analysis', 'replication'], 'reviewer_run_ids': ['review'],
         'statistics': [{'effect': stats['improvement'], 'ci_low': stats['ci_low'], 'ci_high': stats['ci_high'], 'analysis_run_id': 'analysis'}],
         'manuscript': {'compile_run_id': 'compile', 'source_path': 'runs/compile/paper/paper.tex',
                        'pdf_path': 'runs/compile/paper/paper.pdf', 'layout_report': 'runs/compile/paper/layout_preflight.json'},
@@ -110,7 +111,7 @@ Table \ref{tab:comparison} and Figure \ref{fig:analysis} record the comparison.
 
 def review(root, compile_id='compile'):
     save(root / 'runs/review/workspace/submission_review.json',
-         {'verdict': 'ready', 'unresolved_issues': [], 'reviewed_run_ids': ['measure', 'analysis', compile_id],
+         {'verdict': 'ready', 'unresolved_issues': [], 'reviewed_run_ids': ['measure', 'analysis', 'replication', compile_id],
           'evidence': [f'runs/{compile_id}/paper/paper.pdf']})
 
 
