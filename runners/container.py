@@ -194,22 +194,49 @@ class ContainerRunner:
                 spool.seek(0)
                 raise RuntimeError('Container log read failed: ' + spool.read(3000).decode(errors='replace'))
             spool.seek(0)
+            bound = min(max(int(limit), 1), 1_000_000)
+            # A record longer than the bound is returned in pieces. The cursor
+            # then counts the record as read and records how many of its
+            # payload bytes were already returned in partial_bytes.
+            partial = int(cursor.get('partial_bytes') or 0)
             text, size, duplicate = [], 0, 0
             next_cursor = dict(cursor)
             for raw in spool:
                 stamp, _, payload = raw.partition(b' ')
                 timestamp = stamp.decode(errors='replace')
+                offset = 0
                 if timestamp == cursor.get('timestamp'):
                     duplicate += 1
-                    if duplicate <= cursor.get('same_timestamp_lines', 0):
+                    seen = cursor.get('same_timestamp_lines', 0)
+                    if duplicate < seen or (duplicate == seen and not partial):
                         continue
-                if timestamp == next_cursor.get('timestamp'):
-                    next_cursor['same_timestamp_lines'] = next_cursor.get('same_timestamp_lines', 0) + 1
-                else:
-                    next_cursor = {'timestamp': timestamp, 'same_timestamp_lines': 1}
-                text.append(payload.decode(errors='replace'))
-                size += len(payload)
-                if size >= min(max(int(limit), 1), 1_000_000):
+                    if duplicate == seen:
+                        offset = partial
+                if not offset:
+                    if timestamp == next_cursor.get('timestamp'):
+                        next_cursor['same_timestamp_lines'] = next_cursor.get('same_timestamp_lines', 0) + 1
+                    else:
+                        next_cursor = {'timestamp': timestamp, 'same_timestamp_lines': 1}
+                end = min(len(payload), offset + bound - size)
+                if end < len(payload):
+                    # Split on a UTF-8 character boundary. If the bound is
+                    # smaller than the first character, return that whole
+                    # character (at most 3 extra bytes) rather than corrupt it.
+                    boundary = end
+                    while boundary > offset and payload[boundary] & 0xC0 == 0x80:
+                        boundary -= 1
+                    if boundary == offset:
+                        boundary = end
+                        while boundary < len(payload) and payload[boundary] & 0xC0 == 0x80:
+                            boundary += 1
+                    end = boundary
+                text.append(payload[offset:end].decode(errors='replace'))
+                size += end - offset
+                if end < len(payload):
+                    next_cursor['partial_bytes'] = end
+                    break
+                next_cursor.pop('partial_bytes', None)
+                if size >= bound:
                     break
         return {'text': ''.join(text), 'cursor': next_cursor}
 
