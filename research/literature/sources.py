@@ -8,14 +8,23 @@ import os
 from pathlib import Path
 import re
 import socket
+import threading
 import time
+from contextlib import contextmanager
 from urllib.parse import quote, urlencode, urlparse, urlsplit
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 import httpx
 
-_ARXIV_LAST = 0.0
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - exercised by native Windows runtimes.
+    fcntl = None
+    import msvcrt
+
+_ARXIV_INTERVAL = 3.05
+_ARXIV_THREAD_LOCK = threading.Lock()
 MAX_DOWNLOAD = 35 * 1024 * 1024
 
 
@@ -121,12 +130,70 @@ def _crossref(item):
     return record
 
 
+def _lock_gate_file(handle):
+    if fcntl:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        return
+    # msvcrt locks a byte range from the current position. LK_LOCK gives up
+    # after about ten seconds, while a holder may wait out a slow request.
+    while True:
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError:
+            time.sleep(0.05)
+
+
+def _unlock_gate_file(handle):
+    if fcntl:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    else:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def _arxiv_gate():
+    """Serialize arXiv API requests across threads and FOREST processes.
+
+    arXiv allows one request every three seconds over a single connection.
+    The API and each worker task process are separate interpreters, so the
+    gate is a lock file in the shared data directory. It stores the wall-clock
+    time the previous request finished, and a waiting caller sleeps until the
+    interval has passed. A clock that moves backwards waits at most one
+    interval.
+    """
+    from services.api.config import settings
+
+    path = settings.data_dir / ".forest-arxiv-request.lock"
+    with _ARXIV_THREAD_LOCK, path.open("a+b") as handle:
+        _lock_gate_file(handle)
+        try:
+            handle.seek(0)
+            try:
+                last = float(handle.read().decode("ascii").strip("\0 \n") or 0)
+            except ValueError:
+                last = 0.0
+            wait = _ARXIV_INTERVAL - (time.time() - last)
+            time.sleep(min(_ARXIV_INTERVAL, max(0.0, wait)))
+            try:
+                yield
+            finally:
+                # Record the finish time even when the request failed: the
+                # connection attempt still counts against the limit.
+                handle.seek(0)
+                handle.truncate()
+                handle.write(f"{time.time():.6f}".encode("ascii"))
+                handle.flush()
+        finally:
+            _unlock_gate_file(handle)
+
+
 def _arxiv(params):
-    global _ARXIV_LAST
-    time.sleep(max(0, 3.05 - (time.monotonic() - _ARXIV_LAST)))
     # Use RFC3986 spaces rather than form '+' encoding for Atom query syntax.
-    response = _get("https://export.arxiv.org/api/query?" + urlencode(params, quote_via=quote, safe=":"), accept="application/atom+xml")
-    _ARXIV_LAST = time.monotonic()
+    with _arxiv_gate():
+        response = _get("https://export.arxiv.org/api/query?" + urlencode(params, quote_via=quote, safe=":"), accept="application/atom+xml")
     root = ET.fromstring(response.text)
     ns = {"a": "http://www.w3.org/2005/Atom", "x": "http://arxiv.org/schemas/atom"}
     records = []
