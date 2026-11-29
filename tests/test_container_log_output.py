@@ -9,22 +9,32 @@ from runners.container import ContainerRunner
 T1 = "2026-01-01T00:00:01.000000000Z"
 T2 = "2026-01-01T00:00:02.000000000Z"
 T3 = "2026-01-01T00:00:03.000000000Z"
+DOCKER_FRAGMENT_BYTES = 16 * 1024  # Docker's log copier buffer size
+
+
+def _docker_stamp_order(stamp):
+    whole, _, fraction = stamp.partition(".")
+    return whole.rstrip("Z"), fraction.rstrip("Z").ljust(9, "0")
 
 
 def _runner(monkeypatch, records):
     """Return a runner whose `docker logs` replays timestamped records.
 
-    Like Docker, `--since` is inclusive, so records sharing the cursor's
-    timestamp are emitted again and must be skipped by the cursor count.
+    This follows what Docker 29.9 does with the json-file and local drivers:
+    each record is written as `<stamp> <payload>` with no newline added, and
+    `--since T` skips records until the first one stamped at or after T, then
+    returns every later record in log order, whatever its stamp.
     """
     runner = ContainerRunner({})
     runner.docker = "docker"
     monkeypatch.setattr(runner, "_verified", lambda job: {"State": {"Running": True}})
 
     def fake_run(args, stdout=None, stderr=None, timeout=None):
-        since = args[args.index("--since") + 1] if "--since" in args else ""
+        since = args[args.index("--since") + 1] if "--since" in args else None
+        started = since is None
         for stamp, payload in records:
-            if stamp >= since:
+            started = started or _docker_stamp_order(stamp) >= _docker_stamp_order(since)
+            if started:
                 stdout.write(stamp.encode() + b" " + payload)
         return subprocess.CompletedProcess(args, 0)
 
@@ -104,3 +114,129 @@ def test_minimum_limit_still_makes_progress(monkeypatch, limit):
     chunks, _ = _drain(runner, limit=limit)
 
     assert "".join(chunks) == "ab€\n"
+
+
+def _docker_line(stamp, line):
+    """Split one written line into records the way Docker's log copier does."""
+    size = DOCKER_FRAGMENT_BYTES
+    return [(stamp, line[i:i + size]) for i in range(0, len(line), size)]
+
+
+@pytest.mark.parametrize("limit", [1_000_000, 1000, 16384])
+def test_fragment_timestamps_are_not_returned_as_log_text(monkeypatch, limit):
+    line = b"X" * 40000 + b"\n"
+    records = _docker_line(T1, line) + [(T2, b"after\n")]
+    assert len(records) == 4
+    runner = _runner(monkeypatch, records)
+
+    chunks, cursor = _drain(runner, limit=limit)
+
+    assert "".join(chunks).encode() == line + b"after\n"
+    assert all(len(chunk.encode()) <= limit for chunk in chunks)
+    assert cursor == {"timestamp": T2, "same_timestamp_lines": 1}
+
+
+def test_unterminated_last_line_keeps_its_text(monkeypatch):
+    line = b"Y" * 20000
+    runner = _runner(monkeypatch, _docker_line(T1, line))
+
+    chunks, _ = _drain(runner, limit=1_000_000)
+
+    assert "".join(chunks).encode() == line
+
+
+def test_task_text_that_looks_like_a_timestamp_is_kept(monkeypatch):
+    payload = f"{T3} is when the task printed this\n".encode()
+    runner = _runner(monkeypatch, [(T1, payload), (T2, b"X" * 16384), (T2, f"{T3} \n".encode())])
+
+    chunks, _ = _drain(runner, limit=1_000_000)
+
+    assert "".join(chunks).encode() == payload + b"X" * 16384 + f"{T3} \n".encode()
+
+
+@pytest.mark.parametrize("limit", [1_000_000, 16384, 16388, 5000, 97])
+def test_interleaved_stderr_between_fragments_is_read_once(monkeypatch, limit):
+    # stdout writes a 40,000-byte line in two parts; stderr writes "ERR\n" in
+    # between. Docker stamps every stdout fragment with the line's start time
+    # (T1), so the stderr record (T2) sits between records stamped T1.
+    stdout_line = b"A" * 20000 + b"B" * 20000 + b"\n"
+    fragments = _docker_line(T1, stdout_line)
+    records = [fragments[0], (T2, b"ERR\n"), *fragments[1:]]
+    runner = _runner(monkeypatch, records)
+
+    chunks, cursor = _drain(runner, limit=limit)
+
+    expected = fragments[0][1] + b"ERR\n" + b"".join(payload for _, payload in fragments[1:])
+    assert "".join(chunks).encode() == expected
+    records.append((T3, b"later\n"))
+    more, _ = _drain(runner, limit=limit, cursor=cursor)
+    assert "".join(more) == "later\n"
+
+
+@pytest.mark.parametrize("limit", [1_000_000, 16384, 16385, 100])
+def test_character_split_across_fragments_is_returned_whole(monkeypatch, limit):
+    line = b"a" * 16383 + "€".encode() + "汉字".encode() * 3000 + b"\n"
+    records = _docker_line(T1, line)
+    assert records[0][1].endswith(b"\xe2")  # Docker cut inside the euro sign
+    runner = _runner(monkeypatch, records)
+
+    chunks, _ = _drain(runner, limit=limit)
+
+    assert all("\ufffd" not in chunk for chunk in chunks)
+    assert "".join(chunks).encode() == line
+
+
+def test_stamp_order_accounts_for_trimmed_fractions():
+    key = container._stamp_key
+    assert key("2026-01-01T00:00:01.5Z") > key("2026-01-01T00:00:01.33150001Z")
+    assert key("2026-01-01T00:00:01Z") < key("2026-01-01T00:00:01.000000001Z")
+    assert key("2026-01-01T00:00:01Z") == key("2026-01-01T00:00:01.000000000Z")
+
+
+def _go_json_text(raw):
+    """Decode bytes the way Docker's json-file encoder does: U+FFFD per bad byte."""
+    out, i = [], 0
+    while i < len(raw):
+        for width in (1, 2, 3, 4):
+            try:
+                out.append(raw[i:i + width].decode("utf-8"))
+                i += width
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            out.append("\ufffd")
+            i += 1
+    return "".join(out).encode()
+
+
+def _docker_json_line(stamp, line):
+    """Split one written line into json-file records, as `docker logs` returns them."""
+    return [(stamp, _go_json_text(payload)) for _, payload in _docker_line(stamp, line)]
+
+
+@pytest.mark.parametrize("limit", [1_000_000, 16384, 999])
+def test_json_file_fragments_with_replaced_split_characters_stay_aligned(monkeypatch, limit):
+    line = "€".encode() + "汉字".encode() * 10000 + b"\n"
+    fragments = _docker_json_line(T1, line)
+    lengths = [len(payload) for _, payload in fragments]
+    assert lengths[0] != container._LOG_FRAGMENT_BYTES  # Docker replaced split bytes
+    records = [fragments[0], (T2, b"ERR\n"), *fragments[1:], (T3, b"done\n")]
+    runner = _runner(monkeypatch, records)
+
+    chunks, cursor = _drain(runner, limit=limit)
+
+    expected = b"".join(payload for _, payload in records)
+    assert "".join(chunks).encode() == expected
+    assert cursor == {"timestamp": T3, "same_timestamp_lines": 1}
+
+
+def test_json_file_fragments_of_binary_output_stay_aligned(monkeypatch):
+    line = bytes(range(128, 256)) * 300 + b"\n"  # no valid UTF-8 at all
+    fragments = _docker_json_line(T1, line)
+    assert len(fragments[0][1]) == 3 * container._LOG_FRAGMENT_BYTES
+    runner = _runner(monkeypatch, [*fragments, (T2, b"next\n")])
+
+    chunks, _ = _drain(runner, limit=1_000_000)
+
+    assert "".join(chunks).encode() == b"".join(payload for _, payload in fragments) + b"next\n"
