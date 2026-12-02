@@ -57,7 +57,8 @@ def analyze(predictions_path, output_dir, config=None):
     expected_seeds = config.get("seeds", sorted(frame.seed.unique()))
     manifest_path = source_directory / "training.json"
     training_manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else []
-    expected_runs = {(row["dataset"], int(row["seed"])): set(row["fit_seconds"]) for row in training_manifest}
+    manifest_runs = {(row["dataset"], int(row["seed"])): row for row in training_manifest}
+    expected_runs = {key: set(row["fit_seconds"]) for key, row in manifest_runs.items()}
     default_methods = set(config.get("expected_methods", frame.method.unique()))
     observed_grid = set(frame[["dataset", "seed"]].itertuples(index=False, name=None))
     expected_grid = {(dataset, seed) for dataset in expected_datasets for seed in expected_seeds}
@@ -77,11 +78,26 @@ def analyze(predictions_path, output_dir, config=None):
             if reference is not None and not identity.equals(reference):
                 raise ValueError(f"Incomplete observation grid or inconsistent labels for {dataset}/{seed}")
             reference = identity
+        if config.get("protocol_version") == 2:
+            receipt = manifest_runs.get((dataset, int(seed)))
+            expected_n = receipt.get("test_n") if receipt else None
+            if not isinstance(expected_n, int) or isinstance(expected_n, bool):
+                raise ValueError(f"Protocol 2 analysis requires an integer test cardinality receipt for {dataset}/{seed}")
+            if len(reference) != expected_n:
+                raise ValueError(f"Protocol 2 test cardinality for {dataset}/{seed} does not match training receipt: expected {expected_n}, observed {len(reference)}")
     if config.get("protocol_version") == 2:
         for dataset, rows in frame.groupby("dataset"):
-            identity_sets = [set(group.sample_id) for _, group in rows.groupby("seed")]
-            if any(ids != identity_sets[0] for ids in identity_sets[1:]):
-                raise ValueError(f"Protocol 2 requires one unchanged test set across seeds: {dataset}")
+            seeds = sorted(rows.seed.unique())
+            identities = {}
+            for seed, seed_rows in rows.groupby("seed"):
+                identities[int(seed)] = seed_rows[["sample_id", "y_true"]].drop_duplicates().sort_values("sample_id").reset_index(drop=True)
+            reference = identities[int(seeds[0])]
+            for seed in seeds[1:]:
+                identity = identities[int(seed)]
+                if set(identity.sample_id) != set(reference.sample_id):
+                    raise ValueError(f"Protocol 2 requires one unchanged test set across seeds: {dataset}")
+                if not identity.equals(reference):
+                    raise ValueError(f"Protocol 2 requires consistent test labels across seeds: {dataset}")
     per_seed = []
     for (dataset, seed, method), rows in frame.groupby(["dataset", "seed", "method"], sort=True):
         per_seed.append({"dataset": dataset, "seed": int(seed), "method": method, **scores(rows.y_true, rows.probability, int(config.get("ece_bins", 10)))})
