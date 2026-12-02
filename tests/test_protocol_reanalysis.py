@@ -80,3 +80,12 @@ def test_protocol_two_reanalysis_requires_test_cardinality_receipt(tmp_path):
     (path.parent / "training.json").write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="test cardinality receipt"):
         analyze(path, tmp_path / "out")
+
+
+@pytest.mark.parametrize("override", [{"protocol_version": 1}, {"protocol_version": None}, {"protocol_version": "2"}])
+def test_protocol_two_checks_survive_protocol_version_override(tmp_path, override):
+    frame = _predictions()
+    frame = frame[frame.sample_id != 12]
+    with pytest.raises(ValueError, match=r"cardinality .* expected 3, observed 2"):
+        analyze(_run(tmp_path, frame), tmp_path / "out", override)
+    assert not (tmp_path / "out" / "metrics.json").exists()

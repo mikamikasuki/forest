@@ -47,6 +47,7 @@ def analyze(predictions_path, output_dir, config=None):
     source_directory = Path(predictions_path).parent
     stored_config = json.loads((source_directory / "config.json").read_text()) if (source_directory / "config.json").is_file() else {}
     config = {**stored_config, **(config or {})}
+    protocol_two = stored_config.get("protocol_version") == 2 or config.get("protocol_version") == 2
     frame = pd.read_csv(predictions_path, float_precision="round_trip")
     required = {"dataset", "seed", "sample_id", "method", "y_true", "probability"}
     if not required <= set(frame.columns):
@@ -62,7 +63,7 @@ def analyze(predictions_path, output_dir, config=None):
     default_methods = set(config.get("expected_methods", frame.method.unique()))
     observed_grid = set(frame[["dataset", "seed"]].itertuples(index=False, name=None))
     expected_grid = {(dataset, seed) for dataset in expected_datasets for seed in expected_seeds}
-    if stored_config.get("protocol_version") == 2 and not expected_grid <= set(expected_runs):
+    if protocol_two and not expected_grid <= set(expected_runs):
         raise ValueError("Protocol 2 analysis requires a complete training manifest for every configured dataset/seed")
     if observed_grid != expected_grid:
         raise ValueError(f"Incomplete configured dataset/seed grid: missing={sorted(expected_grid-observed_grid)}, unexpected={sorted(observed_grid-expected_grid)}")
@@ -78,14 +79,14 @@ def analyze(predictions_path, output_dir, config=None):
             if reference is not None and not identity.equals(reference):
                 raise ValueError(f"Incomplete observation grid or inconsistent labels for {dataset}/{seed}")
             reference = identity
-        if config.get("protocol_version") == 2:
+        if protocol_two:
             receipt = manifest_runs.get((dataset, int(seed)))
             expected_n = receipt.get("test_n") if receipt else None
             if not isinstance(expected_n, int) or isinstance(expected_n, bool):
                 raise ValueError(f"Protocol 2 analysis requires an integer test cardinality receipt for {dataset}/{seed}")
             if len(reference) != expected_n:
                 raise ValueError(f"Protocol 2 test cardinality for {dataset}/{seed} does not match training receipt: expected {expected_n}, observed {len(reference)}")
-    if config.get("protocol_version") == 2:
+    if protocol_two:
         for dataset, rows in frame.groupby("dataset"):
             seeds = sorted(rows.seed.unique())
             identities = {}
