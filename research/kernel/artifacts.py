@@ -346,6 +346,26 @@ class BranchWorkspace:
         entries.update(_files(self.resolver.branch_path(branch["id"])))
         return entries
 
+    def _reference_path(self, reference, branch_id):
+        try:
+            resolved = self.resolver.resolve(reference, branch_id)
+        except GraphError:
+            return None
+        if not resolved.get("available") or not resolved.get("path"):
+            return None
+        return Path(resolved["path"])
+
+    def _same_entry(self, left, right, left_branch, right_branch):
+        if isinstance(left, dict) and isinstance(right, dict):
+            return left == right
+        if isinstance(left, dict):
+            path = self._reference_path(left, left_branch)
+            return path is not None and not isinstance(right, dict) and path == right
+        if isinstance(right, dict):
+            path = self._reference_path(right, right_branch)
+            return path is not None and path == left
+        return _same(left, right)
+
     def compare(self, left, right):
         left, right = self._branch(left), self._branch(right)
         lf, rf = self._merge_entries(left), self._merge_entries(right)
@@ -354,8 +374,11 @@ class BranchWorkspace:
         rows = []
         for rel in sorted(set(lf) | set(rf) | set(bf)):
             l, r, b = lf.get(rel), rf.get(rel), bf.get(rel)
-            if _same(l, r):
-                status, choice = "identical", "left"
+            if self._same_entry(l, r, left["id"], right["id"]):
+                # A reference and a local file that resolve to the same file
+                # are one entry; keep the reference so the merge preserves it.
+                choice = "right" if isinstance(r, dict) and not isinstance(l, dict) else "left"
+                status = "identical"
             elif base and _same(l, b):
                 status, choice = "right_changed", "right"
             elif base and _same(r, b):

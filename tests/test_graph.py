@@ -343,6 +343,28 @@ def test_merge_requires_a_choice_for_different_references_at_one_destination(tmp
     assert (tmp_path / bindings[0]["source_path"]).read_text() == "right observations"
 
 
+def test_merge_local_file_and_reference_to_it_preserves_reference(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "train.csv").write_text("shared observations")
+    g = apply(graph(), tmp_path, "fork_branch", ["a"], name="Right")["graph"]
+    right = g["branches"][-1]
+    assert not (tmp_path / right["workspace"] / "data" / "train.csv").exists()
+
+    comparison = BranchWorkspace(tmp_path, g).compare("main", right["id"])
+    row = next(item for item in comparison["files"] if item["path"] == "data/train.csv")
+    assert (row["status"], row["choice"]) == ("identical", "right")
+
+    result = apply(g, tmp_path, "merge_branches", left="main", right=right["id"])["graph"]
+    merged = result["branches"][-1]
+    assert merged["input_mapping"] == right["input_mapping"]
+    assert not (tmp_path / merged["workspace"] / "data" / "train.csv").exists()
+    bindings, missing = resolve_branch_references(tmp_path, result, merged["id"])
+    assert missing == []
+    assert bindings[0]["destination"] == "data/train.csv"
+    assert (tmp_path / bindings[0]["source_path"]).read_text() == "shared observations"
+
+
 def test_insert_before_and_after_change_execution_order(tmp_path):
     g = graph()
     g = apply(g, tmp_path, "insert_before", ["b"], node={"id": "first", "title": "First"})["graph"]
