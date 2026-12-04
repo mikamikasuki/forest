@@ -1587,3 +1587,34 @@ def test_cancel_at_real_debug_checkpoint_terminates_stopped_process(actual_worke
     wait_until(lambda: not psutil.pid_exists(stopped["pid"]) or psutil.Process(stopped["pid"]).status() == psutil.STATUS_ZOMBIE)
     assert h.run(run)["status"] == "cancelled"
     assert not (h.output(run) / "workspace" / "checkpoint_output.txt").exists()
+
+
+def test_lineage_keeps_a_saved_file_visible_after_working_file_is_removed(actual_worker):
+    h = actual_worker
+    project, node = h.project_node(seconds=1)
+    project_id = project["id"]
+    branch = h.request("GET", f"/api/projects/{project_id}/graph")["branches"][0]
+    path = str(Path(branch["workspace"]) / "input.csv")
+    original_content = "sample,value\nexample,2\n"
+    endpoint = f"/api/projects/{project_id}/file"
+    h.request("PUT", endpoint, json={"path": path, "content": original_content, "expected_revision": 0})
+
+    run = h.terminal(h.launch(node))
+    assert run["status"] == "completed"
+    saved = h.output(run) / "workspace" / "input.csv"
+    assert saved.read_text() == original_content
+    lineage_url = f"/api/runs/{run['id']}/lineage"
+
+    def record():
+        return next(item for item in h.request("GET", lineage_url)["runs"] if item["id"] == run["id"])
+
+    matched = record()
+    assert matched["current"] is True
+    assert {"path": "input.csv", "current": True, "status": "matches_working_file"} in matched["source_freshness"]
+
+    h.request("DELETE", endpoint, params={"path": path})
+    missing = record()
+    assert missing["current"] == matched["current"]
+    assert {"path": "input.csv", "current": False, "status": "missing_from_working_workspace"} in missing["source_freshness"]
+    assert any(item["path"].endswith("/workspace/input.csv") for item in missing["files"])
+    assert saved.read_text() == original_content

@@ -90,6 +90,24 @@ export function SessionContinuity({ session }: { session: Json }) {
   );
 }
 
+export function RunSourceFreshness({ sources }: { sources?: Json[] }) {
+  if (!sources?.length) return null;
+  return (
+    <ul className="run-evidence-freshness">
+      {sources.map((source, index) => (
+        <li key={source.path || index}>
+          <code>{source.path}</code>
+          <span>
+            {source.status === "missing_from_working_workspace"
+              ? "Missing from working workspace"
+              : source.status || (source.current ? "Current" : "Changed")}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function RunEvidence({ runId }: { runId: string }) {
   const [open, setOpen] = useState(false);
   const [lineage, setLineage] = useState<Lineage | null>(null);
@@ -322,19 +340,7 @@ export function RunEvidence({ runId }: { runId: string }) {
                         ))}
                       </div>
                     )}
-                    {!!run.source_freshness?.length && (
-                      <ul className="run-evidence-freshness">
-                        {run.source_freshness.map((source, index) => (
-                          <li key={source.path || index}>
-                            <code>{source.path}</code>
-                            <span>
-                              {source.status ||
-                                (source.current ? "Current" : "Changed")}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
+                    <RunSourceFreshness sources={run.source_freshness} />
                     {sessionError && (
                       <p role="alert" className="run-evidence-error">
                         Session: {sessionError}
