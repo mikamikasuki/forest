@@ -38,10 +38,15 @@ are exclusive to learned calibrators. Analytic correction needs training labels
 for the base classifier but no additional calibration labels. Every logistic
 method's timing includes the shared internal regularization-selection cost.
 
-Object-cluster bootstrap intervals account for source rows that reappear across
-test splits. They condition on the fitted models and do not treat overlapping
-training sets as independent repetitions. Seed ranges/standard deviations are
-descriptive, and all requested comparison tests receive Holm adjustment.
+Paired Brier differences and seed ranges describe the observed test predictions.
+With at least two distinct test objects, exploratory percentile intervals
+resample whole objects, keeping their repeated predictions together. The
+intervals are pointwise and assume independent, representative test objects.
+They condition on the fitted models. Seed standard deviations are descriptive.
+With one object, `ci_low`, `ci_high`, and `confidence` are null and
+`bootstrap_samples` is zero. The legacy `p_bootstrap` and `p_holm` fields are
+null in JSON and blank in CSV because the bootstrap tails are uncalibrated.
+Reanalysis from saved predictions produces the updated comparison artifacts.
 
 Artifacts include source metadata, split indices, actual configuration, package
 versions, fitting times, convergence diagnostics, per-observation probabilities,

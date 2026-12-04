@@ -774,6 +774,14 @@ def _comparisons(requests, unit_records, records, definitions):
             difference = _number(request['difference'], 'Reported comparison difference')
             sign = 1 if definition['direction'] == 'higher' else -1
             low, high = request.get('ci_low'), request.get('ci_high')
+            n_objects = request.get('unique_test_objects')
+            interval_fields = ('ci_low', 'ci_high', 'confidence')
+            scope = request.get('interpretation', 'Reported paired contrast')
+            confidence = request.get('confidence')
+            if n_objects == 1:
+                low = high = confidence = None
+                interval_fields = ()
+                scope = 'Interval unavailable with fewer than two distinct test objects'
             if (low is None) != (high is None):
                 raise ValueError('Reported comparisons require both confidence interval endpoints')
             if low is not None:
@@ -786,18 +794,17 @@ def _comparisons(requests, unit_records, records, definitions):
             if candidate_key not in record_index or baseline_key not in record_index:
                 raise ValueError('A reported comparison requires supplied candidate and baseline records')
             locations = [{'run_id': item['run_id'], 'pointer': _pointer(*item['prefix'], field)}
-                         for field in ('difference', 'ci_low', 'ci_high', 'confidence', 'unique_test_objects', 'paired_predictions')
+                         for field in ('difference', *interval_fields, 'unique_test_objects', 'paired_predictions')
                          if isinstance(request.get(field), (int, float)) and not isinstance(request.get(field), bool)]
             result = {key: request.get(key) for key in group_keys}
             result.update(id='c' + str(len(output)), baseline=baseline, candidate=candidate,
                           **definition, improvement=sign * difference, ci_low=low, ci_high=high,
-                          confidence=request.get('confidence'), n_pairs=request.get('unique_test_objects'),
-                          n_units=request.get('unique_test_objects'),
+                          confidence=confidence, n_pairs=n_objects, n_units=n_objects,
                           n_seeds=min(record_index[candidate_key].get('n_seeds') or 0, record_index[baseline_key].get('n_seeds') or 0),
                           sd=None, se=None, p_value=None, adjusted_p=None, test=None, family=None,
                           uncertainty={'type': 'reported_ci' if low is not None else 'none',
-                                       'unit': 'reported paired object', 'scope': request.get('interpretation', 'Reported paired contrast'),
-                                       'confidence': request.get('confidence')},
+                                       'unit': 'reported paired object', 'scope': scope,
+                                       'confidence': confidence},
                           interpretation='Positive improvement favors candidate',
                           source_locations=locations, source_refs=[], origin='reported_comparison')
         else:
