@@ -270,6 +270,21 @@ def test_legacy_comparison_reorients_ci_but_does_not_promote_bootstrap_tail():
     assert contrast['p_value'] is contrast['adjusted_p'] is None
 
 
+def test_legacy_single_object_comparison_keeps_effect_but_drops_interval():
+    metrics = {'summary': [{'dataset': 'D', 'method': method, 'brier': value, 'seeds': 3}
+                           for method, value in [('new', .1), ('old', .2)]],
+               'comparisons': [{'dataset': 'D', 'metric': 'brier', 'candidate': 'new', 'baseline': 'old',
+                                'difference': -.1, 'ci_low': -.1, 'ci_high': -.1, 'confidence': .95,
+                                'unique_test_objects': 1, 'p_bootstrap': .001, 'p_holm': .001}]}
+    contrast = build_statistical_results([{'id': 'r', 'metrics': metrics}])['comparisons'][0]
+    assert contrast['improvement'] == .1
+    assert contrast['n_pairs'] == 1
+    assert contrast['ci_low'] is contrast['ci_high'] is contrast['confidence'] is None
+    assert contrast['uncertainty']['type'] == 'none'
+    assert all(ref['pointer'] not in {'/comparisons/0/ci_low', '/comparisons/0/ci_high',
+                                      '/comparisons/0/confidence'} for ref in contrast['source_locations'])
+
+
 def test_attach_binds_every_derived_value_to_real_pointer_and_original_source():
     runs = [explicit(observations([2, 4, 8]), uncertainty={'type': 't_ci', 'independent': True})]
     supplied = bundle(runs)

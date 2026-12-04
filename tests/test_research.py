@@ -56,6 +56,101 @@ def test_pairing_clusters_repeated_identity_and_detects_missing_rows():
         paired_comparison(frame.iloc[1:], "candidate", "baseline", samples=100)
 
 
+def test_paired_comparison_rejects_missing_object_identity():
+    frame = _predictions().query('sample_id in [1, 2, 3]').copy()
+    frame.loc[frame.sample_id == 1, "sample_id"] = np.nan
+    with pytest.raises(ValueError, match="missing sample_id"):
+        paired_comparison(frame, "candidate", "baseline", samples=100)
+
+
+def test_reanalysis_with_one_object_preserves_effect_without_inference(tmp_path):
+    frame = _predictions().query('sample_id == 1')
+    source = tmp_path / "predictions.csv"
+    frame.to_csv(source, index=False)
+    result = analyze(source, tmp_path, {
+        "candidate": "candidate", "comparison_baselines": ["baseline"],
+        "bootstrap_samples": 100,
+    })
+    row = result["comparisons"][0]
+    assert row["unique_test_objects"] == 1
+    assert row["paired_predictions"] == 2
+    assert row["difference"] == pytest.approx(-0.21)
+    assert row["seed_differences"] == pytest.approx({"1": -0.21, "2": -0.21})
+    assert row["bootstrap_samples"] == 0
+
+    no_inference = ["ci_low", "ci_high", "confidence", "p_bootstrap", "p_holm"]
+    json_row = json.loads((tmp_path / "metrics.json").read_text())["comparisons"][0]
+    assert all(row[field] is json_row[field] is None for field in no_inference)
+    assert pd.read_csv(tmp_path / "comparisons.csv")[no_inference].isna().all().all()
+
+
+def test_reanalysis_skewed_mean_zero_null_retains_percentiles_without_p_values(tmp_path):
+    # A realized sample of 50 from a mean-zero population with probabilities
+    # 0.3 at -0.9 and 0.7 at 27/70. The old tail is 0.015 for this sample.
+    differences = np.repeat([-0.9, 27 / 70], [8, 42])
+    frame = pd.DataFrame({
+        "dataset": "fixture", "seed": 1, "sample_id": np.tile(np.arange(50), 2),
+        "method": np.repeat(["baseline", "candidate"], 50), "y_true": 0,
+        "probability": np.sqrt(np.r_[np.maximum(-differences, 0), np.maximum(differences, 0)]),
+    })
+    source = tmp_path / "predictions.csv"
+    frame.to_csv(source, index=False)
+    result = analyze(source, tmp_path, {
+        "candidate": "candidate", "comparison_baselines": ["baseline"],
+        "bootstrap_samples": 399, "bootstrap_seed": 42,
+    })
+    row = result["comparisons"][0]
+    assert row["unique_test_objects"] == 50
+    assert row["difference"] == pytest.approx(0.18)
+    assert 0 < row["ci_low"] < row["difference"] < row["ci_high"]
+    assert row["confidence"] == 0.95 and row["bootstrap_samples"] == 399
+
+    json_row = json.loads((tmp_path / "metrics.json").read_text())["comparisons"][0]
+    assert all(row[field] is json_row[field] is None for field in ["p_bootstrap", "p_holm"])
+    assert pd.read_csv(tmp_path / "comparisons.csv")[["p_bootstrap", "p_holm"]].isna().all().all()
+
+
+def test_case_manuscript_leaves_legacy_single_object_inference_unbound(tmp_path):
+    from examples.class_weight_paper import generate_example_paper
+
+    run = tmp_path / "run"
+    run.mkdir()
+    config = configuration({"datasets": ["adult"], "seeds": [1], "bootstrap_samples": 100})
+    probabilities = {
+        "balanced_raw": .5, "prior_corrected": .9, "sigmoid": .85,
+        "intercept_only": .7, "unweighted_lr": .8, "hgb": .6,
+    }
+    source = run / "predictions.csv"
+    pd.DataFrame([
+        {"dataset": "adult", "seed": 1, "sample_id": "only", "method": method,
+         "y_true": 1, "probability": probability}
+        for method, probability in probabilities.items()
+    ]).to_csv(source, index=False)
+    files = {
+        "config.json": config,
+        "training.json": [{"dataset": "adult", "seed": 1, "test_n": 1, "fit_seconds": dict.fromkeys(probabilities, 0.1)}],
+        "datasets.json": {"adult": {"rows": 1, "features": 1, "prevalence": 1, "exact_duplicates_removed": 0}},
+        "environment.json": {"python": "fixture", "scikit_learn": "fixture"},
+        "design.json": {},
+    }
+    for filename, payload in files.items():
+        (run / filename).write_text(json.dumps(payload))
+    metrics = analyze(source, run)
+    for row in metrics["comparisons"]:
+        row.update(ci_low=row["difference"], ci_high=row["difference"], confidence=.95,
+                   p_bootstrap=.001, p_holm=.005)
+    historical_metrics = json.dumps(metrics)
+    (run / "metrics.json").write_text(historical_metrics)
+
+    paper = tmp_path / "paper"
+    generated = generate_example_paper(run, paper)
+    assert (paper / "metrics.json").read_text() == historical_metrics
+    bindings = [entry["pointer"] for entry in generated["bindings"]]
+    assert "/comparisons/0/difference" in bindings
+    assert all(not pointer.endswith(("/ci_low", "/ci_high", "/p_holm", "/p_bootstrap")) for pointer in bindings)
+    assert "interval unavailable" in (paper / "paper.tex").read_text()
+
+
 def test_reanalysis_from_predictions_reacts_to_actual_data(tmp_path):
     frame = _predictions()
     source = tmp_path / "predictions.csv"

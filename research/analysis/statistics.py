@@ -22,25 +22,44 @@ def paired_comparison(frame, candidate, baseline, samples=1000, seed=0, confiden
         raise ValueError("Use at least 100 bootstrap draws and confidence in (0,1)")
     left = frame[frame.method == candidate][["seed", "sample_id", "y_true", "probability"]]
     right = frame[frame.method == baseline][["seed", "sample_id", "y_true", "probability"]]
+    if left.sample_id.hasnans or right.sample_id.hasnans:
+        raise ValueError("Comparisons require identified test objects; missing sample_id")
     pair = left.merge(right, on=["seed", "sample_id"], suffixes=("_candidate", "_baseline"), validate="one_to_one")
-    if len(pair) != len(left) or len(pair) != len(right) or not np.array_equal(pair.y_true_candidate, pair.y_true_baseline):
+    if pair.empty or len(pair) != len(left) or len(pair) != len(right) or not np.array_equal(pair.y_true_candidate, pair.y_true_baseline):
         raise ValueError("Comparisons require identical paired observations and labels")
     pair["difference"] = (pair.probability_candidate - pair.y_true_candidate) ** 2 - (pair.probability_baseline - pair.y_true_baseline) ** 2
-    # Repeated holdouts can contain the same person. Resample identities, not
-    # seed-observation rows; report conditional test uncertainty explicitly.
+    # Repeated holdouts can contain the same person. Resample whole identities.
     clusters = pair.groupby("sample_id").difference.agg(["sum", "count"])
-    sums, counts = clusters["sum"].to_numpy(), clusters["count"].to_numpy()
-    rng = np.random.default_rng(seed)
-    bootstrap = np.empty(samples)
-    for i in range(samples):
-        ids = rng.integers(0, len(clusters), len(clusters))
-        bootstrap[i] = sums[ids].sum() / counts[ids].sum()
-    observed = float(pair.difference.mean())
-    alpha = (1 - confidence) / 2
-    lo, hi = np.quantile(bootstrap, [alpha, 1 - alpha])
-    centered_tail = (np.count_nonzero(np.abs(bootstrap - observed) >= abs(observed)) + 1) / (samples + 1)
+    n_objects = len(clusters)
+    lo = hi = interval_confidence = None
+    draws = 0
+    interpretation = "negative favors candidate; interval unavailable with fewer than two distinct test objects"
+    if n_objects >= 2:
+        sums, counts = clusters["sum"].to_numpy(), clusters["count"].to_numpy()
+        rng = np.random.default_rng(seed)
+        bootstrap = np.empty(samples)
+        for i in range(samples):
+            ids = rng.integers(0, n_objects, n_objects)
+            bootstrap[i] = sums[ids].sum() / counts[ids].sum()
+        alpha = (1 - confidence) / 2
+        lo, hi = map(float, np.quantile(bootstrap, [alpha, 1 - alpha]))
+        interval_confidence = confidence
+        draws = samples
+        interpretation = (
+            "negative favors candidate; exploratory object-cluster percentile interval "
+            "assuming independent, representative test objects and conditional on the fitted models"
+        )
     per_seed = pair.groupby("seed").difference.mean()
-    return {"candidate": candidate, "baseline": baseline, "metric": "brier", "difference": observed, "ci_low": float(lo), "ci_high": float(hi), "confidence": confidence, "p_bootstrap": float(centered_tail), "bootstrap_samples": samples, "unique_test_objects": len(clusters), "paired_predictions": len(pair), "seed_differences": {str(k): float(v) for k, v in per_seed.items()}, "seed_range": [float(per_seed.min()), float(per_seed.max())], "interpretation": "negative favors candidate; object-cluster percentile CI conditional on fitted models; overlapping training splits do not provide independent training replications"}
+    return {
+        "candidate": candidate, "baseline": baseline, "metric": "brier",
+        "difference": float(pair.difference.mean()),
+        "ci_low": lo, "ci_high": hi, "confidence": interval_confidence,
+        "p_bootstrap": None, "bootstrap_samples": draws,
+        "unique_test_objects": n_objects, "paired_predictions": len(pair),
+        "seed_differences": {str(k): float(v) for k, v in per_seed.items()},
+        "seed_range": [float(per_seed.min()), float(per_seed.max())],
+        "interpretation": interpretation,
+    }
 
 
 def analyze(predictions_path, output_dir, config=None):
@@ -119,21 +138,18 @@ def analyze(predictions_path, output_dir, config=None):
         for baseline in dict.fromkeys(baselines):
             if baseline == candidate or baseline not in set(rows.method) or candidate not in set(rows.method):
                 continue
-            comparisons.append({"dataset": dataset, **paired_comparison(rows, candidate, baseline, int(config.get("bootstrap_samples", 1000)), int(config.get("bootstrap_seed", 20260927)), float(config.get("confidence", 0.95)))})
-    # Holm familywise correction across every displayed confirmatory comparison.
-    order = sorted(range(len(comparisons)), key=lambda i: comparisons[i]["p_bootstrap"])
-    previous = 0.0
-    for rank, i in enumerate(order):
-        adjusted = min(1.0, max(previous, (len(order) - rank) * comparisons[i]["p_bootstrap"]))
-        comparisons[i]["p_holm"] = adjusted
-        previous = adjusted
+            comparison = paired_comparison(
+                rows, candidate, baseline, int(config.get("bootstrap_samples", 1000)),
+                int(config.get("bootstrap_seed", 20260927)), float(config.get("confidence", 0.95)),
+            )
+            comparisons.append({"dataset": dataset, **comparison, "p_holm": None})
     recovery = []
     for dataset in sorted(frame.dataset.unique()):
         lookup = {r["method"]: r["brier"] for r in summaries if r["dataset"] == dataset}
         if {"balanced_raw", "sigmoid", "prior_corrected"} <= lookup.keys():
             denominator = lookup["balanced_raw"] - lookup["sigmoid"]
             fraction = (lookup["balanced_raw"] - lookup["prior_corrected"]) / denominator if denominator > 0 else None
-            recovery.append({"dataset": dataset, "fraction_of_sigmoid_gain": fraction, "criterion": 0.8, "supported_descriptively": bool(fraction is not None and fraction >= 0.8), "note": "ratio is descriptive; confidence claims use paired score differences"})
+            recovery.append({"dataset": dataset, "fraction_of_sigmoid_gain": fraction, "criterion": 0.8, "supported_descriptively": bool(fraction is not None and fraction >= 0.8), "note": "ratio is descriptive; paired score differences describe observed effects"})
     validation = [
         {"check": "Simpson's paradox", "result": "dataset-level comparisons retained; no pooled cross-task effect used"},
         {"check": "Ecological fallacy", "result": "object-level losses; claims apply to these benchmark predictions"},
@@ -142,11 +158,16 @@ def analyze(predictions_path, output_dir, config=None):
         {"check": "Base rate neglect", "result": "prevalence saved per dataset and split; Brier uses natural test prevalence"},
         {"check": "Regression to mean", "result": "splits/seeds selected before score inspection; no extreme-case selection"},
         {"check": "Survivorship bias", "result": "complete declared dataset/seed/method grid checked against configuration/training manifest; all method observations paired"},
-        {"check": "Look-elsewhere effect", "result": "all comparisons emitted; Holm-adjusted bootstrap p-values included"},
+        {"check": "Look-elsewhere effect", "result": "all available requested comparisons emitted; intervals are exploratory and pointwise"},
         {"check": "Garden of forking paths", "result": "editable saved configuration; exploratory benchmark, not external preregistration"},
         {"check": "Correlation versus causation", "result": "controlled model postprocessing identifies algorithmic score changes; no social causal claim"},
         {"check": "Reverse causality", "result": "no causal real-world inference; fixed predictive target"}]
-    result = {"status": "ANALYZED", "evidence_label": "MEASURED", "source": str(Path(predictions_path).name), "prediction_rows": len(frame), "datasets": sorted(frame.dataset.unique().tolist()), "methods": sorted(frame.method.unique().tolist()), "per_seed": per_seed, "summary": summaries, "comparisons": comparisons, "mechanism_recovery": recovery, "fallacy_scan": validation, "fallacy_scan_coverage": "11/11", "reproducibility": {"independent_metric_recomputation": "Brier and log loss recomputed using NumPy formulas from observation-level CSV", "training_rerun": "not checked by analysis; requires an independent run", "timing": "wall-clock CPU measurements; not deterministic"}, "statistical_scope": "Object-cluster bootstrap accounts for repeated test identities. Intervals condition on fitted models, and do not quantify new-training-set or new-task uncertainty. Seed SD is descriptive."}
+    result = {"status": "ANALYZED", "evidence_label": "MEASURED", "source": str(Path(predictions_path).name), "prediction_rows": len(frame), "datasets": sorted(frame.dataset.unique().tolist()), "methods": sorted(frame.method.unique().tolist()), "per_seed": per_seed, "summary": summaries, "comparisons": comparisons, "mechanism_recovery": recovery, "fallacy_scan": validation, "fallacy_scan_coverage": "11/11", "reproducibility": {"independent_metric_recomputation": "Brier and log loss recomputed using NumPy formulas from observation-level CSV", "training_rerun": "not checked by analysis; requires an independent run", "timing": "wall-clock CPU measurements; not deterministic"}, "statistical_scope": (
+        "Exploratory, pointwise object-cluster percentile intervals assume independent, "
+        "representative test objects and condition on fitted models. They require at least "
+        "two distinct test objects. Seed SD and ranges are descriptive. The paired bootstrap "
+        "does not provide calibrated p-values or quantify new-training-set or new-task uncertainty."
+    )}
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     (output / "analysis_config.json").write_text(json.dumps({"ece_bins": 10, "bootstrap_samples": 1000, "bootstrap_seed": 20260927, "confidence": 0.95, **config}, indent=2))
