@@ -144,7 +144,11 @@ def run_lineage(ident:str):
                         relative=saved.relative_to(folder/'workspace'); current=safe_path(working,str(relative))
                         if current.is_file():
                             same=filecmp.cmp(saved,current,shallow=False)
-                            freshness.append({'path':str(relative),'current':same,'status':'matches_working_file' if same else 'working_file_changed'})
+                            status='matches_working_file' if same else 'working_file_changed'
+                        else:
+                            same=False
+                            status='missing_from_working_workspace'
+                        freshness.append({'path':str(relative),'current':same,'status':status})
             rows.append({'source_freshness':freshness,'id':r.id,'node_id':r.node_id,'node_title':cfg.get('node_title'),'status':r.status,'node_revision':r.node_revision,'current_node_revision':n.revision if n else None,'current':bool(n and n.revision==r.node_revision and n.extra.get('results_current',True)),'dependencies':r.dependencies,'config':cfg,'metrics':r.metrics,'resource':r.resource,'files':files})
             pending.extend(r.dependencies)
         return {'run_id':ident,'project_id':original.project_id,'runs':rows}

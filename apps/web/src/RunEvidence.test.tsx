@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { SessionContinuity } from "./RunEvidence";
+import { RunSourceFreshness, SessionContinuity } from "./RunEvidence";
 
 describe("saved research lifecycle", () => {
   it("shows an automatic boundary as continuing work after legacy cumulative limits", () => {
@@ -199,4 +199,26 @@ describe("recorded session token usage", () => {
       ).toContain("Input tokens: unavailable");
     }
   });
+});
+
+it("shows missing working files while retaining their saved paths", () => {
+  const html = renderToStaticMarkup(
+    <RunSourceFreshness
+      sources={[
+        {
+          path: "input.csv",
+          current: false,
+          status: "missing_from_working_workspace",
+        },
+        {
+          path: "settings.json",
+          current: true,
+          status: "matches_working_file",
+        },
+      ]}
+    />,
+  );
+  expect(html).toContain("<code>input.csv</code>");
+  expect(html).toContain("Missing from working workspace");
+  expect(html).toContain("matches_working_file");
 });
