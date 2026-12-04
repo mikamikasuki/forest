@@ -204,9 +204,9 @@ def test_whole_single_paragraph_in_multiline_abstract_is_rejected(context):
 
 def test_existing_protocol_numbers_and_token_identity_are_retained(context):
     evidence, draft = context
-    draft['sections'][1]['blocks'][0]['text'] += ' The ImageNet-1K protocol uses setting 2.'
+    draft['sections'][1]['blocks'][3]['text'] = 'The ImageNet-1K protocol uses setting 2.'
     revised, _ = review_statistical_explanations(revise([edit()]), evidence, draft)
-    assert revised['sections'][1]['blocks'][0]['text'].endswith('The ImageNet-1K protocol uses setting 2.')
+    assert revised['sections'][1]['blocks'][3]['text'] == 'The ImageNet-1K protocol uses setting 2.'
     assert '[[metric:mean-a]]' in revised['sections'][1]['blocks'][0]['text']
 
 
@@ -263,3 +263,91 @@ def test_caption_context_fallback_and_multiple_panels_keep_complete_scope(contex
     assert set(target['record_ids']) == {'record-a', 'record-b'}
     assert set(target['available_evidence_refs']) == {'mean-a', 'n-a', 'lower-a', 'upper-a', 'mean-b', 'n-b'}
     assert report['reviewed_visuals'] == 2
+
+
+@pytest.mark.parametrize('before,after', [
+    ('estimate 0.81; lower bound 0.78', 'estimate 0.78; lower bound 0.81'),
+    ('estimate 0.81; lower bound 0.78', 'lower bound 0.81; estimate 0.78'),
+    ('estimate', 'upper bound'),
+])
+def test_rejects_reassigning_a_bare_estimate_or_bound(context, before, after):
+    evidence, draft = context
+    paragraph = draft['sections'][1]['blocks'][0]
+    paragraph['text'] = ('Table [[ref:tab:main]] reports the estimate 0.81; lower bound 0.78, as reported. '
+                         'This summarizes the fixed-budget result.')
+    proposal = edit(before=before, after=after, refs=['mean-a', 'lower-a'])
+    with pytest.raises(ValueError, match='bare numbers'):
+        review_statistical_explanations(revise([proposal]), evidence, draft)
+
+
+def test_can_edit_a_separate_target_without_changing_the_numeric_claim(context):
+    evidence, draft = context
+    blocks = draft['sections'][1]['blocks']
+    claim = 'Table [[ref:tab:main]] reports the estimate 0.81; lower bound 0.78.'
+    blocks[0]['text'] = claim
+    blocks[4]['text'] = 'Unfortunately, ' + blocks[4]['text']
+    revised, report = review_statistical_explanations(revise([edit(block=4, refs=['mean-b'])]), evidence, draft)
+    revised_blocks = revised['sections'][1]['blocks']
+    assert revised_blocks[0]['text'] == claim
+    assert 'Unfortunately' not in revised_blocks[4]['text']
+    assert report['status'] == 'revised'
+
+
+def test_abbreviation_does_not_separate_a_bare_value_from_its_label(context):
+    evidence, draft = context
+    paragraph = draft['sections'][1]['blocks'][0]
+    paragraph['text'] = ('Table [[ref:tab:main]] reports the point estimate (see Fig. A in the appendix) '
+                         'as 0.81 and the lower confidence bound as 0.78.')
+    proposed = edit(before='point estimate', after='lower confidence bound', refs=['mean-a', 'lower-a'])
+    with pytest.raises(ValueError, match='bare numbers'):
+        review_statistical_explanations(revise([proposed]), evidence, draft)
+
+
+def test_labels_in_a_different_sentence_can_change_a_comparison(context):
+    evidence, draft = context
+    paragraph = draft['sections'][1]['blocks'][0]
+    paragraph['text'] = ('Table [[ref:tab:main]] first gives the point estimate. It was 0.81. '
+                         'Then it gives the lower confidence bound. It was 0.78.')
+    proposed = [
+        edit(before='point estimate', after='lower confidence bound', refs=['mean-a', 'lower-a']),
+        edit(before='lower confidence bound', after='point estimate', refs=['mean-a', 'lower-a']),
+    ]
+    with pytest.raises(ValueError, match='bare numbers'):
+        review_statistical_explanations(revise(proposed), evidence, draft)
+
+
+def test_labels_in_an_earlier_paragraph_cannot_reassign_numeric_claims(context):
+    evidence, draft = context
+    paragraph = draft['sections'][1]['blocks'][0]
+    paragraph['text'] = ('Table [[ref:tab:main]] reports the point estimate and lower confidence bound in that order.\n\n'
+                         'Observed values are 0.81 and 0.78, respectively.')
+    proposed = [
+        edit(before='point estimate', after='lower confidence bound', refs=['mean-a', 'lower-a']),
+        edit(before='lower confidence bound', after='point estimate', refs=['mean-a', 'lower-a']),
+    ]
+    with pytest.raises(ValueError, match='bare numbers'):
+        review_statistical_explanations(revise(proposed), evidence, draft)
+
+
+def test_bare_numbers_next_to_units_are_protected(context):
+    evidence, draft = context
+    paragraph = draft['sections'][1]['blocks'][0]
+    paragraph['text'] = ('Table [[ref:tab:main]] reports mean latency as 81ms '
+                         'and minimum latency as 78ms.')
+    proposed = edit(before='mean latency', after='maximum latency', refs=['mean-a'])
+    with pytest.raises(ValueError, match='bare numbers'):
+        review_statistical_explanations(revise([proposed]), evidence, draft)
+
+
+def test_labels_in_a_linked_target_cannot_reassign_numeric_claims(context):
+    evidence, draft = context
+    blocks = draft['sections'][1]['blocks']
+    blocks[0]['text'] = ('Table [[ref:tab:main]] reports the point estimate '
+                         'and the lower confidence bound in that order.')
+    blocks[2]['text'] = 'Observed values are 0.81 and 0.78, respectively.'
+    proposed = [
+        edit(before='point estimate', after='lower confidence bound', refs=['mean-a', 'lower-a']),
+        edit(before='lower confidence bound', after='point estimate', refs=['mean-a', 'lower-a']),
+    ]
+    with pytest.raises(ValueError, match='bare numbers'):
+        review_statistical_explanations(revise(proposed), evidence, draft)
