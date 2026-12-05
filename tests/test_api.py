@@ -2502,6 +2502,46 @@ def case_invalid_task_kind_does_not_write_graph_or_enqueue(client, app):
 
 
 
+def case_lineage_tracks_inherited_reference_freshness(client, app):
+    from services.api.common import project_dir
+    from services.api.db import Session, TaskRun
+
+    project = create(client)
+    project_id = project["id"]
+    branch_id = graph(client, project)["branches"][0]["id"]
+    root = project_dir(project_id)
+    source_path = "parent/data/train.csv"
+    destination = "data/train.csv"
+    source = root / source_path
+    source.parent.mkdir(parents=True)
+    source.write_text("sample,value\na,2\n")
+
+    with Session.begin() as session:
+        run = TaskRun(project_id=project_id, branch_id=branch_id,
+                      request_id="inherited-lineage", status="completed",
+                      config={"resolved_branch_references": [
+                          {"source_path": source_path, "destination": destination, "source": "data"},
+                      ]})
+        session.add(run)
+        session.flush()
+        run.output_path = f"runs/{run.id}"
+        run_id = run.id
+        saved = root / run.output_path / "workspace" / destination
+        saved.parent.mkdir(parents=True)
+        saved.write_bytes(source.read_bytes())
+
+    def freshness():
+        [item] = ok(client.get(f"/api/runs/{run_id}/lineage"))["runs"][0]["source_freshness"]
+        assert item["inherited_reference"] is True
+        return item["status"], item["current"]
+
+    assert freshness() == ("matches_working_file", True)
+    source.write_text("sample,value\na,123\n")
+    assert freshness() == ("working_file_changed", False)
+    source.unlink()
+    assert freshness() == ("missing_from_working_workspace", False)
+
+
 def cleanup_observed_run(client):
     import datetime as dt
     from services.api.common import project_dir
