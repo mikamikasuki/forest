@@ -407,6 +407,7 @@ class BranchWorkspace:
         comparison = self.compare(left, right)
         choices = resolution.get("files", resolution)
         conflicts, selected, references = [], {}, []
+        reference_paths = set()
         roots = {"left": self.resolver.branch_path(left["id"]), "right": self.resolver.branch_path(right["id"])}
         if comparison["base_workspace"]:
             roots["base"] = safe_path(self.project_dir, comparison["base_workspace"])
@@ -422,11 +423,27 @@ class BranchWorkspace:
             elif isinstance(choice, str) and choice in roots:
                 if reference := item.get(f"{choice}_reference"):
                     references.append(reference)
+                    reference_paths.add(rel)
                 else:
                     path = safe_path(roots[choice], rel)
                     selected[rel] = ("copy", path) if path.is_file() else ("delete", None)
             else:
                 raise GraphError("invalid_resolution", f"Choose left, right, base, delete, or content for {rel}.")
+        # A selected file cannot also be the directory of another selected file.
+        occupied = {Path(rel): rel for rel in reference_paths}
+        occupied.update({Path(rel): rel for rel, (kind, _) in selected.items() if kind != "delete"})
+        overlaps = {}
+        for path, rel in occupied.items():
+            for parent in path.parents:
+                if parent in occupied:
+                    ancestor = occupied[parent]
+                    overlaps.setdefault(rel, set()).add(ancestor)
+                    overlaps.setdefault(ancestor, set()).add(rel)
+        for item in comparison["files"]:
+            if item["path"] in overlaps:
+                conflicts.append({**item, "status": "conflict", "choice": None,
+                                  "reason": "file_directory_overlap",
+                                  "overlapping_paths": sorted(overlaps[item["path"]])})
         lcfg, rcfg = left.get("config", {}), right.get("config", {})
         config = resolution.get("config")
         if config is None:
