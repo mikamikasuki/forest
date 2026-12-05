@@ -98,6 +98,7 @@ export function RunSourceFreshness({ sources }: { sources?: Json[] }) {
         <li key={source.path || index}>
           <code>{source.path}</code>
           <span>
+            {source.inherited_reference === true && "Inherited reference · "}
             {source.status === "missing_from_working_workspace"
               ? "Missing from working workspace"
               : source.status || (source.current ? "Current" : "Changed")}
