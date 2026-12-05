@@ -195,7 +195,9 @@ def validate_contract(contract):
                         raise ValueError('Expected cells require all declared unit columns and only declared columns')
                     for name, value in cell.items():
                         if name in check['numeric_columns']:
-                            _finite(value, 'Expected ' + name)
+                            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                                    or not _csv_expected(value, True).is_finite()):
+                                raise ValueError('Expected ' + name + ' must be a finite number')
                         elif value is None or isinstance(value, (dict, list, bool)):
                             raise ValueError('Expected labels must be explicit scalar identities')
                         elif isinstance(value, (int, float)) and not math.isfinite(value):
@@ -392,7 +394,11 @@ def _bytes(check, producer, verifier):
 
 
 def _csv_expected(value, numeric):
-    return format(float(value), '.17g') if numeric else str(value)
+    return Decimal(str(value)) if numeric else str(value)
+
+
+def _csv_identity(columns, identity):
+    return dict(zip(columns, map(str, identity)))
 
 
 def _read_csv(path):
@@ -427,21 +433,21 @@ def _csv(check, producer, verifier):
                 continue
             if column in check['numeric_columns']:
                 try:
-                    value = float(value)
-                except (TypeError, ValueError):
+                    value = Decimal(value)
+                except InvalidOperation:
                     issues.append({'check': 'numeric_column', 'row': index, 'column': column, 'actual': str(value)})
                     continue
-                if not math.isfinite(value):
-                    issues.append({'check': 'finite_numeric', 'row': index, 'column': column, 'actual': _safe_value(value)})
+                if not value.is_finite():
+                    issues.append({'check': 'finite_numeric', 'row': index, 'column': column, 'actual': str(value)})
                     continue
-                parsed[column] = format(value, '.17g')
+                parsed[column] = value
             else:
                 parsed[column] = value
         identity = tuple(parsed.get(column) for column in check['unique_by'])
         if None not in identity:
             identities[identity].append(index)
         normalized.append(parsed)
-    duplicates = [{'identity': dict(zip(check['unique_by'], identity)), 'rows': indices}
+    duplicates = [{'identity': _csv_identity(check['unique_by'], identity), 'rows': indices}
                   for identity, indices in identities.items() if len(indices) > 1]
     if duplicates:
         issues.append({'check': 'unique_statistical_unit', 'duplicates': duplicates})
@@ -450,13 +456,13 @@ def _csv(check, producer, verifier):
         expected = {tuple(_csv_expected(cell[column], column in check['numeric_columns']) for column in check['unique_by']): cell
                     for cell in check['expected']}
         missing = [deepcopy(cell) for identity, cell in expected.items() if identity not in identities]
-        unexpected = [dict(zip(check['unique_by'], identity)) for identity in identities if identity not in expected]
+        unexpected = [_csv_identity(check['unique_by'], identity) for identity in identities if identity not in expected]
         for identity, cell in expected.items():
             for index in identities.get(identity, []):
                 for column, value in cell.items():
                     wanted = _csv_expected(value, column in check['numeric_columns'])
                     if normalized[index].get(column) != wanted:
-                        incompatible.append({'row': index, 'identity': dict(zip(check['unique_by'], identity)),
+                        incompatible.append({'row': index, 'identity': _csv_identity(check['unique_by'], identity),
                                              'column': column, 'expected': value, 'actual': rows[index].get(column)})
         if missing or unexpected or incompatible:
             issues.append({'check': 'expected_matrix', 'missing': missing, 'unexpected': unexpected, 'incompatible': incompatible})
