@@ -278,6 +278,31 @@ def test_merge_without_base_requires_choice_even_one_sided(tmp_path):
     assert preview["mode"] == "two_way" and preview["conflicts"][0]["path"] == "local.txt"
 
 
+def test_three_way_merge_requires_resolution_for_file_directory_overlap(tmp_path):
+    g = apply(graph(), tmp_path, "fork_branch", ["a"])["graph"]
+    right = g["branches"][-1]
+    (tmp_path / "report").write_text("summary")
+    report_dir = tmp_path / right["workspace"] / "report"
+    report_dir.mkdir()
+    (report_dir / "metrics.json").write_text("{}")
+    workspace = BranchWorkspace(tmp_path, g)
+    preview = workspace.merge("main", right["id"], dry_run=True)
+    assert preview["mode"] == "three_way"
+    assert {Path(conflict["path"]).as_posix(): conflict["reason"] for conflict in preview["conflicts"]} == {
+        "report": "file_directory_overlap", "report/metrics.json": "file_directory_overlap",
+    }
+
+    with pytest.raises(GraphError) as exc:
+        workspace.merge("main", right["id"], {"files": {"report": {"content": "edited"}}},
+                        branch_id="unresolved")
+    assert exc.value.code == "merge_conflict"
+    assert not (tmp_path / "branches" / "unresolved").exists()
+
+    merged = workspace.merge("main", right["id"], {"files": {"report": "delete"}})
+    assert merged["conflicts"] == []
+    assert (tmp_path / merged["workspace"] / "report" / "metrics.json").read_text() == "{}"
+
+
 def test_graph_merge_applies_actual_files(tmp_path):
     (tmp_path / "model.py").write_text("base")
     g = apply(graph(), tmp_path, "fork_branch", ["a"])["graph"]
