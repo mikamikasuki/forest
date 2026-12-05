@@ -393,6 +393,26 @@ def test_csv_integrity_can_target_actual_verifier_output(workspaces):
     assert check_contract(contract(check), producer, verifier)['verification_status'] == 'accepted'
 
 
+def test_csv_numeric_identity_preserves_large_integers(workspaces):
+    producer, verifier = workspaces
+    csv_path = producer / 'observations.csv'
+    first = 1700000000000000000
+    second = first + 1
+    check = csv_check(required_columns=['tick_ns', 'score'], unique_by=['tick_ns'],
+                      numeric_columns=['tick_ns', 'score'],
+                      expected=[{'tick_ns': first, 'score': 0.5}, {'tick_ns': second, 'score': 0.6}])
+    csv_path.write_text(f'tick_ns,score\n{first},0.5\n{second},0.6\n')
+    result = check_contract(contract(check), producer, verifier)
+    assert result['verification_status'] == 'accepted'
+    assert result['checks'][0]['unique_units'] == 2
+
+    csv_path.write_text(f'tick_ns,score\n{first},0.5\n{first}.0,0.6\n')
+    result = check_contract(contract(check), producer, verifier)
+    assert result['verification_status'] == 'rejected'
+    assert result['checks'][0]['unique_units'] == 1
+    assert 'unique_statistical_unit' in json.dumps(result)
+
+
 def paired_check(**options):
     return {'id': 'paired', 'kind': 'paired_recompute', 'source': 'paired.csv', 'results': 'metrics.json',
             'unit_column': 'patient', 'baseline_column': 'baseline', 'candidate_column': 'candidate',
