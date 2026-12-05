@@ -8,11 +8,77 @@ from pathlib import Path
 from fastapi import APIRouter, Body, UploadFile, File
 from fastapi.responses import Response, FileResponse
 from sqlalchemy import select
+from research.literature.sources import bibtex, default_citation_key, unique_citation_key
 from .common import *
 from .schemas import ResourceCreate
 from services.worker.scheduler import _lock_project, enqueue
 from .paper_state import locked_project_paper, locked_paper, write_working_source, apply_generation_review
 router=APIRouter()
+
+
+def _library_rows(s, project_id):
+    return list(s.scalars(
+        select(SourcePaper).where(SourcePaper.project_id == project_id)
+        .order_by(SourcePaper.created_at, SourcePaper.id)
+    ))
+
+
+def _library_key_inputs(s, project_id):
+    # Keep pagination in SQL and avoid loading passages and full metadata.
+    return [
+        (ident, {'citation_key': key, 'authors': authors, 'year': year})
+        for ident, key, authors, year in s.execute(
+            select(SourcePaper.id, SourcePaper.data['citation_key'],
+                   SourcePaper.data['authors'], SourcePaper.data['year'])
+            .where(SourcePaper.project_id == project_id)
+            .order_by(SourcePaper.created_at, SourcePaper.id)
+        )
+    ]
+
+
+def _library_citation_keys(records):
+    keys = {}
+    used = set()
+    # Give existing explicit keys priority over generated keys.
+    for ident, data in records:
+        preferred = data.get('citation_key')
+        if isinstance(preferred, str) and preferred and preferred.casefold() not in used:
+            keys[ident] = unique_citation_key(preferred, used)
+    for index, (ident, data) in enumerate(records):
+        if ident not in keys:
+            preferred = data.get('citation_key')
+            if not isinstance(preferred, str) or not preferred:
+                preferred = default_citation_key(data, index)
+            keys[ident] = unique_citation_key(preferred, used)
+    return keys, used
+
+
+def _library_data(data, title, key):
+    citation = {**data, 'title': title, 'citation_key': key}
+    return {**data, 'citation_key': key, 'bibtex': bibtex([citation])}
+
+
+def _library_record(row, key):
+    return {**asdict(row), 'data': _library_data(row.data, row.title, key)}
+
+
+def _preserve_library_keys(s, project_id, keys, updated_inputs, edited_id):
+    updated_keys, _ = _library_citation_keys(updated_inputs)
+    changed = [ident for ident in updated_keys if ident != edited_id and keys[ident] != updated_keys[ident]]
+    if changed:
+        rows = s.scalars(select(SourcePaper).where(SourcePaper.project_id == project_id,
+                                                  SourcePaper.id.in_(changed)).with_for_update())
+        for row in rows:
+            row.data = _library_data(row.data, row.title, keys[row.id])
+
+
+def _assign_library_citation(data, title, used):
+    preferred = data.get('citation_key')
+    if not isinstance(preferred, str) or not preferred:
+        preferred = default_citation_key(data)
+    return _library_data(data, title, unique_citation_key(preferred, used))
+
+
 @router.post('/api/library/search')
 def search_library(body:dict=Body(...)):
     from research.literature.sources import search
@@ -32,18 +98,26 @@ def import_library(body:dict=Body(...)):
     saved=[]
     with Session.begin() as s:
         _lock_project(s,pid)
+        existing = _library_rows(s, pid)
+        keys, used = _library_citation_keys([(row.id, row.data) for row in existing])
         for paper in rows:
-            old=next((r for r in s.scalars(select(SourcePaper).where(SourcePaper.project_id==pid))
+            old=next((r for r in existing
                       if matches_publication(paper,r.data,r.title)),None)
-            if old: saved.append(asdict(old)); continue
-            r=SourcePaper(project_id=pid,title=paper.get('title','Imported paper'),data=paper,status='available'); s.add(r); s.flush()
+            if old: saved.append(_library_record(old, keys[old.id])); continue
+            title = paper.get('title', 'Imported paper')
+            data = _assign_library_citation(paper, title, used)
+            r=SourcePaper(project_id=pid,title=title,data=data,status='available'); s.add(r); s.flush()
+            keys[r.id] = data['citation_key']
+            existing.append(r)
             for passage in paper.get('passages',[]): s.add(SourcePassage(project_id=pid,title=r.title,data={'paper_id':r.id,**passage},status='available'))
             saved.append(asdict(r)); emit(s,pid,'artifact_available',{'kind':'library','id':r.id})
     return saved[0] if len(saved)==1 else {'records':saved}
 @router.get('/api/library/export-bibtex')
 def export_bibtex(project_id:str):
-    from research.literature.sources import bibtex
-    with Session() as s: records=[{**r.data,'title':r.title} for r in s.scalars(select(SourcePaper).where(SourcePaper.project_id==project_id))]
+    with Session() as s:
+        rows = _library_rows(s, project_id)
+        keys, _ = _library_citation_keys([(row.id, row.data) for row in rows])
+        records = [{**row.data, 'title': row.title, 'citation_key': keys[row.id]} for row in rows]
     return Response(bibtex(records),media_type='application/x-bibtex',headers={'Content-Disposition':'attachment; filename="references.bib"'})
 @router.get('/api/library/{ident}/passages')
 def passages(ident:str):
@@ -78,7 +152,10 @@ def reindex(ident:str):
         for passage in passages:
             s.add(SourcePassage(project_id=r.project_id,title=r.title,
                                 data={'paper_id':r.id,**passage},status='available'))
-        r.data={**r.data,'passages':passages,'reading_scope':'fulltext'}; r.revision+=1; touch_dependents(s,r.project_id,ident); return asdict(r)
+        keys, _ = _library_citation_keys(_library_key_inputs(s, pid))
+        data = {**r.data, 'passages': passages, 'reading_scope': 'fulltext'}
+        r.data = _library_data(data, r.title, keys[r.id])
+        r.revision+=1; touch_dependents(s,r.project_id,ident); return asdict(r)
 @router.post('/api/research/ideas')
 def generate_ideas(body:dict=Body(...)):
     with Session.begin() as s: return asdict(enqueue(s,body['project_id'],'ideas',body,body.get('request_id')))
@@ -509,21 +586,41 @@ def install_resource_routes(name,model):
         _lock_project(s,project_id)
         return get(s,model,ident,for_update=True)
     def listing(project_id:str,limit:int=100,offset:int=0):
-        with Session() as s: get(s,Project,project_id); return [asdict(r) for r in s.scalars(select(model).where(model.project_id==project_id).order_by(model.updated_at.desc()).limit(min(limit,500)).offset(max(0,offset)))]
+        with Session() as s:
+            get(s,Project,project_id)
+            rows = list(s.scalars(select(model).where(model.project_id==project_id).order_by(model.updated_at.desc()).limit(min(limit,500)).offset(max(0,offset))))
+            if model is SourcePaper:
+                keys, _ = _library_citation_keys(_library_key_inputs(s, project_id))
+                return [_library_record(row, keys[row.id]) for row in rows if row.id in keys]
+            return [asdict(row) for row in rows]
     def create(body:ResourceCreate):
         with Session.begin() as s:
             from services.worker.scheduler import _lock_project
             _lock_project(s,body.project_id)
             from services.interventions.dependencies import validate_bindings
             validate_bindings(s,body.project_id,body.data)
-            r=model(**body.model_dump()); s.add(r); s.flush(); emit(s,r.project_id,'artifact_available',{'kind':name,'id':r.id}); return asdict(r)
+            values = body.model_dump()
+            if model is SourcePaper:
+                _, used = _library_citation_keys(_library_key_inputs(s, body.project_id))
+                values['data'] = _assign_library_citation(values['data'], values['title'], used)
+            r=model(**values); s.add(r); s.flush(); emit(s,r.project_id,'artifact_available',{'kind':name,'id':r.id}); return asdict(r)
     def read(ident:str):
-        with Session() as s: return asdict(get(s,model,ident))
+        with Session() as s:
+            row = get(s,model,ident)
+            if model is SourcePaper:
+                keys, _ = _library_citation_keys(_library_key_inputs(s, row.project_id))
+                if row.id not in keys:
+                    error('NOT_FOUND', 'Research object missing', 404)
+                return _library_record(row, keys[row.id])
+            return asdict(row)
     def edit(ident:str,body:dict=Body(...)):
         with Session.begin() as s:
             # Project -> resource -> dependent records -> event cursor.
             r=lock_record(s,ident)
             if body.get('expected_revision',r.revision)!=r.revision: error('REVISION_CONFLICT','This research object changed',409)
+            if model is SourcePaper:
+                inputs = _library_key_inputs(s, r.project_id)
+                keys, used = _library_citation_keys(inputs)
             invalidated_figure=False
             if 'title' in body: r.title=body['title']
             if 'data' in body:
@@ -541,6 +638,15 @@ def install_resource_routes(name,model):
                     updated['visual_review_status']='stale'
                     invalidated_figure=True
                 r.data=updated
+            if model is SourcePaper:
+                key = keys[r.id]
+                requested = body.get('data', {}).get('citation_key')
+                if isinstance(requested, str) and requested and requested != key:
+                    used.discard(key.casefold())
+                    key = unique_citation_key(requested, used)
+                r.data = _library_data(r.data, r.title, key)
+                updated_inputs = [(row_id, r.data if row_id == ident else data) for row_id, data in inputs]
+                _preserve_library_keys(s, r.project_id, keys, updated_inputs, ident)
             if 'status' in body: r.status=body['status']
             if invalidated_figure: r.status='needs_review'
             r.revision+=1; touch_dependents(s,r.project_id,r.id); return asdict(r)
@@ -549,6 +655,12 @@ def install_resource_routes(name,model):
             r=lock_record(s,ident)
             touch_dependents(s,r.project_id,ident)
             if model is SourcePaper:
+                # Preserve the keys exposed for legacy rows before their
+                # original export positions change.
+                inputs = _library_key_inputs(s, r.project_id)
+                keys, _ = _library_citation_keys(inputs)
+                remaining = [(row_id, data) for row_id, data in inputs if row_id != ident]
+                _preserve_library_keys(s, r.project_id, keys, remaining, ident)
                 passages=s.scalars(select(SourcePassage).where(
                     SourcePassage.project_id==r.project_id
                 ))
@@ -732,7 +844,12 @@ def browser_read(body:dict=Body(...)):
     for key in ('text_path','screenshot_path'):
         if result.get(key): result[key]=str(Path(result[key]).relative_to(root))
     with Session.begin() as s:
-        r=SourcePaper(project_id=body['project_id'],title=result['title'] or body['url'],data={**result,'source':'public_web_page'},status='available'); s.add(r); s.flush(); emit(s,r.project_id,'artifact_available',{'kind':'library','id':r.id}); saved=asdict(r)
+        project_id = body['project_id']
+        _lock_project(s, project_id)
+        _, used = _library_citation_keys(_library_key_inputs(s, project_id))
+        title = result['title'] or body['url']
+        data = _assign_library_citation({**result, 'source': 'public_web_page'}, title, used)
+        r=SourcePaper(project_id=project_id,title=title,data=data,status='available'); s.add(r); s.flush(); emit(s,r.project_id,'artifact_available',{'kind':'library','id':r.id}); saved=asdict(r)
         saved['data']={**saved['data'],'passages':saved['data'].get('passages',[])[:1],
                        'passage_count':len(saved['data'].get('passages',[]))}
         return saved

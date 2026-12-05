@@ -286,6 +286,99 @@ def case_library_pdf_upload_invalidates_replaced_source(client, app):
         assert session.get(SourcePaper, source["id"]).revision == current_revision
 
 
+def case_library_citation_keys_match_project_export(client, app):
+    from unittest.mock import patch
+
+    from pybtex.database import parse_string
+    from services.api.common import project_dir
+    from services.api.db import Session, SourcePaper
+
+    def entry_keys(text):
+        return list(parse_string(text, "bibtex").entries)
+
+    project_id = create(client)["id"]
+    pdf_path = project_dir(project_id) / "library" / "legacy.pdf"
+    pdf_path.parent.mkdir(exist_ok=True)
+    pdf_path.write_bytes(pdf_bytes("Legacy text"))
+    with Session.begin() as session:
+        legacy = SourcePaper(project_id=project_id, title="Legacy paper", status="available", data={
+            "authors": ["Jane Smith"], "year": 2024, "doi": "10.9999/legacy",
+            "bibtex": "@article{stale-key, title={Legacy paper}}",
+            "pdf_path": "library/legacy.pdf",
+        })
+        session.add(legacy)
+        session.flush()
+        legacy_id = legacy.id
+        remaining_legacy = SourcePaper(
+            project_id=project_id, title="Another legacy paper", status="available",
+            data={"authors": ["Jane Smith"], "year": 2024, "doi": "10.9999/another-legacy"},
+        )
+        session.add(remaining_legacy)
+        session.flush()
+        remaining_legacy_id = remaining_legacy.id
+
+    items = [
+        {"title": [title], "author": [{"given": "Jane", "family": "Smith"}],
+         "published": {"date-parts": [[2024]]}, "DOI": doi}
+        for title, doi in [("First paper", "10.9999/first"), ("Second paper", "10.9999/second")]
+    ]
+    with patch("research.literature.sources._get") as get:
+        get.return_value.json.return_value = {"message": {"items": items}}
+        results = ok(client.post("/api/library/search", json={"query": "paper"}))["results"]
+
+    def save(paper):
+        return ok(client.post("/api/library/import", json={"project_id": project_id, "paper": paper}))
+
+    first, second = [save(result) for result in results]
+    assert entry_keys(first["data"]["bibtex"]) != entry_keys(second["data"]["bibtex"])
+    assert save(results[1])["data"]["bibtex"] == second["data"]["bibtex"]
+    custom = save({"title": "Imported key", "citation_key": "custom"})
+    collision = save({"title": "Another imported key", "citation_key": "CUSTOM"})
+    assert entry_keys(custom["data"]["bibtex"]) == ["custom"]
+    assert entry_keys(collision["data"]["bibtex"])[0].casefold() != "custom"
+    exported = client.get("/api/library/export-bibtex", params={"project_id": project_id})
+    assert exported.status_code == 200
+    entries = parse_string(exported.text, "bibtex").entries
+    assert len(entries) == 6
+    listed = ok(client.get("/api/library", params={"project_id": project_id}))
+    assert len(listed) == 6
+    for record in listed:
+        [key] = entry_keys(record["data"]["bibtex"])
+        assert entries[key].fields["title"] == record["title"]
+    [paged] = ok(client.get("/api/library", params={"project_id": project_id, "limit": 1, "offset": 2}))
+    [paged_key] = entry_keys(paged["data"]["bibtex"])
+    assert entries[paged_key].fields["title"] == paged["title"]
+    assert entries["Smith20240"].fields["title"] == "Legacy paper"
+    reindexed = ok(client.post(f"/api/library/{legacy_id}/reindex"))
+    assert entry_keys(reindexed["data"]["bibtex"]) == ["Smith20240"]
+    remaining_legacy_key = next(key for key, entry in entries.items()
+                                if entry.fields["title"] == "Another legacy paper")
+
+    ok(client.delete(f"/api/library/{legacy_id}"))
+    current = ok(client.get(f"/api/library/{remaining_legacy_id}"))
+    assert entry_keys(current["data"]["bibtex"]) == [remaining_legacy_key]
+
+    with Session.begin() as session:
+        duplicate_ids = []
+        for title in ["Older explicit key", "Later explicit key"]:
+            row = SourcePaper(project_id=project_id, title=title, status="available",
+                              data={"citation_key": "duplicate"})
+            session.add(row)
+            session.flush()
+            duplicate_ids.append(row.id)
+    older_id, later_id = duplicate_ids
+    current = ok(client.get(f"/api/library/{later_id}"))
+    [duplicate_key] = entry_keys(current["data"]["bibtex"])
+    assert duplicate_key == "duplicate-2"
+    ok(client.patch(f"/api/library/{older_id}", json={"data": {"citation_key": "renamed"}}))
+    exported = client.get("/api/library/export-bibtex", params={"project_id": project_id})
+    assert parse_string(exported.text, "bibtex").entries[duplicate_key].fields["title"] == "Later explicit key"
+
+    for record in [first, second, custom, collision]:
+        current = ok(client.get(f"/api/library/{record['id']}"))
+        assert entry_keys(current["data"]["bibtex"]) == entry_keys(record["data"]["bibtex"])
+
+
 def case_library_stable_identifiers_preserve_distinct_sources(client, app):
     project = create(client)
     title = "Shared editorial title"

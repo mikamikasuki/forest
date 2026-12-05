@@ -89,6 +89,25 @@ def _author_names(value):
     return names
 
 
+def default_citation_key(record: dict, index: int = 0) -> str:
+    authors = _author_names(record.get("authors"))
+    first_author = authors[0] if authors else "source"
+    surname = first_author.split(",", 1)[0].split()
+    stem = re.sub(r"[^a-zA-Z0-9]", "", surname[-1] if surname else "") or "source"
+    year = re.sub(r"[^a-zA-Z0-9]", "", str(record.get("year") or "")) or "nd"
+    return f"{stem}{year}{index}"
+
+
+def unique_citation_key(preferred: str, used: set[str]) -> str:
+    key = preferred
+    suffix = 2
+    while key.casefold() in used:
+        key = f"{preferred}-{suffix}"
+        suffix += 1
+    used.add(key.casefold())
+    return key
+
+
 def bibtex(records: list[dict]) -> str:
     entries = []
     for i, record in enumerate(records):
@@ -102,9 +121,7 @@ def bibtex(records: list[dict]) -> str:
             entry_type = "book"
         else:
             entry_type = "article"
-        first_author = authors[0] if authors else "source"
-        surname = first_author.split(",", 1)[0].split()[-1]
-        key = record.get("citation_key") or re.sub(r"[^a-zA-Z0-9]", "", surname) + str(record.get("year") or "nd") + str(i)
+        key = record.get("citation_key") or default_citation_key(record, i)
         fields = {"title": record.get("title"), "author": " and ".join(authors), "year": record.get("year"), "doi": record.get("doi"), "url": record.get("url"), "journal": record.get("journal"), "volume": record.get("volume"), "number": record.get("number"), "pages": record.get("pages")}
         if entry_type == "inproceedings":
             fields.pop("journal", None)
