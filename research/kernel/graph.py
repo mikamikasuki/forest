@@ -353,8 +353,10 @@ class GraphCommandService:
         def edge(source, target, relation="depends_on", **extra):
             require(source)
             require(target)
-            if not any(e["source"] == source and e["target"] == target and e.get("relation") == relation for e in graph["edges"]):
-                graph["edges"].append({"id": identifier(), "source": source, "target": target, "relation": relation, **extra})
+            if any(e["source"] == source and e["target"] == target and e.get("relation") == relation for e in graph["edges"]):
+                return False
+            graph["edges"].append({"id": identifier(), "source": source, "target": target, "relation": relation, **extra})
+            return True
 
         def remap_inputs(value, mapping):
             if isinstance(value, list):
@@ -521,11 +523,13 @@ class GraphCommandService:
             relation = params.get("relation", "depends_on")
             require(source)
             require(target)
+            category = "semantic" if relation in PROPAGATION else "layout"
             if operation == "add_dependency":
-                edge(source, target, relation, input_mapping=params.get("input_mapping", {}))
+                if edge(source, target, relation, input_mapping=params.get("input_mapping", {})):
+                    changed(target, category)
             else:
                 graph["edges"] = [e for e in graph["edges"] if not (e["source"] == source and e["target"] == target and e.get("relation") == relation)]
-            changed(target, "semantic" if relation in PROPAGATION else "layout")
+                changed(target, category)
         elif operation in {"fork_branch", "clone_subtree"}:
             origin = require()
             ids = _closure(graph, [origin["id"]]) if operation == "clone_subtree" or params.get("include_descendants") else {origin["id"]}

@@ -132,6 +132,24 @@ def test_semantic_change_propagates_selectively(tmp_path):
     assert get(result["graph"], "b")["deliverable_status"] == "needs_update"
 
 
+def test_readding_dependency_keeps_completed_results_current(tmp_path):
+    g = graph()
+    for nid in ("b", "c"):
+        get(g, nid).update(execution_status="completed", deliverable_status="available",
+                           results_current=True, needs_rerun=False,
+                           outputs=[{"path": f"results/{nid}.json", "revision": 0}])
+
+    result = apply(g, tmp_path, "add_dependency", source="a", target="b")
+    assert result["graph"]["edges"] == g["edges"]
+    assert result["graph"]["nodes"] == g["nodes"]
+    assert result["impact"]["affected_nodes"] == []
+
+    new_dependency = apply(g, tmp_path, "add_dependency", source="other", target="b")
+    assert "b" in new_dependency["impact"]["rerun_nodes"]
+    assert get(new_dependency["graph"], "b")["results_current"] is False
+    assert get(new_dependency["graph"], "c")["results_current"] is False
+
+
 def test_canvas_and_title_do_not_run_experiments(tmp_path):
     g = graph()
     for patch in ({"position": {"x": 42, "y": 6}}, {"title": "A clear name"}):
