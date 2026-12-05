@@ -373,6 +373,23 @@ def test_insert_before_and_after_change_execution_order(tmp_path):
     assert order.index("a") < order.index("first") < order.index("b") < order.index("last") < order.index("c")
 
 
+@pytest.mark.parametrize("explicit_edge", [False, True])
+def test_insert_after_orders_file_bound_consumer_without_rebinding(tmp_path, explicit_edge):
+    g = graph()
+    binding = {"node_id": "a", "path": "metrics.json"}
+    g["nodes"] = [node("a"), node("b", inputs=[binding])]
+    g["edges"] = [{"id": "ab", "source": "a", "target": "b", "relation": "depends_on"}] if explicit_edge else []
+    cmd = command(g, "insert_after", ["a"], node={"id": "z-review", "title": "Review"})
+    cmd["run"] = True
+
+    result = GraphCommandService(g, tmp_path).apply(cmd)
+
+    assert result["run_nodes"] == ["a", "z-review", "b"]
+    assert get(result["graph"], "b")["inputs"] == [binding]
+    assert sum(edge["source"] == "z-review" and edge["target"] == "b"
+               for edge in result["graph"]["edges"]) == 1
+
+
 def test_reparent_marks_or_rebinds_input(tmp_path):
     g = graph()
     get(g, "b")["inputs"] = [{"node_id": "a"}]
