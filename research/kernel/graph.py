@@ -562,14 +562,21 @@ class GraphCommandService:
                 nodes[new]["forked_from"] = old
         elif operation in {"insert_before", "insert_after"}:
             pivot = require()
+            before_insert = operation == "insert_before"
+            implicit_consumers = [
+                e["target"] for e in execution_edges(graph)
+                if e.get("implicit") and e["source"] == pivot["id"]
+            ] if not before_insert else []
             inserted_fields = params.get("node") or {k: v for k, v in params.items() if k in {"type", "title", "instructions", "config", "inputs", "position"}}
             inserted_fields.setdefault("title", "Inserted step")
             fresh = add(inserted_fields, pivot["branch_id"])
-            before_insert = operation == "insert_before"
             rewired = [e for e in graph["edges"] if e.get("relation") in EXECUTION and e["target" if before_insert else "source"] == pivot["id"]]
             graph["edges"] = [e for e in graph["edges"] if e not in rewired]
             for old in rewired:
                 edge(old["source"] if before_insert else fresh["id"], fresh["id"] if before_insert else old["target"], old.get("relation", "depends_on"), input_mapping=old.get("input_mapping", {}))
+            # Order these consumers after the new step while retaining their file bindings.
+            for target in implicit_consumers:
+                edge(fresh["id"], target)
             edge(fresh["id"], pivot["id"]) if before_insert else edge(pivot["id"], fresh["id"])
             changed(pivot)
         elif operation == "reparent_subtree":
