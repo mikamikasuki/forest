@@ -66,6 +66,37 @@ def test_resolve_branch_references_and_allow_local_override(tmp_path):
     assert resolve_branch_references(tmp_path, graph, "fork") == ([], [])
 
 
+def test_node_bound_input_uses_prerequisite_file_when_branch_copy_exists(tmp_path):
+    from pathlib import Path
+    from research.kernel.artifacts import ArtifactResolver
+    from services.worker.main import _resolve_run_input
+
+    graph = {
+        "project_id": "project",
+        "branches": [{"id": "main", "workspace": "branch"}],
+        "nodes": [{"id": "producer", "branch_id": "main"}],
+    }
+    branch_file = tmp_path / "branch" / "observations.csv"
+    run_file = tmp_path / "runs" / "producer-run" / "workspace" / branch_file.name
+    branch_file.parent.mkdir()
+    run_file.parent.mkdir(parents=True)
+    branch_file.write_text("score\n1\n")
+    run_file.write_text("score\n2\n")
+    resolver = ArtifactResolver(tmp_path, graph)
+    producer = SimpleNamespace(node_id="producer", output_path="runs/producer-run")
+    binding = {"node_id": "producer", "path": branch_file.name}
+
+    resolved = _resolve_run_input(resolver, binding, "main", [producer])
+    assert Path(resolved["path"]) == run_file
+    assert (tmp_path / resolved["relative_path"]).read_text() == "score\n2\n"
+    run_file.unlink()
+    assert _resolve_run_input(resolver, binding, "main", [producer])["error"] == "missing_file"
+    assert Path(_resolve_run_input(resolver, binding, "main", [])["path"]) == branch_file
+
+    explicit = {**binding, "project_scope": True, "path": "branch/observations.csv"}
+    assert Path(_resolve_run_input(resolver, explicit, "main", [producer])["path"]) == branch_file
+
+
 def test_materialize_duplicate_destinations_uses_nearest_binding(tmp_path):
     project = tmp_path / "project"
     old = project / "branches" / "main" / "data" / "train.csv"

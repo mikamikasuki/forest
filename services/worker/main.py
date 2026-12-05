@@ -127,6 +127,32 @@ def _lock_waiting_snapshot(session, value):
     return run
 
 
+def _resolve_run_input(resolver, reference, branch_id, prerequisites):
+    """Prefer the declared prerequisite's saved file for node-relative inputs."""
+    from research.kernel.artifacts import safe_path as artifact_path
+    from research.kernel.errors import GraphError
+
+    resolved = resolver.resolve(reference, branch_id)
+    if not reference.get('path') or not reference.get('node_id') or reference.get('project_scope'):
+        return resolved
+    if not resolved.get('available') and resolved.get('error') != 'missing_file':
+        return resolved
+
+    producer = next((run for run in prerequisites if run.node_id == reference['node_id']), None)
+    if producer is None:
+        return resolved
+
+    root = resolver.project_dir
+    try:
+        output = artifact_path(root, producer.output_path)
+        candidate = artifact_path(artifact_path(output, 'workspace'), reference['path'])
+    except GraphError as exc:
+        return {'available': False, 'error': exc.code}
+    if candidate.is_file():
+        return {'available': True, 'path': str(candidate), 'relative_path': str(candidate.relative_to(root))}
+    return {'available': False, 'error': 'missing_file'}
+
+
 def resume_live_process_for_dispatch(config, workspace, resource):
     """Continue a yielded local child only after its run passes admission."""
     if (config.get('execution_backend') != 'container' and
@@ -640,12 +666,7 @@ class WorkerLoop:
                 for reference in r.config.get('input_references',[]):
                     ref={'path':reference} if isinstance(reference,str) else dict(reference)
                     if not ref.get('path') and not ref.get('node_id'): continue
-                    actual=resolver.resolve(ref,r.branch_id)
-                    if not actual.get('available') and ref.get('path') and ref.get('node_id'):
-                        producer=next((d for d in deps if d.node_id==ref['node_id']),None)
-                        if producer:
-                            candidate=safe_path(project_dir(r.project_id),producer.output_path+'/workspace/'+ref['path'])
-                            if candidate.is_file(): actual={'available':True,'path':str(candidate),'relative_path':str(candidate.relative_to(project_dir(r.project_id)))}
+                    actual = _resolve_run_input(resolver, ref, r.branch_id, deps)
                     if not actual.get('available'): missing.append(ref)
                     elif actual.get('path'): bound.append({'source_path':actual['relative_path'],
                         'destination':ref.get('destination') or Path(ref['path']).name,
