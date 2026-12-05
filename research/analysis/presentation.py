@@ -742,9 +742,12 @@ def _paired(request, left, right, base_config):
             output['test_assumption'] = 'Independent pair differences with exchangeable signs under the null'
             n = len(delta)
             observed = abs(float(delta.mean()))
+            # Include floating-point ties with a relative tolerance so the tail
+            # comparison is invariant to positive changes of measurement units.
+            threshold = observed * (1 - 1e-14)
             if n <= 16:
                 signs = np.array(list(product((-1, 1), repeat=n)))
-                output['p_value'] = float(np.mean(np.abs((signs * delta).mean(axis=1)) >= observed - 1e-14))
+                output['p_value'] = float(np.mean(np.abs((signs * delta).mean(axis=1)) >= threshold))
             else:
                 rng = np.random.default_rng(config['seed'])
                 draws = config['samples']
@@ -752,7 +755,7 @@ def _paired(request, left, right, base_config):
                     raise ValueError('Monte Carlo permutation requires at least 100 integer draws')
                 extreme = 0
                 for _ in range(draws):
-                    extreme += abs(float(np.mean(rng.choice((-1, 1), n) * delta))) >= observed - 1e-14
+                    extreme += abs(float(np.mean(rng.choice((-1, 1), n) * delta))) >= threshold
                 output['p_value'] = (extreme + 1) / (draws + 1)
     return output
 

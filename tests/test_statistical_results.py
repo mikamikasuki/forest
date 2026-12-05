@@ -245,6 +245,26 @@ def test_permutation_p_value_is_null_based_not_percentile_tail():
     assert contrast['p_value'] == .25
 
 
+@pytest.mark.parametrize(('differences', 'expected_p'), [
+    pytest.param([1] * 8, 2 / 256, id='exact'),
+    pytest.param([1, 2, 3, 5, -1], 6 / 32, id='exact-ties'),
+    pytest.param([1] * 20, 1 / 2001, id='monte-carlo'),
+])
+def test_permutation_p_value_is_invariant_to_units(differences, expected_p):
+    comparison = {'candidate': 'candidate', 'baseline': 'baseline', 'test': 'permutation',
+                  'exchangeable_signs': True}
+    for scale, unit in [(1, 'pg'), (1e-15, 'kg')]:
+        rows = observations([scale] * len(differences), method='baseline')
+        rows += observations([(1 + delta) * scale for delta in differences], method='candidate')
+        run = explicit(rows, metrics={'score': {'direction': 'higher', 'unit': unit}},
+                       uncertainty={'type': 'sd', 'independent': True, 'seed': 0, 'samples': 2000},
+                       comparisons=[comparison])
+        contrast = build_statistical_results([run])['comparisons'][0]
+        assert contrast['improvement'] == pytest.approx(np.mean(differences) * scale, rel=1e-14, abs=0)
+        assert contrast['p_value'] == expected_p
+        assert contrast['adjusted_p'] == expected_p
+
+
 def test_holm_family_accounts_for_all_declared_tests():
     rows = observations([6, 8, 10, 12], method='candidate')
     rows += observations([1, 4, 6, 7], method='B')
