@@ -298,6 +298,18 @@ def materialize_branch_references(root, workspace, bindings, config=None, catalo
     return copied
 
 
+def conflicting_input_destinations(bindings):
+    """Find destinations shared by different explicit input files."""
+    sources = {}
+    conflicts = set()
+    for binding in bindings:
+        destination = os.path.normcase(os.path.normpath(binding['destination']))
+        source = os.path.normcase(os.path.normpath(binding['source_path']))
+        if sources.setdefault(destination, source) != source:
+            conflicts.add(destination)
+    return sorted(conflicts)
+
+
 def prepare_task_workspace(root, source_workspace, output, config):
     """Resume interrupted input preparation before running any model or fit."""
     from research.agents.processes import atomic_json
@@ -317,6 +329,10 @@ def prepare_task_workspace(root, source_workspace, output, config):
         # overwrite those with their original branch when migrating an old run.
         atomic_json(marker,{'status':'completed','legacy_existing_workspace':True})
         return
+    conflicts = conflicting_input_destinations(config.get('resolved_inputs', []))
+    if conflicts:
+        raise ValueError('Explicit inputs use the same destination. Assign distinct destinations: '
+                         + ', '.join(conflicts))
     atomic_json(marker,{'status':'preparing','source_workspace':str(source_workspace.relative_to(root)),
         'inputs':config.get('resolved_inputs',[]),
         'branch_references':config.get('resolved_branch_references',[])})

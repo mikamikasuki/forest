@@ -668,6 +668,16 @@ class WorkerLoop:
                         if not safe_path(project_dir(r.project_id),binding['source_path']).is_file()]
                 if missing:
                     r.status='waiting_input'; r.resource={**r.resource,'blocked_reason':'input_missing'}; r.error='Required input files are missing or unavailable: '+json.dumps(missing,ensure_ascii=False); emit(s,r.project_id,'run_changed',{'run_id':r.id,'status':r.status}); continue
+                from services.worker.execute import conflicting_input_destinations
+                conflicts = conflicting_input_destinations(bound)
+                if conflicts:
+                    r.status = 'waiting_input'
+                    r.resource = {**r.resource, 'blocked_reason': 'input_destination_conflict'}
+                    r.error = ('Explicit inputs use the same destination. Assign distinct destinations: '
+                               + ', '.join(conflicts))
+                    emit(s, r.project_id, 'run_changed', {'run_id': r.id, 'status': r.status,
+                         'blocked_reason': 'input_destination_conflict', 'error': r.error})
+                    continue
                 r.config={**r.config,'resolved_inputs':bound,'resolved_branch_references':branch_bound,
                     '_workspace_source_snapshot':r.config.get('_workspace_source_snapshot',branch.workspace if branch else '.')}
                 from services.api.verification import dispatch_verification

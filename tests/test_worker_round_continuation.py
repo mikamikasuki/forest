@@ -223,6 +223,35 @@ def test_workspace_preparation_resumes_partial_first_attempt_and_preserves_later
     assert (workspace/'method.py').read_text()=='agent progress after preparation'
 
 
+def test_workspace_preparation_rejects_conflicting_explicit_input_destinations(tmp_path):
+    from services.worker.execute import prepare_task_workspace
+
+    root = tmp_path / 'project'
+    branch = root / 'branch'
+    branch.mkdir(parents=True)
+    (root / 'first.csv').write_text('score\n11\n')
+    (root / 'second.csv').write_text('score\n29\n')
+    output = root / 'run'
+    workspace = output / 'workspace'
+    workspace.mkdir(parents=True)
+    bindings = [
+        {'source_path': 'first.csv', 'destination': 'observations.csv'},
+        {'source_path': 'second.csv', 'destination': './observations.csv'},
+    ]
+    config = {'resolved_inputs': bindings}
+
+    with pytest.raises(ValueError, match='distinct destinations: observations.csv'):
+        prepare_task_workspace(root, branch, output, config)
+    assert not (output / 'workspace_preparation.json').exists()
+    assert list(workspace.iterdir()) == []
+
+    bindings[0]['destination'] = 'a/observations.csv'
+    bindings[1]['destination'] = 'b/observations.csv'
+    prepare_task_workspace(root, branch, output, config)
+    assert (workspace / 'a/observations.csv').read_text() == 'score\n11\n'
+    assert (workspace / 'b/observations.csv').read_text() == 'score\n29\n'
+
+
 def test_graph_handoff_retains_live_job_time_and_capacity_reservation(tmp_path):
     import datetime as dt
     from research.agents.processes import ManagedProcesses
