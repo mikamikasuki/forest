@@ -78,7 +78,11 @@ def test_statistical_manuscript_review_assembles_revision_skill(tmp_path, monkey
     monkeypatch.setattr(narrative, '_has_statistical_visuals', lambda evidence, draft: True)
     monkeypatch.setattr(narrative, '_rows_and_refs', lambda evidence: {})
     monkeypatch.setattr(narrative, '_targets', lambda evidence, draft, rows: (
-        {(0, 0, 'text'): {'text': 'Observed prose.', '_locator': ('blocks', 0)}},
+        {(0, 0, 'text'): {
+            'section_index': 0, 'block_index': 0, 'field': 'text',
+            'text': 'Observed prose.', 'record_ids': [], 'visual_labels': ['fixture'],
+            'available_evidence_refs': [], '_locator': ('blocks', 0),
+        }},
         [{'fixture': 'visual'}],
     ))
     monkeypatch.setattr(planning_model, 'context_model_json', context_model_json)
