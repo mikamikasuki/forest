@@ -245,6 +245,28 @@ def test_permutation_p_value_is_null_based_not_percentile_tail():
     assert contrast['p_value'] == .25
 
 
+@pytest.mark.parametrize('pairs', [8, 20])
+def test_permutation_p_value_is_invariant_to_unit_conversion(pairs):
+    def comparison(scale, unit):
+        rows = observations([2 * scale] * pairs, method='candidate')
+        rows += observations([scale] * pairs, method='baseline')
+        run = explicit(rows, metrics={'score': {'direction': 'higher', 'unit': unit, 'precision': 2}},
+                       uncertainty={'type': 'sd', 'independent': True, 'samples': 2000, 'seed': 17},
+                       comparisons=[{'candidate': 'candidate', 'baseline': 'baseline',
+                                     'test': 'permutation', 'exchangeable_signs': True}])
+        return build_statistical_results([run])['comparisons'][0]
+
+    pg = comparison(1, 'pg')
+    kg = comparison(1e-15, 'kg')
+    assert kg['improvement'] == pytest.approx(pg['improvement'] * 1e-15, rel=1e-12, abs=0)
+    assert pg['p_value'] == kg['p_value']
+    assert pg['adjusted_p'] == kg['adjusted_p'] == pg['p_value']
+    if pairs == 8:
+        assert pg['p_value'] == 2 / 256
+    else:
+        assert 0 < pg['p_value'] < 0.01
+
+
 def test_holm_family_accounts_for_all_declared_tests():
     rows = observations([6, 8, 10, 12], method='candidate')
     rows += observations([1, 4, 6, 7], method='B')
