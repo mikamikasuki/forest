@@ -450,6 +450,29 @@ def test_undo_redo_restores_content_not_finished_process(tmp_path):
     assert redone["revision"] == 3
 
 
+def test_undo_redo_layout_preserves_unrelated_completed_run(tmp_path):
+    g = graph()
+    get(g, "other").update(execution_status="running", latest_run_id="completed-run",
+                           needs_rerun=True, context_stale=True)
+    moved = apply(g, tmp_path, "edit_node", ["a"], position={"x": 42, "y": 1})["graph"]
+    completed = get(moved, "other")
+    completed.update(execution_status="completed", result_revision=0, results_current=True,
+                     deliverable_status="ready_for_review", needs_rerun=False, context_stale=False,
+                     last_run_id="completed-run", verification_status="unverified",
+                     outputs=[{"kind": "run", "id": "completed-run", "path": "runs/completed-run/result.json"}])
+    expected = deepcopy(completed)
+
+    undone = apply(moved, tmp_path, "undo")
+    assert get(undone["graph"], "a")["position"] == get(g, "a")["position"]
+    assert get(undone["graph"], "other") == expected
+    assert undone["impact"]["rerun_nodes"] == []
+
+    redone = apply(undone["graph"], tmp_path, "redo")
+    assert get(redone["graph"], "a")["position"] == {"x": 42, "y": 1}
+    assert get(redone["graph"], "other") == expected
+    assert redone["impact"]["rerun_nodes"] == []
+
+
 def test_safe_artifacts_reject_traversal_and_symlink_escape(tmp_path):
     g = graph()
     resolver = ArtifactResolver(tmp_path, g)

@@ -20,7 +20,12 @@ EXECUTION = {"depends_on", "consumes"}
 PROPAGATION = EXECUTION | {"derived_from", "evidence", "cites"}
 VISUAL_FIELDS = {"position", "color", "collapsed", "selected", "width", "height", "group_id"}
 DISPLAY_FIELDS = {"title", "comments", "description"}
-RUNTIME_FIELDS = {"execution_status", "research_status", "last_run_id", "last_run_revision", "outputs", "last_result", "run_ids", "rerun_generation"}
+RUNTIME_FIELDS = {
+    "execution_status", "research_status", "deliverable_status", "latest_run_id",
+    "last_run_id", "last_run_revision", "result_revision", "outputs", "last_result", "run_ids",
+    "verification_status", "latest_verification_run_id", "rerun_generation",
+    "edited_during_run", "context_stale", "needs_rerun", "results_current",
+}
 OPERATIONS = {"add_node", "edit_node", "delete_node", "add_dependency", "remove_dependency", "fork_branch", "clone_subtree",
               "insert_before", "insert_after", "reparent_subtree", "merge_branches", "split_node", "group_nodes", "prune_branch",
               "restore_branch", "reopen_branch", "revise_goal", "set_main_branch", "apply_instruction_patch", "undo", "redo"}
@@ -726,7 +731,7 @@ class GraphCommandService:
                     if restored.get('status') == 'materializing' and live.get('status') != 'materializing':
                         restored['status'] = live.get('status', 'active')
             changes = []
-            ignored = RUNTIME_FIELDS | {"revision", "created_at", "updated_at", "edited_during_run", "context_stale", "needs_rerun", "results_current", "deliverable_status"}
+            ignored = RUNTIME_FIELDS | {"revision", "created_at", "updated_at"}
             for n in graph["nodes"]:
                 if n["id"] in current_nodes:
                     current = current_nodes[n["id"]]
@@ -737,6 +742,8 @@ class GraphCommandService:
                     for field in RUNTIME_FIELDS:
                         if field in current:
                             n[field] = deepcopy(current[field])
+                        else:
+                            n.pop(field, None)
                     n["revision"] = current.get("revision", 0) if category in {"layout", "display", "archive"} else max(n.get("revision", 0), current.get("revision", 0)) + 1
             for nid in set(_index(graph)) ^ set(current_nodes):
                 changes.append({"id": nid, "category": "semantic", "reason": "Restored graph structure; files and run records are retained"})
