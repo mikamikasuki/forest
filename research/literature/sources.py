@@ -317,7 +317,8 @@ def download_pdf(url, target):
     raise ValueError("Too many redirects")
 
 
-def import_identifier(identifier: str, output_dir: str | Path | None = None) -> dict:
+def import_identifier(identifier: str, output_dir: str | Path | None = None, *,
+                      pdf_staging_dir: Path | None = None) -> dict:
     value = identifier.strip()
     doi_input = urlsplit(value).path if value.startswith(("https://", "http://")) else value
     local = Path(value)
@@ -337,12 +338,14 @@ def import_identifier(identifier: str, output_dir: str | Path | None = None) -> 
             raise ValueError("An output directory is needed for PDF import")
         # Allocate per import, not per URL/basename: even a refreshed URL must
         # never replace the bytes referenced by an existing Library record.
-        path = download_pdf(value, Path(output_dir) / f"source-{uuid4().hex}.pdf")
+        download_dir = pdf_staging_dir if pdf_staging_dir is not None else Path(output_dir)
+        path = download_pdf(value, download_dir / f"source-{uuid4().hex}.pdf")
         record = {"title": Path(urlparse(value).path).stem, "authors": [], "year": None, "source": "public_pdf", "url": value, "pdf_path": path, "passages": extract_pdf(path), "read_scope": "full_text", "trusted_instructions": False}
     else:
         raise ValueError("Use a DOI, arXiv identifier/URL, public PDF URL, or local PDF path")
     record["bibtex"] = bibtex([record])
-    if output_dir:
+    # A staged PDF has no permanent path until the API accepts its Library record.
+    if output_dir and not (pdf_staging_dir is not None and record.get("source") == "public_pdf"):
         output = Path(output_dir)
         output.mkdir(parents=True, exist_ok=True)
         (output / "metadata.json").write_text(json.dumps(record, indent=2, ensure_ascii=False))

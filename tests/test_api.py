@@ -2709,6 +2709,62 @@ def case_cleanup_failed_removal_retains_retry_identity(client, app):
         assert not list(session.scalars(select(ObservedFile).where(ObservedFile.scope_id.in_(scope_ids))))
 
 
+def case_duplicate_public_pdf_import_keeps_only_the_saved_file(client, app):
+    from threading import Barrier
+    from unittest.mock import patch
+
+    from services.api.common import project_dir
+
+    project_id = create(client)["id"]
+    folder = project_dir(project_id) / "library"
+    original = pdf_bytes("Original public source")
+    updated = pdf_bytes("Updated public source")
+    payloads = iter([original, updated, updated])
+
+    def download(url, target):
+        target.write_bytes(next(payloads))
+        return str(target)
+
+    body = {"project_id": project_id, "identifier": "https://example.org/source.pdf"}
+    with patch("research.literature.sources.download_pdf", side_effect=download) as downloader:
+        saved = ok(client.post("/api/library/import", json=body))
+        duplicate = ok(client.post("/api/library/import", json=body))
+        assert downloader.call_count == 2
+        assert duplicate == saved
+        pdf = Path(saved["data"]["pdf_path"])
+        assert pdf.parent == folder
+        assert pdf.read_bytes() == original
+        assert [p["text"] for p in saved["data"]["passages"]] == ["Original public source"]
+        assert list(folder.glob("source-*.pdf")) == [pdf]
+
+        # A failure before commit also must not leave an unreferenced PDF.
+        with patch("services.api.resources.emit", side_effect=RuntimeError("fixture rollback")):
+            with pytest.raises(RuntimeError, match="fixture rollback"):
+                client.post("/api/library/import", json={
+                    **body, "identifier": "https://example.org/another.pdf",
+                })
+        assert list(folder.glob("source-*.pdf")) == [pdf]
+
+    ready = Barrier(2)
+
+    def overlapping_download(url, target):
+        target.write_bytes(updated)
+        ready.wait(timeout=5)
+        return str(target)
+
+    def import_concurrently(_):
+        return ok(client.post("/api/library/import", json={
+            **body, "identifier": "https://example.org/overlapping.pdf",
+        }))
+
+    with patch("research.literature.sources.download_pdf", side_effect=overlapping_download):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(import_concurrently, range(2))
+    assert first == second
+    assert set(folder.glob("source-*.pdf")) == {pdf, Path(first["data"]["pdf_path"])}
+    assert not list(folder.glob(".import-*"))
+
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 
