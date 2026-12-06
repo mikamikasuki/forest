@@ -130,7 +130,11 @@ root=pathlib.Path(ROOT).resolve(); page=[]; more=False; budget=0
 excluded={'node_modules','__pycache__','agent_session.json','secrets.json','credentials.json','model_context','planning_sessions','model_responses','venv'}
 # Sorted depth-first order and a cursor in that order; no full-tree materialization.
 found=not CURSOR
-for directory,dirs,files in os.walk(root,followlinks=False):
+def inventory_unavailable(_error):
+ # A failed traversal cannot establish that an unlisted file was deleted.
+ print(json.dumps({'scan_error':True}))
+ raise SystemExit
+for directory,dirs,files in os.walk(root,followlinks=False,onerror=inventory_unavailable):
  dirs[:]=sorted(v for v in dirs if not v.startswith('.') and v not in excluded and not (pathlib.Path(directory)/v).is_symlink())
  for name in sorted(files):
   p=pathlib.Path(directory)/name; relative=p.relative_to(root).as_posix()
