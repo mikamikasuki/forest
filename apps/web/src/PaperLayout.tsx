@@ -5,12 +5,22 @@ export type PaperTemplate = "article" | "iclr2027";
 export function paperTemplate(data: Json = {}): PaperTemplate {
   if (data.template === "iclr2027") return "iclr2027";
   if (data.template === "article") return "article";
-  const source = String(data.source || "").replace(/^\s*%.*$/gm, "");
-  return /\\usepackage(?:\[[^\]]*\])?\{[^}]*\biclr2027_conference\b[^}]*\}/.test(
-    source,
-  )
-    ? "iclr2027"
-    : "article";
+  // An odd number of backslashes escapes the percent sign.
+  const source = String(data.source || "").replace(
+    /(^|[^\\])((?:\\\\)*)%[^\r\n]*/gm,
+    "$1$2",
+  );
+  const imports = source.matchAll(
+    /\\usepackage\s*(?:\[[^\]]*\]\s*)?\{([^}]*)\}/g,
+  );
+  for (const [, packages] of imports) {
+    if (
+      packages.split(",").some((name) => name.trim() === "iclr2027_conference")
+    ) {
+      return "iclr2027";
+    }
+  }
+  return "article";
 }
 export type PaperLayoutConfig = {
   columns: "single" | "double";
