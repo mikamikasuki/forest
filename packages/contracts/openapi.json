@@ -13818,7 +13818,7 @@
                 }
               }
             },
-            "description": "Request validation or documented domain field validation failed."
+            "description": "INVALID_SOURCE_IDS"
           },
           "500": {
             "content": {
