@@ -678,10 +678,14 @@ def execute(run_id):
                     touch_dependents(s,pid,source_path)
         return result
     if kind=='review' and config.get('review_scope')=='statistics':
-        from research.validation.review import statistical_review_prompt,validate_statistical_review
+        from research.validation.review import (
+            source_bound_rerun_comparisons, statistical_review_prompt, validate_statistical_review,
+        )
         from research.planning.loop import planning_context
-        result,response=model_json(config,statistical_review_prompt(planning_context(pid)))
-        result=validate_statistical_review(result)
+        context = planning_context(pid)
+        rerun_comparisons = source_bound_rerun_comparisons(context)
+        result, response = model_json(config, statistical_review_prompt(context, rerun_comparisons=rerun_comparisons))
+        result = validate_statistical_review(result, rerun_comparisons=rerun_comparisons)
         (output/'statistical_review.json').write_text(json.dumps(result,indent=2,ensure_ascii=False))
         with Session.begin() as s:s.add(Review(project_id=pid,title='Statistical evidence review',data={**result,'run_id':run_id,'origin':'model_proposal'},status='proposed'))
         return result
