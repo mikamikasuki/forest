@@ -742,9 +742,10 @@ def _paired(request, left, right, base_config):
             output['test_assumption'] = 'Independent pair differences with exchangeable signs under the null'
             n = len(delta)
             observed = abs(float(delta.mean()))
-            # Include floating-point ties with a relative tolerance so the tail
-            # comparison is invariant to positive changes of measurement units.
-            threshold = observed * (1 - 1e-14)
+            # Scale the tie tolerance with the pair differences, since their
+            # signed mean can cancel to zero within rounding error.
+            tolerance = float((1e-14 * np.abs(delta)).mean())
+            threshold = observed - tolerance
             if n <= 16:
                 signs = np.array(list(product((-1, 1), repeat=n)))
                 output['p_value'] = float(np.mean(np.abs((signs * delta).mean(axis=1)) >= threshold))
