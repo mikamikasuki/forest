@@ -126,8 +126,11 @@ def passages(ident:str):
         return existing or r.data.get('passages',[])
 @router.post('/api/library/compare')
 def compare_papers(body:dict=Body(...)):
+    ids = body.get('ids')
+    if not isinstance(ids, list) or any(not isinstance(ident, str) for ident in ids):
+        error('INVALID_SOURCE_IDS', 'ids must be an array of source ID strings.', 422)
     with Session() as s:
-        records=[get(s,SourcePaper,ident) for ident in body['ids']]
+        records=[get(s,SourcePaper,ident) for ident in ids]
         if len({r.project_id for r in records})>1: error('CROSS_PROJECT','Sources must belong to one project')
         return {'papers':[{'id':r.id,'title':r.title,'abstract':r.data.get('abstract',''),'authors':r.data.get('authors',[]),'year':r.data.get('year'),'reading_scope':r.data.get('reading_scope','metadata/abstract'),'notes':r.data.get('notes',''),'evidence_label':'REPORTED'} for r in records]}
 @router.post('/api/library/{ident}/reindex')

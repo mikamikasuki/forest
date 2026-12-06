@@ -647,7 +647,7 @@ operation("get", "/api/library/export-bibtex", "Literature", "Export project bib
 operation("get", "/api/library/{ident}/passages", "Literature", "Read saved source passages",
     "Return a bare array of SourcePassage RecordItems when indexed passage rows exist, otherwise the source data.passages array. Raw fallback passage objects can have page/text/source_url rather than record IDs.", array({"anyOf": [ref("RecordItem"), J]}), errors={404: "NOT_FOUND"})
 operation("post", "/api/library/compare", "Literature", "Compare selected source metadata",
-    "ids selects sources in one project. Return papers with title/abstract/authors/year/reading_scope/notes and REPORTED label. This compares records, not verified experimental effects.", ref("LibraryCompareResult"), body="IdListRequest", errors={400: "CROSS_PROJECT", 404: "NOT_FOUND"})
+    "ids selects sources in one project. Return papers with title/abstract/authors/year/reading_scope/notes and REPORTED label. This compares records, not verified experimental effects.", ref("LibraryCompareResult"), body="IdListRequest", errors={400: "CROSS_PROJECT", 404: "NOT_FOUND", 422: "INVALID_SOURCE_IDS"})
 operation("post", "/api/library/{ident}/reindex", "Literature", "Extract passages from a saved PDF",
     "Require data.pdf_path or fulltext_path within the project. Replace data.passages, set reading_scope=fulltext, increment the source resource revision and mark consuming material stale.", ref("RecordItem"), errors={403: "PATH_ESCAPE", 404: "NOT_FOUND or MISSING_ARTIFACT", 409: "FULLTEXT_UNAVAILABLE"})
 operation("post", "/api/browser/read", "Literature", "Import a public web-page reading",
