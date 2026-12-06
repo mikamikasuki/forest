@@ -2709,6 +2709,49 @@ def case_cleanup_failed_removal_retains_retry_identity(client, app):
         assert not list(session.scalars(select(ObservedFile).where(ObservedFile.scope_id.in_(scope_ids))))
 
 
+def case_concurrent_research_config_edits(client, app):
+    from threading import Barrier
+    from unittest.mock import patch
+
+    from services.api import research_runtime
+
+    for secondary, update in (
+        ("publication", {"datasets": 4}),
+        ("objective", {"metric": "f1", "direction": "max"}),
+    ):
+        project = create(client)
+        endpoint = f"/api/projects/{project['id']}"
+        reads = Barrier(2)
+        real_get = research_runtime.get
+
+        def read_without_lock(*args, **kwargs):
+            row = real_get(*args, **kwargs)
+            # A reader that bypasses the project writer lock must see the
+            # same snapshot as the other concurrent request.
+            reads.wait(timeout=5)
+            return row
+
+        with patch.object(research_runtime, "get", side_effect=read_without_lock):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(client.patch, f"{endpoint}/publication", json={"accepted_papers": 16})
+                second = pool.submit(client.patch, f"{endpoint}/{secondary}", json=update)
+                first_result, second_result = ok(first.result(timeout=10)), ok(second.result(timeout=10))
+
+        saved = ok(client.get(endpoint))
+        assert saved["revision"] == project["revision"] + 2
+        assert first_result["profile"]["accepted_papers"] == 16
+        assert saved["config"]["publication_profile"]["accepted_papers"] == 16
+        if secondary == "publication":
+            assert sorted([first_result["revision"], second_result["revision"]]) == [
+                project["revision"] + 1, project["revision"] + 2,
+            ]
+            assert saved["config"]["publication_profile"]["datasets"] == 4
+        else:
+            assert saved["config"]["objective"] == second_result
+            assert second_result["metric"] == "f1"
+            assert second_result["direction"] == "max"
+
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 
