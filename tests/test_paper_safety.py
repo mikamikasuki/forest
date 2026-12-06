@@ -105,6 +105,32 @@ def case_manual_edits_proposal_and_safe_apply(client):
     assert ok(client.get('/api/reviews/' + fresh['review_id']))['status'] == 'applied'
 
 
+def case_generated_bundle_preserves_manually_edited_asset(client):
+    from services.api.common import project_dir
+    pid = project(client)
+    assert publish(pid, enqueue_generation(pid), bundle(pid, 'initial', 'Initial.'))['publication'] == 'applied'
+    paper = ok(client.get('/api/papers/' + pid))
+    pending = enqueue_generation(pid)
+
+    api_file = '/api/projects/' + pid + '/file'
+    relative = 'paper/results_macros.tex'
+    revision = ok(client.get(api_file, params={'path': relative}))['revision']
+    owner_text = '% Owner-edited macro'
+    ok(client.put(api_file, json={'path': relative, 'content': owner_text, 'expected_revision': revision}))
+
+    edited = ok(client.get('/api/papers/' + pid))
+    assert edited['revision'] == paper['revision'] + 1
+    assert edited['data']['manually_edited'] is True
+    assert edited['data']['source'] == paper['data']['source']
+    assert edited['data']['bibtex'] == paper['data']['bibtex']
+    assert edited['status'] == 'needs_update'
+
+    for run, name in [(pending, 'pending'), (enqueue_generation(pid), 'fresh')]:
+        proposal = publish(pid, run, bundle(pid, name, 'Replacement.'))
+        assert proposal['publication'] == 'proposed'
+        assert (project_dir(pid) / relative).read_text() == owner_text
+
+
 def case_failed_second_file_restores_the_manuscript_pair(client):
     from fastapi.testclient import TestClient
     from services.api.common import project_dir
