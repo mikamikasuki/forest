@@ -81,7 +81,7 @@ def test_statistical_manuscript_review_assembles_revision_skill(tmp_path, monkey
         {(0, 0, 'text'): {
             'section_index': 0, 'block_index': 0, 'field': 'text',
             'text': 'Observed prose.', 'record_ids': [], 'visual_labels': ['fixture'],
-            'available_evidence_refs': [], '_locator': ('blocks', 0),
+            'available_evidence_refs': [], '_visual_keys': [(0, 0)], '_locator': ('blocks', 0),
         }},
         [{'fixture': 'visual'}],
     ))

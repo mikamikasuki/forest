@@ -351,3 +351,49 @@ def test_labels_in_a_linked_target_cannot_reassign_numeric_claims(context):
     ]
     with pytest.raises(ValueError, match='bare numbers'):
         review_statistical_explanations(revise(proposed), evidence, draft)
+
+
+@pytest.mark.parametrize('panels', [True, False])
+def test_unlabeled_visual_blocks_do_not_share_numeric_protection(context, panels):
+    evidence, draft = context
+    figures = [
+        {'type': 'figure', 'panels': [{'figure_id': 'curve-b'}], 'caption': 'Observed accuracy is 0.81.'},
+        {'type': 'figure', 'panels': [{'figure_id': 'curve-b'}], 'caption': 'Unfortunately, fixed-budget accuracy.'},
+    ]
+    if not panels:
+        for figure in figures:
+            figure.pop('panels')
+            figure['figure_id'] = 'curve-b'
+    draft['sections'][1]['blocks'] = figures
+    from research.paper.structure import validate_structure
+    validate_structure(draft, evidence)
+    proposed = edit(block=1, field='caption', refs=['mean-b'])
+    revised, report = review_statistical_explanations(revise([proposed]), evidence, draft)
+    assert revised['sections'][1]['blocks'][1]['caption'] == 'fixed-budget accuracy.'
+    assert revised['sections'][1]['blocks'][0] == figures[0]
+    assert report['status'] == 'revised'
+
+
+def test_unlabeled_visual_keeps_numeric_protection_across_its_own_targets(context):
+    evidence, draft = context
+    draft['sections'][1]['blocks'] = [
+        {'type': 'paragraph', 'id': 'numeric-caption-owner', 'text': 'Observed accuracy is 0.81.'},
+        {'type': 'figure', 'panels': [{'figure_id': 'curve-b'}],
+         'anchor': {'after': 'numeric-caption-owner'}, 'caption': 'Unfortunately, fixed-budget accuracy.'},
+    ]
+    with pytest.raises(ValueError, match='bare numbers'):
+        review_statistical_explanations(revise([edit(block=1, field='caption', refs=['mean-b'])]), evidence, draft)
+
+
+def test_shared_paragraph_keeps_each_originating_visual_group(context):
+    evidence, draft = context
+    draft['sections'][1]['blocks'] = [
+        {'type': 'figure', 'panels': [{'figure_id': 'curve-b'}], 'caption': 'Accuracy is 0.81.'},
+        {'type': 'paragraph', 'id': 'shared', 'text': 'Unfortunately, the comparison is conditional.'},
+        {'type': 'figure', 'panels': [{'figure_id': 'curve-b'}], 'caption': 'Fixed-budget accuracy.'},
+    ]
+    reviewer = revise([edit(block=1, refs=['mean-b'])])
+    with pytest.raises(ValueError, match='bare numbers'):
+        review_statistical_explanations(reviewer, evidence, draft)
+    payload = json.loads(reviewer.calls[0][1]['content'])
+    assert all('_visual_keys' not in target for target in payload['targets'])

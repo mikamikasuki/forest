@@ -119,14 +119,16 @@ def _targets(evidence, draft, rows):
     targets, visuals = {}, []
     sections = draft.get('sections', []) + draft.get('appendices', [])
 
-    def add(section_index, block_index, field, value, row_ids, locator, visual_label):
+    def add(section_index, block_index, field, value, row_ids, locator, visual_label, visual_key=None):
         key = (section_index, block_index, field)
         if key not in targets:
             targets[key] = {'section_index': section_index, 'block_index': block_index, 'field': field,
-                            'text': value, 'record_ids': [], 'visual_labels': [], '_locator': locator}
+                            'text': value, 'record_ids': [], 'visual_labels': [], '_visual_keys': [], '_locator': locator}
         target = targets[key]
         target['record_ids'] = list(dict.fromkeys([*target['record_ids'], *row_ids]))
         target['visual_labels'] = list(dict.fromkeys([*target['visual_labels'], visual_label]))
+        if visual_key is not None and visual_key not in target['_visual_keys']:
+            target['_visual_keys'].append(visual_key)
 
     for section_index, section in enumerate(sections):
         authored = _authored(section)
@@ -149,7 +151,7 @@ def _targets(evidence, draft, rows):
                             'visual': deepcopy(block), 'actual_figure_context': deepcopy(context),
                             'computed_records': [rows[identifier] for identifier in row_ids]})
             if isinstance(block.get('caption'), str):
-                add(section_index, block_index, 'caption', block['caption'], row_ids, locator, label)
+                add(section_index, block_index, 'caption', block['caption'], row_ids, locator, label, (section_index, block_index))
             anchor = block.get('anchor', {}).get('after')
             owner = next((item for item in paragraphs if item[1].get('id') == anchor), None) if anchor else None
             if owner is None and block.get('label'):
@@ -170,7 +172,7 @@ def _targets(evidence, draft, rows):
                 if matched:
                     neighbors.append(matched)
             for paragraph_index, paragraph, paragraph_locator in neighbors:
-                add(section_index, paragraph_index, 'text', paragraph['text'], row_ids, paragraph_locator, label)
+                add(section_index, paragraph_index, 'text', paragraph['text'], row_ids, paragraph_locator, label, (section_index, block_index))
     if not visuals:
         return {}, []
     all_ids = list(dict.fromkeys(identifier for target in targets.values() for identifier in target['record_ids']))
@@ -219,7 +221,7 @@ def review_statistical_explanations(client, evidence, draft):
         return revised, {'status': 'not_applicable', 'actual_model_call': False, 'reviewed_targets': 0}
     if client is None or not callable(getattr(client, 'complete', None)):
         raise ValueError('Statistical explanations require an actual semantic-review provider')
-    payload = {'targets': [{key: value for key, value in target.items() if key != '_locator'}
+    payload = {'targets': [{key: value for key, value in target.items() if key not in {'_locator', '_visual_keys'}}
                            for target in targets.values()], 'statistical_visuals': visuals,
                'full_statistics': evidence['statistics'], 'metric_bindings': evidence.get('metrics', []),
                'method_context': [{'run_id': run['id'], 'method_context': run.get('method_context', {})}
@@ -244,10 +246,10 @@ def review_statistical_explanations(client, evidence, draft):
             parse_result=False, output_stage='manuscript_revision')
     result = _parse_response(response)
     visuals_with_bare_numbers = {
-        (target['section_index'], label)
+        visual_key
         for target in targets.values()
         if target['section_index'] is not None and _number_counts(target['text'])
-        for label in target['visual_labels']
+        for visual_key in target['_visual_keys']
     }
     changes = {}
     required = {'section_index', 'block_index', 'field', 'before', 'after', 'reason', 'evidence_refs'}
@@ -295,8 +297,8 @@ def review_statistical_explanations(client, evidence, draft):
         if not text.strip() or _number_counts(text) - _number_counts(target['text']):
             raise ValueError('Statistical explanation needs_draft_repair: added numerical assertions require actual bindings')
         if _number_counts(target['text']) or any(
-            (target['section_index'], label) in visuals_with_bare_numbers
-            for label in target['visual_labels']
+            visual_key in visuals_with_bare_numbers
+            for visual_key in target['_visual_keys']
         ):
             raise ValueError('Statistical explanation needs_draft_repair: targets linked to bare numbers require field-specific bindings')
         collection, index = target['_locator']
