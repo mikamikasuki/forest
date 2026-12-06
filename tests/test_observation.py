@@ -359,6 +359,33 @@ def scenario():
     capture(new.id,{'files':[{'path':'result.json','content':'{"value":-1}','size':12}]},'current-attempt')
     with Session() as s:
         saved=s.scalar(select(ObservedFile).where(ObservedFile.scope_id==remote_id));assert saved.content==b'{"value":-1}' and saved.attempt_id=='current-attempt'
+        scan_generation=s.get(ObservationScope,remote_id).scan_generation
+
+    # Execute the actual inventory program locally. A failed walk must not
+    # replace the saved inventory with an empty one.
+    from runners.remote import RemoteRunner
+    remote_dir=root.parent/'observation-remote'
+    remote_job={'workdir': str(remote_dir)}
+    runner=RemoteRunner({'hostname':'example.invalid','username':'test'})
+    with patch.object(runner,'command',side_effect=lambda argv: subprocess.check_output(argv,text=True)):
+        observed=runner.observe(remote_job)
+        capture(new.id,observed,'current-attempt')
+        with Session() as s:
+            saved=s.scalar(select(ObservedFile).where(ObservedFile.scope_id==remote_id))
+            scope=s.get(ObservationScope,remote_id)
+            assert saved.state=='available' and saved.content==b'{"value":-1}'
+            assert scope.coverage=='unavailable' and scope.error
+            assert scope.scan_generation==scan_generation
+
+        remote_dir.mkdir()
+        observed=runner.observe(remote_job)
+        capture(new.id,observed,'current-attempt')
+        with Session() as s:
+            saved=s.scalar(select(ObservedFile).where(ObservedFile.scope_id==remote_id))
+            scope=s.get(ObservationScope,remote_id)
+            assert saved.state=='deleted' and saved.content is None
+            assert scope.coverage=='complete' and scope.error is None
+            assert scope.scan_generation==scan_generation+1
     # Pool contention in the real SSE handler must leave the event loop runnable.
     import asyncio
     from starlette.requests import Request

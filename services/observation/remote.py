@@ -21,6 +21,10 @@ def capture(run_id, observation, attempt_id=None):
         if not scope: return
         if not observation:
             scope.coverage='unavailable'; scope.error='Remote host disconnected; last observations retained'; return
+        if observation.get('scan_error'):
+            scope.coverage='unavailable'
+            scope.error='Remote inventory scan failed; last observations retained'
+            return
         if not observation.get('cursor_found',True):
             scope.coverage='partial'; scope.error='Remote inventory cursor disappeared; next pass restarts'; return
         scope.coverage='partial' if observation.get('has_more') else 'complete'; scope.error=None
