@@ -969,6 +969,30 @@ def case_export_import_reference_roundtrip(client, app):
     assert ok(client.get(f"/api/runs/{new_runs[0]['id']}/output"))["text"] == "actual saved output\n"
 
 
+def case_project_export_validates_path_prefixes(client, app):
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}"
+    for name in ("keep.txt", "other.txt"):
+        ok(client.put(f"{endpoint}/file", json={"path": name, "content": name}))
+
+    for paths in (None, "keep.txt", {}, 1, [1], ["keep.txt", None]):
+        detail = ok(client.post(f"{endpoint}/export", json={"paths": paths}), 422)["detail"]
+        assert detail["code"] == "INVALID_EXPORT_PATHS"
+        assert detail["retryable"] is False
+
+    for body, included in (
+        ({}, {"files/keep.txt", "files/other.txt"}),
+        ({"paths": []}, {"files/keep.txt", "files/other.txt"}),
+        ({"paths": ["keep"]}, {"files/keep.txt"}),
+    ):
+        response = client.post(f"{endpoint}/export", json=body)
+        assert response.status_code == 200, response.text
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            assert set(archive.namelist()) & {"files/keep.txt", "files/other.txt"} == included
+            manifest = json.loads(archive.read("forest-project.json"))
+            assert manifest["project"]["id"] == project["id"]
+
+
 def case_export_rejects_oversized_files_and_keeps_boundary_roundtrip(client, app):
     p = create(client)
     root = Path(os.environ["FOREST_DATA_DIR"]) / "projects" / p["id"]
