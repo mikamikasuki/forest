@@ -286,6 +286,37 @@ def case_library_pdf_upload_invalidates_replaced_source(client, app):
         assert session.get(SourcePaper, source["id"]).revision == current_revision
 
 
+def case_library_search_validates_parameters_before_provider_call(client, app):
+    from unittest.mock import patch
+
+    endpoint = "/api/library/search"
+    with patch("research.literature.sources.search", return_value=[]) as search:
+        for body, code in (
+            ({}, "INVALID_SEARCH_QUERY"),
+            ({"query": None}, "INVALID_SEARCH_QUERY"),
+            ({"query": "   "}, "INVALID_SEARCH_QUERY"),
+            ({"query": 123}, "INVALID_SEARCH_QUERY"),
+            ({"query": "test", "source": []}, "INVALID_SEARCH_SOURCE"),
+            ({"query": "test", "source": "unknown"}, "INVALID_SEARCH_SOURCE"),
+            ({"query": "test", "limit": "8"}, "INVALID_SEARCH_LIMIT"),
+            ({"query": "test", "limit": True}, "INVALID_SEARCH_LIMIT"),
+        ):
+            detail = ok(client.post(endpoint, json=body), 422)["detail"]
+            assert detail["code"] == code
+            assert detail["retryable"] is False
+        search.assert_not_called()
+
+        assert ok(client.post(endpoint, json={"query": "test"})) == {"results": []}
+        search.assert_called_once_with("test", "crossref", 8)
+        assert ok(client.post(endpoint, json={"query": "test", "source": "arxiv", "limit": 50})) == {"results": []}
+        search.assert_called_with("test", "arxiv", 30)
+
+        search.side_effect = RuntimeError("provider unavailable")
+        detail = ok(client.post(endpoint, json={"query": "test"}), 502)["detail"]
+        assert detail["code"] == "LITERATURE_SEARCH_FAILED"
+        assert detail["retryable"] is True
+
+
 def case_library_citation_keys_match_project_export(client, app):
     from unittest.mock import patch
 

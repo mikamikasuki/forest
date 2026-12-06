@@ -82,7 +82,16 @@ def _assign_library_citation(data, title, used):
 @router.post('/api/library/search')
 def search_library(body:dict=Body(...)):
     from research.literature.sources import search
-    try: result=search(body['query'],body.get('source','crossref'),min(int(body.get('limit',8)),30)); return {'results':result}
+    query = body.get('query')
+    source = body.get('source', 'crossref')
+    limit = body.get('limit', 8)
+    if not isinstance(query, str) or not query.strip():
+        error('INVALID_SEARCH_QUERY', 'query must be a nonempty string.', 422)
+    if source not in ('crossref', 'arxiv'):
+        error('INVALID_SEARCH_SOURCE', 'source must be crossref or arxiv.', 422)
+    if not isinstance(limit, int) or isinstance(limit, bool):
+        error('INVALID_SEARCH_LIMIT', 'limit must be an integer.', 422)
+    try: result=search(query,source,min(limit,30)); return {'results':result}
     except Exception as exc: error('LITERATURE_SEARCH_FAILED',str(exc),502,'Try the other source or import a DOI.',True)
 @router.post('/api/library/import')
 def import_library(body:dict=Body(...)):

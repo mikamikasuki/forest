@@ -1118,7 +1118,7 @@ Body: `application/json`: `LibrarySearchRequest`; required.
 
 Success `200`: `application/json`: `LibrarySearchResult`.
 
-Known domain failures: `502` LITERATURE_SEARCH_FAILED (retryable).
+Known domain failures: `422` INVALID_SEARCH_QUERY or INVALID_SEARCH_SOURCE or INVALID_SEARCH_LIMIT; `502` LITERATURE_SEARCH_FAILED (retryable).
 
 #### `GET /api/library/{ident}/passages`
 
