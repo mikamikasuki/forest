@@ -343,6 +343,38 @@ def case_files_creates_protected_manuscript_before_studio(client):
     assert publish(pid, enqueue_generation(pid), bundle(pid, 'new', 'Generated. '))['publication'] == 'proposed'
 
 
+def case_replacement_bundle_retires_only_unchanged_generated_assets(client):
+    from services.api.common import project_dir
+
+    pid = project(client)
+    root = project_dir(pid)
+    initial = bundle(pid, 'retired-bundle', 'Initial manuscript. ')
+    old_bundle = root / initial['source_dir']
+    (old_bundle / 'assets').mkdir()
+    (old_bundle / 'assets/retired.csv').write_text('obsolete generated data')
+    (old_bundle / 'assets/retained.csv').write_text('generated draft')
+    assert publish(pid, enqueue_generation(pid), initial)['publication'] == 'applied'
+
+    working = root / 'paper'
+    (working / 'assets/retained.csv').write_text('owner revision')
+    (working / 'assets/local.csv').write_text('owner-only data')
+    replacement = bundle(pid, 'replacement-bundle', 'Replacement manuscript. ')
+    new_bundle = root / replacement['source_dir']
+    (new_bundle / 'assets').mkdir()
+    (new_bundle / 'assets/current.csv').write_text('new generated data')
+    assert publish(pid, enqueue_generation(pid), replacement)['publication'] == 'applied'
+
+    assert not (working / 'assets/retired.csv').exists()
+    assert (old_bundle / 'assets/retired.csv').read_text() == 'obsolete generated data'
+    response = client.post('/api/papers/' + pid + '/export', json={'format': 'source'})
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert 'assets/retired.csv' not in archive.namelist()
+        assert archive.read('assets/retained.csv') == b'owner revision'
+        assert archive.read('assets/local.csv') == b'owner-only data'
+        assert archive.read('assets/current.csv') == b'new generated data'
+
+
 def case_standalone_source_zip_compiles(client):
     from services.api.common import project_dir
     from research.paper.manuscript import compile_paper
