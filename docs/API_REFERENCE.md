@@ -693,7 +693,7 @@ Body: `application/json`: `ProjectExportRequest`; optional.
 
 Success `200`: `application/zip`: `string`.
 
-Known domain failures: `404` NOT_FOUND; `413` EXPORT_FILE_TOO_LARGE.
+Known domain failures: `404` NOT_FOUND; `413` EXPORT_FILE_TOO_LARGE; `422` INVALID_EXPORT_PATHS.
 
 #### `DELETE /api/projects/{ident}/file`
 
