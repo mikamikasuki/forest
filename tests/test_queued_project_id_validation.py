@@ -98,6 +98,52 @@ def case_valid_project_id_preserves_behavior(client):
     assert invalid_scope.json()['detail']['code'] == 'INVALID_SCOPE', invalid_scope.text[:2000]
 
 
+def _insert_run(project_id, status):
+    from services.api.db import Session, TaskRun
+
+    with Session.begin() as session:
+        run = TaskRun(project_id=project_id, request_id=uuid4().hex,
+                      kind='experiment', status=status)
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    return run_id
+
+
+def case_completed_run_in_same_project_is_accepted(client):
+    project = create(client)
+    run_id = _insert_run(project['id'], 'completed')
+    run = ok(client.post('/api/analysis/run', json={
+        'project_id': project['id'], 'analysis_type': 'descriptive',
+        'run_ids': [run_id], 'request_id': uuid4().hex}))
+    assert run['kind'] == 'analysis', run
+    assert run['status'] == 'queued', run
+    assert run['config']['run_ids'] == [run_id], run['config']
+
+
+def case_completed_run_from_another_project_returns_cross_project(client):
+    project = create(client)
+    other = create(client)
+    run_id = _insert_run(other['id'], 'completed')
+    response = client.post('/api/analysis/run', json={
+        'project_id': project['id'], 'analysis_type': 'descriptive',
+        'run_ids': [run_id], 'request_id': uuid4().hex})
+    assert response.status_code == 422, response.text[:2000]
+    detail = response.json()['detail']
+    assert detail['code'] == 'CROSS_PROJECT', detail
+
+
+def case_noncompleted_run_in_same_project_returns_ineligible(client):
+    project = create(client)
+    run_id = _insert_run(project['id'], 'running')
+    response = client.post('/api/analysis/run', json={
+        'project_id': project['id'], 'analysis_type': 'descriptive',
+        'run_ids': [run_id], 'request_id': uuid4().hex})
+    assert response.status_code == 422, response.text[:2000]
+    detail = response.json()['detail']
+    assert detail['code'] == 'INELIGIBLE_RUNS', detail
+
+
 CASES = [name.removeprefix('case_') for name in list(globals()) if name.startswith('case_')]
 
 
