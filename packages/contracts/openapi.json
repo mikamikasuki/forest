@@ -14144,7 +14144,7 @@
                 }
               }
             },
-            "description": "Request validation or documented domain field validation failed."
+            "description": "INVALID_SEARCH_QUERY or INVALID_SEARCH_SOURCE or INVALID_SEARCH_LIMIT"
           },
           "500": {
             "content": {
