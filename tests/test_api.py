@@ -1481,6 +1481,66 @@ def case_real_provider_failure_and_local_host(client, app):
     assert secrets_path.stat().st_mode & 0o077 == 0
 
 
+def case_evaluation_feedback_follows_declared_scope(client, app):
+    from services.api.db import Session, TaskRun
+
+    project = create(client)
+    project_id = project["id"]
+    with Session.begin() as session:
+        run = TaskRun(project_id=project_id, request_id="selection-run", kind="experiment", status="completed")
+        session.add(run)
+        session.flush()
+        feedback_id = run.id
+
+    path = f"/api/projects/{project_id}/evaluation-protocols"
+    selection = {"dataset": "selection-data", "dataset_version": "v1", "split": "validation"}
+    confirmation = {"dataset": "fresh-confirmation-data", "dataset_version": "v2", "split": "held-out"}
+
+    def revise(definition, previous=None, **fields):
+        version = ({
+            "protocol_id": previous["protocol_id"],
+            "expected_protocol_revision": previous["revision"],
+        } if previous else {})
+        return ok(client.post(path, json={
+            **version, "definition": definition, "classification": "independent_confirmation", **fields,
+        }))
+
+    original = revise(selection, feedback_run_ids=[feedback_id])
+    assert original["classification"] == "adaptive"
+    same_scope = revise({**selection, "metric": "error"}, previous=original, feedback_run_ids=[])
+    assert same_scope["feedback_run_ids"] == [feedback_id]
+
+    distinct = revise(confirmation, previous=same_scope)
+    assert distinct["parent_version_id"] == same_scope["id"]
+    assert distinct["classification"] == "independent_confirmation"
+    assert distinct["feedback_run_ids"] == []
+
+    node = add_node(client, project, config={
+        "kind": "command", "command": [sys.executable, "-c", "print('fixture')"],
+        "evaluation_protocol_version_id": distinct["id"],
+    })
+    queued = ok(client.post(f"/api/nodes/{node['id']}/run", json={"scope": "single"}))
+    context = queued["config"]["evaluation_context"]
+    assert context["protocol_version_id"] == distinct["id"]
+    assert context["classification"] == "independent_confirmation"
+    assert context["feedback_run_ids"] == []
+
+    returned = revise(selection, previous=distinct)
+    assert returned["classification"] == "adaptive"
+    assert returned["feedback_run_ids"] == [feedback_id]
+    unknown_version = revise({"dataset": "selection-data", "split": "validation"})
+    assert unknown_version["feedback_run_ids"] == [feedback_id]
+    explicit = revise(confirmation, previous=returned, feedback_run_ids=[feedback_id])
+    assert explicit["classification"] == "adaptive"
+    assert explicit["feedback_run_ids"] == [feedback_id]
+    partial = revise({"dataset": "fresh-confirmation-data"}, previous=explicit)
+    assert partial["feedback_run_ids"] == [feedback_id]
+
+    historical = {row["id"]: row for row in ok(client.get(path))}
+    assert historical[original["id"]]["feedback_run_ids"] == [feedback_id]
+    assert historical[distinct["id"]]["feedback_run_ids"] == []
+
+
 def case_run_receipt_and_immutable_start_config(client, app):
     p = create(client)
     n = add_node(client, p, instructions="Original instructions", config={"kind": "command", "command": ["python", "-c", "print(1)"]})
