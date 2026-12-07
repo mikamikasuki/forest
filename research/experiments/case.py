@@ -6,11 +6,14 @@ in this module uses model-generated metrics or a database.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager
+import errno
 import io
 import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import time
 from uuid import uuid4
 import zipfile
@@ -37,6 +40,41 @@ SPLIT_CONFIG_KEYS = ("datasets", "seeds", "train_fraction", "calibration_fractio
                      "fixed_test_seed", "tuning_fraction", "protocol_version")
 FIT_CONFIG_KEYS = (*SPLIT_CONFIG_KEYS, "c_grid", "max_iter", "hgb_iterations",
                    "calibration_budgets", "correction_strengths", "n_threads")
+OUTPUT_LOCK = ".case.lock"
+TRAINING_ATTEMPT = "training_attempt.json"
+
+
+@contextmanager
+def _output_lock(output):
+    """Serialize access to this output directory across processes."""
+    # Keep the lock file in place so current and waiting processes lock the same file.
+    with (output / OUTPUT_LOCK).open("a+b") as lock:
+        fd = lock.fileno()
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if error.errno != errno.EACCES:
+                        raise
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _write(path, value):
@@ -46,6 +84,12 @@ def _write(path, value):
 def _fit_configuration(config):
     return {key: list(config[key]) if isinstance(config[key], tuple) else config[key]
             for key in FIT_CONFIG_KEYS}
+
+
+def _pending_attempt(output, config):
+    attempt = {"id": uuid4().hex, "status": "pending", "fit_config": _fit_configuration(config)}
+    _write(output / TRAINING_ATTEMPT, attempt)
+    return attempt
 
 
 def configuration(config=None):
@@ -104,7 +148,15 @@ def _download_dataset(name, cache_dir):
 def prepare(output_dir, config=None):
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
+    with _output_lock(output):
+        return _prepare(output, config)
+
+
+def _prepare(output, config):
     config = configuration(config)
+    # Regenerating the prepared inputs invalidates previous fits in this directory.
+    if (output / TRAINING_ATTEMPT).exists() or (output / "training.json").exists():
+        _pending_attempt(output, config)
     _write(output / "config.json", config)
     cache = Path(config.get("cache_dir") or os.environ.get("FOREST_DATASET_CACHE", str(Path.home() / ".cache" / "forest" / "datasets")))
     metadata = {}
@@ -128,18 +180,20 @@ def _preprocessor(frame):
 
 def train(output_dir, config=None):
     output = Path(output_dir)
+    with _output_lock(output):
+        return _train(output, config)
+
+
+def _train(output, config):
     stored_config = json.loads((output / "config.json").read_text())
     if stored_config.get("protocol_version", 1) != 2:
         raise ValueError("Prepare a new protocol_version 2 run; earlier scientific conditions must remain separate")
     config = configuration({**stored_config, **(config or {})})
     # Train must use precisely the prepared splits/configuration.
-    prepared = json.loads((output / "config.json").read_text())
     for key in SPLIT_CONFIG_KEYS:
-        if config[key] != prepared[key]:
+        if config[key] != stored_config[key]:
             raise ValueError(f"{key} changed: run prepare before training")
-    attempt_path = output / "training_attempt.json"
-    attempt = {"id": uuid4().hex, "status": "pending", "fit_config": _fit_configuration(config)}
-    _write(attempt_path, attempt)
+    attempt = _pending_attempt(output, config)
     _write(output / "config.json", config)
     records = []
     with threadpool_limits(limits=int(config["n_threads"])):
@@ -148,11 +202,11 @@ def train(output_dir, config=None):
             y = frame.pop("target").to_numpy(int)
             for seed in config["seeds"]:
                 begin = time.perf_counter()
-                splits = np.load(output / f"split_{name}_{seed}.npz")
-                tr, cal, te = splits["train"], splits["calibration"], splits["test"]
-                candidates = []
-                tuning_start = time.perf_counter()
-                ti, tv = splits["tuning_train"], splits["tuning_validation"]
+                with np.load(output / f"split_{name}_{seed}.npz") as splits:
+                    tr, cal, te = splits["train"], splits["calibration"], splits["test"]
+                    candidates = []
+                    tuning_start = time.perf_counter()
+                    ti, tv = splits["tuning_train"], splits["tuning_validation"]
                 tuning_prep = _preprocessor(frame.iloc[ti])
                 xti = tuning_prep.fit_transform(frame.iloc[ti])
                 xtv = tuning_prep.transform(frame.iloc[tv])
@@ -212,35 +266,67 @@ def train(output_dir, config=None):
                 records.append(run)
                 _write(output / "training.json", records)
                 print(json.dumps({"event": "training_completed", "dataset": name, "seed": seed, "seconds": round(run["elapsed_seconds"], 3), "methods": list(probabilities)}), flush=True)
-    _write(attempt_path, {**attempt, "status": "completed"})
+    _write(output / TRAINING_ATTEMPT, {**attempt, "status": "completed"})
     return records
 
 
-def evaluate(output_dir, config=None):
-    output = Path(output_dir)
-    stored_config = json.loads((output / "config.json").read_text())
+def evaluate(output_dir, config=None, *, source_dir=None):
+    output = Path(output_dir).resolve()
+    source = output if source_dir is None else Path(source_dir).resolve()
+    directories = {}
+    for directory in {output, source}:
+        stat = directory.stat()
+        identity = (stat.st_dev, stat.st_ino, directory if not stat.st_ino else None)
+        directories[identity] = directory
+    if len(directories) == 1:
+        source = output
+    with ExitStack() as locks:
+        # Use the same lock order even when directories are reached through aliases.
+        for identity in sorted(directories):
+            locks.enter_context(_output_lock(directories[identity]))
+        return _evaluate(output, config, source)
+
+
+def _evaluate(output, config, source):
+    stored_config = json.loads((source / "config.json").read_text())
     if stored_config.get("protocol_version", 1) != 2:
         raise ValueError("Re-evaluation requires a protocol_version 2 run. Analyze legacy predictions.csv directly to preserve its original protocol.")
     config = configuration({**stored_config, **(config or {})})
-    attempt_path = output / "training_attempt.json"
-    attempt_snapshot = attempt_path.read_text() if attempt_path.is_file() else None
-    if attempt_snapshot is not None:
-        attempt = json.loads(attempt_snapshot)
+    attempt_path = source / TRAINING_ATTEMPT
+    attempt = None
+    if attempt_path.is_file():
+        attempt = json.loads(attempt_path.read_text())
         if attempt["status"] != "completed":
             raise ValueError("The latest training attempt did not complete. Run train before evaluation.")
         if attempt["fit_config"] != _fit_configuration(config):
             raise ValueError("The training configuration changed. Run train with the desired fitting options.")
+    if source != output:
+        # Leave an incomplete receipt if copying a training snapshot is interrupted.
+        _pending_attempt(output, config)
+        required = {"config.json", "training.json"}
+        required.update(f"probabilities_{name}_{seed}.npz"
+                        for name in config["datasets"] for seed in config["seeds"])
+        for pattern in ("config.json", "datasets.json", "training.json", "environment.json",
+                        "design.json", "data_*.csv", "split_*.npz", "probabilities_*.npz"):
+            for artifact in source.glob(pattern):
+                if artifact.is_file():
+                    shutil.copy2(artifact, output / artifact.name)
+                    required.discard(artifact.name)
+        if required:
+            raise ValueError(f"Missing training snapshot artifacts: {', '.join(sorted(required))}")
+        if attempt is None:
+            (output / TRAINING_ATTEMPT).unlink()
+        else:
+            _write(output / TRAINING_ATTEMPT, attempt)
     frames = []
     for name in config["datasets"]:
         for seed in config["seeds"]:
-            raw = np.load(output / f"probabilities_{name}_{seed}.npz")
-            for method in raw.files:
-                if method in {"sample_id", "y_true"}:
-                    continue
-                frames.append(pd.DataFrame({"dataset": name, "seed": seed, "sample_id": raw["sample_id"], "method": method, "y_true": raw["y_true"], "probability": raw[method]}))
+            with np.load(output / f"probabilities_{name}_{seed}.npz") as raw:
+                for method in raw.files:
+                    if method in {"sample_id", "y_true"}:
+                        continue
+                    frames.append(pd.DataFrame({"dataset": name, "seed": seed, "sample_id": raw["sample_id"], "method": method, "y_true": raw["y_true"], "probability": raw[method]}))
     predictions = pd.concat(frames, ignore_index=True)
-    if (attempt_path.read_text() if attempt_path.is_file() else None) != attempt_snapshot:
-        raise ValueError("The training attempt changed during evaluation. Retry after training completes.")
     _write(output / "analysis_config.json", config)
     predictions.to_csv(output / "predictions.csv", index=False, float_format="%.17g")
     from research.analysis.statistics import analyze
@@ -249,7 +335,7 @@ def evaluate(output_dir, config=None):
 
 def collect(output_dir):
     output = Path(output_dir)
-    return {"metrics": json.loads((output / "metrics.json").read_text()), "files": [{"path": str(p.relative_to(output)), "bytes": p.stat().st_size} for p in sorted(output.rglob("*")) if p.is_file()]}
+    return {"metrics": json.loads((output / "metrics.json").read_text()), "files": [{"path": str(p.relative_to(output)), "bytes": p.stat().st_size} for p in sorted(output.rglob("*")) if p.is_file() and p != output / OUTPUT_LOCK]}
 
 
 def compare(run_dirs):
@@ -257,9 +343,12 @@ def compare(run_dirs):
 
 
 def run_case(output_dir, config=None):
-    prepare(output_dir, config)
-    train(output_dir, config)
-    result = evaluate(output_dir, config)
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    with _output_lock(output):
+        _prepare(output, config)
+        _train(output, config)
+        result = _evaluate(output, config, output)
     print(json.dumps({"event": "experiment_completed", "output_dir": str(output_dir), "prediction_rows": result["prediction_rows"]}), flush=True)
     return result
 

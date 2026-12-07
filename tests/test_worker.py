@@ -366,6 +366,50 @@ def test_forked_run_receives_reference_policy_data(actual_worker):
     assert (h.output(run) / "workspace" / "reference_read.txt").read_text() == sentinel
 
 
+def test_reevaluation_requires_completed_training_source(actual_worker, monkeypatch):
+    import numpy as np
+    import pandas as pd
+    from research.experiments import case
+
+    h = actual_worker
+    project, node = h.project_node()
+    root = Path(h.env["FOREST_DATA_DIR"]) / "projects" / project["id"]
+    source = root / "calibration-source"
+    rows = np.arange(240)
+    frame = pd.DataFrame({"feature": rows / len(rows), "target": rows % 2})
+    monkeypatch.setattr(case, "_download_dataset", lambda *_: (frame, len(frame)))
+    case.prepare(source, {
+        "datasets": ["adult"], "seeds": [7], "c_grid": [0.1], "hgb_iterations": 3,
+        "bootstrap_samples": 100, "calibration_budgets": [], "n_threads": 1,
+    })
+    case.train(source)
+
+    def fail_fit(*_args, **_kwargs):
+        raise RuntimeError("Injected newer fit failure")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(case.LogisticRegression, "fit", fail_fit)
+        with pytest.raises(RuntimeError, match="Injected newer fit failure"):
+            case.train(source, {"c_grid": [10.0]})
+
+    h.request("PATCH", f"/api/nodes/{node['id']}", json={"config": {
+        "kind": "experiment", "command": None, "example": "class_weight_calibration", "stage": "evaluate",
+        "source_path": source.name, "timeout": 30,
+    }})
+    node = h.request("GET", f"/api/nodes/{node['id']}")
+    failed = h.terminal(h.launch(node), timeout=40)
+    assert failed["status"] == "failed", failed
+    assert "training attempt did not complete" in json.dumps(failed)
+    assert not (h.output(failed) / "predictions.csv").exists()
+
+    case.train(source)
+    completed = h.terminal(h.launch(node), timeout=40)
+    assert completed["status"] == "completed", completed
+    assert json.loads((h.output(completed) / "metrics.json").read_text())["status"] == "ANALYZED"
+    receipt = "training_attempt.json"
+    assert (h.output(completed) / receipt).read_bytes() == (source / receipt).read_bytes()
+
+
 def test_paper_picker_and_api_require_numeric_metrics_from_real_runs(actual_worker):
     h = actual_worker
     project = h.request("POST", "/api/projects", json={

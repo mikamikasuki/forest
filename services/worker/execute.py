@@ -556,17 +556,12 @@ def execute(run_id):
         snapshots=output/'source'
         for source_file in ('research/experiments/case.py','research/analysis/statistics.py','research/figures/render.py','research/paper/manuscript.py','requirements.lock.txt'):
             original=ROOT/source_file; copied=snapshots/source_file; copied.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(original,copied)
-        from research.experiments.case import run_case,DEFAULT_CONFIG
+        from research.experiments.case import run_case,evaluate,DEFAULT_CONFIG
         scientific={k:v for k,v in config.items() if k in DEFAULT_CONFIG or k=='cache_dir'}
         stage=config.get('stage','all')
         if stage=='evaluate':
-            from research.experiments.case import evaluate
             source=safe_path(root,config['source_path'],True)
-            # Re-evaluation is a new run; preserve the original run's outputs.
-            for pattern in ('config.json','datasets.json','training.json','environment.json','design.json','data_*.csv','split_*.npz','probabilities_*.npz'):
-                for artifact in source.glob(pattern):
-                    if artifact.is_file(): shutil.copy2(artifact,output/artifact.name)
-            result=evaluate(output,scientific or None)
+            result=evaluate(output,scientific or None,source_dir=source)
         else: result=run_case(output,scientific)
         with Session.begin() as s:
             for name,meta in json.loads((output/'datasets.json').read_text()).items():
