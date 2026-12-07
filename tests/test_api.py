@@ -2764,6 +2764,64 @@ def case_cleanup_failed_removal_retains_retry_identity(client, app):
         assert not list(session.scalars(select(ObservedFile).where(ObservedFile.scope_id.in_(scope_ids))))
 
 
+def case_cleanup_invalidates_deleted_graph_results(client, app):
+    import datetime as dt
+
+    from services.api.common import project_dir
+    from services.api.db import Node, Session, TaskRun
+
+    project = create(client)
+    producer = add_node(client, project)
+    consumer = add_node(client, project)
+    downstream = add_node(client, project)
+    unrelated = add_node(client, project)
+    ok(command(client, project, "add_dependency", source=producer["id"], target=consumer["id"]))
+    ok(command(client, project, "add_dependency", source=consumer["id"], target=downstream["id"]))
+    run_ids = []
+    with Session.begin() as session:
+        for info, finished, depends_on_previous in (
+            (producer, "2000-01-01T00:00:00+00:00", False),
+            (consumer, dt.datetime.now(dt.timezone.utc).isoformat(), True),
+            (downstream, dt.datetime.now(dt.timezone.utc).isoformat(), True),
+            (unrelated, dt.datetime.now(dt.timezone.utc).isoformat(), False),
+        ):
+            node = session.get(Node, info["id"])
+            run = TaskRun(project_id=project["id"], node_id=node.id, branch_id=node.branch_id,
+                          kind="command", status="completed", request_id=str(uuid4()),
+                          node_revision=node.revision, dependencies=run_ids[-1:] if depends_on_previous else [], finished_at=finished)
+            session.add(run)
+            session.flush()
+            run.output_path = f"runs/{run.id}"
+            output = project_dir(project["id"]) / run.output_path
+            output.mkdir(parents=True)
+            (output / "result.txt").write_text("completed")
+            node.execution_status = "completed"
+            node.outputs = [
+                {"kind": "run", "id": run.id, "path": f"{run.output_path}/result.json"},
+                {"kind": "file", "path": f"{run.output_path}/result.txt"},
+            ]
+            node.extra = {**node.extra, "latest_run_id": run.id, "last_run_id": run.id, "results_current": True}
+            run_ids.append(run.id)
+
+    before = {node["id"]: node for node in graph(client, project)["nodes"]}
+    assert before[producer["id"]]["results_current"] is True
+    assert before[consumer["id"]]["results_current"] is True
+    assert ok(client.post("/api/settings/cleanup", json={"project_id": project["id"], "days": 30})) == {"deleted_runs": 1}
+    assert client.get(f"/api/runs/{run_ids[0]}").status_code == 404
+    assert not (project_dir(project["id"]) / "runs" / run_ids[0]).exists()
+    assert ok(client.get(f"/api/runs/{run_ids[1]}"))["dependencies"] == [run_ids[0]]
+
+    after = {node["id"]: node for node in graph(client, project)["nodes"]}
+    assert after[producer["id"]]["results_current"] is False
+    assert after[consumer["id"]]["results_current"] is False
+    assert after[downstream["id"]]["results_current"] is False
+    assert after[unrelated["id"]] == before[unrelated["id"]]
+    assert after[producer["id"]].get("latest_run_id") != run_ids[0]
+    assert after[producer["id"]].get("last_run_id") != run_ids[0]
+    assert after[producer["id"]]["outputs"] == []
+    assert after[consumer["id"]]["outputs"] == before[consumer["id"]]["outputs"]
+
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 
