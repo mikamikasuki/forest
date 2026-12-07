@@ -122,7 +122,8 @@ def case_project_request_id_replay_covers_non_configuration_edits(client, app):
 
 def case_project_request_id_does_not_replay_other_intervention_kinds(client, app):
     project = create(client)
-    from services.api.db import Session, Intervention
+    from services.api.db import Session
+    from services.interventions.models import Intervention
     with Session.begin() as session:
         session.add(Intervention(project_id=project['id'], request_id='shared-request', actor='owner',
                                  kind='graph', observed_revision=0, applied_revision=0,
