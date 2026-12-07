@@ -173,10 +173,12 @@ def write_working_source(paper):
 
 def sync_working_file_edit(session, project_id, relative, content):
     field = {'paper/paper.tex': 'source', 'paper/references.bib': 'bibtex'}.get(relative)
-    if field is None:
+    if not relative.startswith('paper/'):
         return
     paper = locked_project_paper(session, project_id)
     if paper is None:
+        if field is None:
+            return
         folder = safe_path(project_dir(project_id), 'paper')
         source = safe_path(folder, 'paper.tex')
         bibliography = safe_path(folder, 'references.bib')
@@ -187,8 +189,11 @@ def sync_working_file_edit(session, project_id, relative, content):
         })
         session.add(paper)
         session.flush()
-    paper.data = {**paper.data, field: content, 'manually_edited': True, 'content_origin': 'manual',
-                  'layout_preflight': None, 'layout_plan': None}
+    data = {**paper.data, 'manually_edited': True, 'content_origin': 'manual',
+            'layout_preflight': None, 'layout_plan': None}
+    if field is not None:
+        data[field] = content
+    paper.data = data
     paper.revision += 1
     paper.status = 'needs_update'
     emit(session, project_id, 'paper_changed', {'id': paper.id, 'source_path': relative})
