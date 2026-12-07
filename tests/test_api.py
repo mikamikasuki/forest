@@ -1914,6 +1914,40 @@ def case_selected_dependency_runs_defer_time_reservation(client, app):
     assert second['resource']['time_budget']['effective_total_timeout_seconds'] is None
 
 
+def case_statistical_review_worker_rejects_unverified_rerun(client, app):
+    from unittest.mock import patch
+
+    from sqlalchemy import select
+
+    from research.validation.review import CHECKS
+    from services.api.common import project_dir
+    from services.api.db import Review, Session
+    from services.worker.execute import execute
+
+    project_id = create(client)["id"]
+    queued = ok(client.post(f"/api/projects/{project_id}/statistics/review", json={}))
+    review = {"checks": [
+        {"id": key, "status": "not_assessed", "finding": "No run supplied", "evidence": [], "resolution": question}
+        for key, question in CHECKS.items()
+    ], "reproducibility_status": "rerun_reviewed"}
+    output = project_dir(project_id) / queued["output_path"] / "statistical_review.json"
+    with patch("services.worker.execute.model_json", return_value=(review, None)) as model:
+        with pytest.raises(ValueError, match="source-bound rerun comparison"):
+            execute(queued["id"])
+    assert '"rerun_comparisons": []' in model.call_args.args[1]
+    assert not output.exists()
+    with Session() as session:
+        assert session.scalar(select(Review).where(Review.project_id == project_id)) is None
+
+    review["reproducibility_status"] = "not_rerun"
+    with patch("services.worker.execute.model_json", return_value=(review, None)):
+        assert execute(queued["id"])["reproducibility_status"] == "not_rerun"
+    assert json.loads(output.read_text())["reproducibility_status"] == "not_rerun"
+    with Session() as session:
+        saved = session.scalar(select(Review).where(Review.project_id == project_id))
+        assert saved.data["reproducibility_status"] == "not_rerun"
+
+
 def case_verifier_linked_to_active_producer_defers_when_budget_is_reserved(client, app):
     project = ok(client.post('/api/projects', json={
         'name': 'Verification dependency waits for reserved project time',
