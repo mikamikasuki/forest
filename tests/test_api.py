@@ -120,6 +120,27 @@ def case_project_request_id_replay_covers_non_configuration_edits(client, app):
     assert ok(client.get(f"/api/projects/{project['id']}"))['name'] == 'First name'
 
 
+def case_project_request_id_does_not_replay_other_intervention_kinds(client, app):
+    project = create(client)
+    from services.api.db import Session, Intervention
+    with Session.begin() as session:
+        session.add(Intervention(project_id=project['id'], request_id='shared-request', actor='owner',
+                                 kind='graph', observed_revision=0, applied_revision=0,
+                                 intent={'name': 'First name'}, impact={}, accepted_at='test'))
+    conflict = client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'request_id': 'shared-request', 'expected_revision': project['revision'],
+    })
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+
+
+def case_project_metadata_edit_without_request_id_has_no_receipt(client, app):
+    project = create(client)
+    updated = ok(client.patch(f"/api/projects/{project['id']}", json={'name': 'No receipt'}))
+    assert 'intervention' not in updated
+    assert ok(client.get(f"/api/projects/{project['id']}/interventions")) == []
+
+
 def case_library_reindex_replaces_passage_rows(client, app):
     from services.api.common import project_dir
     from services.api.db import Session, SourcePassage

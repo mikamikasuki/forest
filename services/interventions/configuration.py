@@ -11,6 +11,7 @@ from .application import summarize, readback
 
 def record_change(session, project, observed_revision, intent, request_id=None):
     keys = set(intent) & {'goal', 'mode', 'budget', 'config'}
+    if not keys and not request_id: return None
     if keys & {'goal','config'}:
         from services.research_evolution.service import record_goal_transition
         record_goal_transition(session,project,reason=intent.get('reason','Scientific objective or criteria edited'),
