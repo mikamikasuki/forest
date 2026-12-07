@@ -885,17 +885,25 @@ def run_selected(ident:str,body:dict=Body(...)):
 
 @router.post('/api/browser/read')
 def browser_read(body:dict=Body(...)):
+    screenshot=body.get('screenshot',False)
+    if type(screenshot) is not bool:
+        error('INVALID_SCREENSHOT','screenshot must be a boolean.',422)
     from research.literature.browser import read_page
-    with Session() as s: get(s,Project,body['project_id'])
-    root=project_dir(body['project_id']); folder=root/'library'/('page-'+uid())
-    result=read_page(body['url'],folder,body.get('screenshot',False))
+    project_id=body.get('project_id')
+    if not isinstance(project_id,str) or not project_id.strip():
+        error('INVALID_PROJECT_ID','project_id must be a nonempty string.',422)
+    url=body.get('url')
+    if not isinstance(url,str) or not url.strip():
+        error('INVALID_URL','url must be a nonempty string.',422)
+    with Session() as s: get(s,Project,project_id)
+    root=project_dir(project_id); folder=root/'library'/('page-'+uid())
+    result=read_page(url,folder,screenshot)
     for key in ('text_path','screenshot_path'):
         if result.get(key): result[key]=str(Path(result[key]).relative_to(root))
     with Session.begin() as s:
-        project_id = body['project_id']
         _lock_project(s, project_id)
         _, used = _library_citation_keys(_library_key_inputs(s, project_id))
-        title = result['title'] or body['url']
+        title = result['title'] or url
         data = _assign_library_citation({**result, 'source': 'public_web_page'}, title, used)
         r=SourcePaper(project_id=project_id,title=title,data=data,status='available'); s.add(r); s.flush(); emit(s,r.project_id,'artifact_available',{'kind':'library','id':r.id}); saved=asdict(r)
         saved['data']={**saved['data'],'passages':saved['data'].get('passages',[])[:1],
