@@ -203,6 +203,13 @@ def _validate_accounting_ledger(ledger):
         raise ReconciliationRequired('Supervisory usage ledger is invalid; reconcile accounting before resuming')
 
     totals = ledger['totals']
+    required_totals = {'input_tokens', 'output_tokens', 'cost'}
+    missing_totals = sorted(required_totals - totals.keys())
+    if missing_totals:
+        fields = ', '.join(missing_totals)
+        raise ReconciliationRequired(
+            f'Supervisory usage ledger is missing required totals ({fields}); reconcile accounting before resuming')
+
     integer_fields = {'input_tokens', 'output_tokens', 'cached_input_tokens', 'reasoning_tokens'}
     integer_fields.update(key for key in totals if key.endswith('_tokens'))
     for key in integer_fields:
@@ -248,7 +255,11 @@ def load_accounting(state, workspace):
         if ledger.get('accounted_transcript_steps', 0) > len(state.get('transcript', [])):
             raise ReconciliationRequired('Supervisory ledger advanced beyond the scientific checkpoint; reconcile ModelRequest receipts before another model call')
         state.update({key: ledger[key] for key in ACCOUNTING_FIELDS if key in ledger})
-    elif 'totals' not in state and state.get('transcript'):
+    elif 'totals' in state:
+        # Before agent_usage.json was introduced, accounting lived in the
+        # scientific checkpoint. Validate it before the next save migrates it.
+        _validate_accounting_ledger(state)
+    elif state.get('transcript'):
         raise ReconciliationRequired('Existing scientific checkpoint has no external usage ledger; reconnect the original supervisor rather than initialize new accounting')
     state.setdefault('totals', {'input_tokens': 0, 'output_tokens': 0, 'cost': None})
     state.setdefault('active_seconds', 0)

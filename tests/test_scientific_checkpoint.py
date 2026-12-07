@@ -9,9 +9,15 @@ from research.agents.lifecycle import (initialize, checkpoint_round, load_accoun
 from research.agents.runtime import ToolRuntime
 
 
+INITIAL_TOTALS = {
+    'input_tokens': 0, 'output_tokens': 0, 'cached_input_tokens': 0,
+    'reasoning_tokens': 0, 'cost': None,
+}
+
+
 def test_checkpoint_keeps_full_scientific_state_and_original_ledger_reference(tmp_path):
     workspace = tmp_path / 'workspace'; workspace.mkdir()
-    state = {'run_id': 'original-run', 'transcript': [], 'totals': {'input_tokens': 99, 'cost': 2},
+    state = {'run_id': 'original-run', 'transcript': [], 'totals': {**INITIAL_TOTALS, 'input_tokens': 99, 'cost': 2},
         'active_seconds': 12, 'execution_snapshot': {
             'external_ledger_id': 'original-supervisor',
             'goal_contract': {'goal': 'unchanged', 'success_conditions': ['validate']},
@@ -46,7 +52,7 @@ def test_checkpoint_keeps_full_scientific_state_and_original_ledger_reference(tm
 
 def test_ledger_ahead_of_checkpoint_requires_reconciliation_without_reset(tmp_path):
     workspace = tmp_path / 'workspace'; workspace.mkdir()
-    ledger = {'run_id': 'same', 'totals': {'input_tokens': 91}, 'accounted_transcript_steps': 2}
+    ledger = {'run_id': 'same', 'totals': {**INITIAL_TOTALS, 'input_tokens': 91}, 'accounted_transcript_steps': 2}
     (tmp_path / 'agent_usage.json').write_text(json.dumps(ledger))
     with pytest.raises(ReconciliationRequired, match='advanced'):
         load_accounting({'run_id': 'same', 'transcript': [{'step': 1}]}, workspace)
@@ -64,7 +70,7 @@ def test_ledger_ahead_of_checkpoint_requires_reconciliation_without_reset(tmp_pa
 ])
 def test_malformed_accounting_totals_require_reconciliation_without_overwrite(tmp_path, field, value):
     workspace = tmp_path / 'workspace'; workspace.mkdir()
-    totals = {'input_tokens': 100, 'output_tokens': 20, 'cost': 25.0}
+    totals = {**INITIAL_TOTALS, 'input_tokens': 100, 'output_tokens': 20, 'cost': 25.0}
     totals[field] = value
     ledger = {'run_id': 'same', 'totals': totals, 'active_seconds': 0,
               'cost_complete': True, 'usage_complete': True, 'accounted_transcript_steps': 1}
@@ -84,7 +90,7 @@ def test_malformed_accounting_totals_require_reconciliation_without_overwrite(tm
 ])
 def test_malformed_accounting_metadata_requires_reconciliation(tmp_path, field, value):
     workspace = tmp_path / 'workspace'; workspace.mkdir()
-    ledger = {'run_id': 'same', 'totals': {'input_tokens': 0, 'output_tokens': 0, 'cost': None},
+    ledger = {'run_id': 'same', 'totals': dict(INITIAL_TOTALS),
               'active_seconds': 0, 'cost_complete': True, 'usage_complete': True,
               'accounted_transcript_steps': 0}
     ledger[field] = value
@@ -107,6 +113,93 @@ def test_valid_accounting_ledger_is_restored(tmp_path):
     assert state['totals'] == ledger['totals']
     assert state['active_seconds'] == 1.5
     assert state['cost_complete'] is True and state['usage_complete'] is True
+
+
+@pytest.mark.parametrize('missing_field', [
+    'input_tokens', 'output_tokens', 'cost',
+])
+def test_partial_accounting_totals_require_reconciliation_without_overwrite(tmp_path, missing_field):
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    totals = {**INITIAL_TOTALS, 'input_tokens': 100, 'output_tokens': 20,
+              'cached_input_tokens': 10, 'reasoning_tokens': 5, 'cost': 2.5}
+    del totals[missing_field]
+    ledger = {'run_id': 'same', 'totals': totals, 'accounted_transcript_steps': 1}
+    path = tmp_path / 'agent_usage.json'
+    path.write_text(json.dumps(ledger))
+    before = path.read_text()
+
+    with pytest.raises(ReconciliationRequired, match='missing required totals'):
+        load_accounting({'run_id': 'same', 'transcript': [{'step': 1}]}, workspace)
+
+    assert path.read_text() == before
+
+
+def test_empty_accounting_totals_require_reconciliation_without_overwrite(tmp_path):
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    ledger = {'run_id': 'same', 'totals': {}, 'accounted_transcript_steps': 1}
+    path = tmp_path / 'agent_usage.json'
+    path.write_text(json.dumps(ledger))
+    before = path.read_text()
+
+    with pytest.raises(ReconciliationRequired, match='missing required totals'):
+        load_accounting({'run_id': 'same', 'transcript': [{'step': 1}]}, workspace)
+
+    assert path.read_text() == before
+
+
+@pytest.mark.parametrize('missing_field', ['input_tokens', 'output_tokens', 'cost'])
+def test_legacy_checkpoint_with_incomplete_totals_requires_reconciliation_before_migration(tmp_path, missing_field):
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    totals = {**INITIAL_TOTALS, 'input_tokens': 100, 'output_tokens': 20, 'cost': 2.5}
+    del totals[missing_field]
+    state = {'run_id': 'same', 'transcript': [], 'totals': totals}
+
+    with pytest.raises(ReconciliationRequired, match='missing required totals'):
+        load_accounting(state, workspace)
+
+    assert not (tmp_path / 'agent_usage.json').exists()
+
+
+def test_valid_legacy_checkpoint_totals_migrate_without_reset(tmp_path, monkeypatch):
+    import research.agents.processes as process_module
+
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    state = {'run_id': 'same', 'transcript': [], 'totals': {
+        'input_tokens': 100, 'output_tokens': 20, 'cost': 12.5,
+    }}
+
+    load_accounting(state, workspace)
+    # atomic_json fsyncs the containing directory, which Windows does not support.
+    monkeypatch.setattr(process_module, 'atomic_json', lambda path, value: Path(path).write_text(
+        json.dumps(value, ensure_ascii=False, indent=2)))
+    save_session(state, workspace)
+
+    migrated = json.loads((tmp_path / 'agent_usage.json').read_text())
+    assert migrated['totals'] == state['totals']
+    assert migrated['active_seconds'] == 0
+
+
+def test_legacy_ledger_without_new_optional_accounting_fields_accumulates(tmp_path):
+    """Legacy ledgers retain core totals while optional usage details may be absent."""
+    from research.agents.output_recovery import account_usage
+
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    ledger = {'run_id': 'same', 'totals': {
+        'input_tokens': 100, 'output_tokens': 20, 'cost': 12.5,
+    }}
+    (tmp_path / 'agent_usage.json').write_text(json.dumps(ledger))
+    state = {'run_id': 'same', 'transcript': []}
+
+    load_accounting(state, workspace)
+    account_usage(state, {'input_tokens': 7, 'output_tokens': 3,
+                          'cached_input_tokens': 2, 'reasoning_tokens': 1,
+                          'cost': 1.5}, 0.25)
+
+    assert state['totals'] == {
+        'input_tokens': 107, 'output_tokens': 23, 'cached_input_tokens': 2,
+        'reasoning_tokens': 1, 'cost': 14.0, 'known_cost': 14.0,
+    }
+    assert state['active_seconds'] == 0.25
 
 
 def test_unchanged_verified_file_pages_are_reused_without_protocol_reread(tmp_path):
@@ -187,7 +280,8 @@ def test_reading_new_bookkeeping_or_authored_notes_cannot_create_progress():
 
 def test_mismatched_external_ledger_cannot_be_rebound(tmp_path):
     workspace = tmp_path / 'workspace'; workspace.mkdir()
-    (tmp_path / 'agent_usage.json').write_text(json.dumps({'run_id': 'same', 'totals': {}, 'external_ledger_id': 'different'}))
+    (tmp_path / 'agent_usage.json').write_text(json.dumps({
+        'run_id': 'same', 'totals': {**INITIAL_TOTALS}, 'external_ledger_id': 'different'}))
     with pytest.raises(ReconciliationRequired, match='different supervisors'):
         load_accounting({'run_id': 'same', 'transcript': [], 'execution_snapshot': {'external_ledger_id': 'original'}}, workspace)
 
