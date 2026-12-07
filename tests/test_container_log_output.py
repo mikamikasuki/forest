@@ -99,6 +99,18 @@ def test_split_record_keeps_multibyte_characters_whole(monkeypatch):
     assert "".join(chunks).encode() == line
 
 
+@pytest.mark.parametrize("stamp", [T1, T2])
+def test_next_utf8_character_defers_to_a_new_chunk_when_it_does_not_fit(monkeypatch, stamp):
+    first_line = b"a" * 98 + b"\n"
+    second_line = "🧪 experiment complete\n".encode()
+    runner = _runner(monkeypatch, [(T1, first_line), (stamp, second_line)])
+
+    chunks, cursor = _drain(runner, limit=100)
+
+    assert [chunk.encode() for chunk in chunks] == [first_line, second_line]
+    assert cursor == {"timestamp": stamp, "same_timestamp_lines": 2 if stamp == T1 else 1}
+
+
 def test_cursor_without_partial_bytes_keeps_its_meaning(monkeypatch):
     runner = _runner(monkeypatch, [(T1, b"old\n"), (T2, b"new\n")])
 
