@@ -17,6 +17,13 @@ from .paper_state import locked_project_paper, locked_paper, write_working_sourc
 router=APIRouter()
 
 
+def _require_project_id(body):
+    project_id=body.get('project_id')
+    if not isinstance(project_id,str) or not project_id.strip():
+        error('INVALID_PROJECT_ID','project_id must be a nonempty string.',422)
+    return project_id
+
+
 def _library_rows(s, project_id):
     return list(s.scalars(
         select(SourcePaper).where(SourcePaper.project_id == project_id)
@@ -168,13 +175,15 @@ def reindex(ident:str):
         r.revision+=1; touch_dependents(s,r.project_id,ident); return asdict(r)
 @router.post('/api/research/ideas')
 def generate_ideas(body:dict=Body(...)):
-    with Session.begin() as s: return asdict(enqueue(s,body['project_id'],'ideas',body,body.get('request_id')))
+    project_id=_require_project_id(body)
+    with Session.begin() as s: return asdict(enqueue(s,project_id,'ideas',body,body.get('request_id')))
 @router.post('/api/research/suggest-paths')
 def suggest_paths(body:dict=Body(...)):
+    project_id=_require_project_id(body)
     scope=body.get('scope','node')
     if scope not in ('node','branch','project'): error('INVALID_SCOPE','Scope must be node, branch, or project',422)
     with Session.begin() as s:
-        project=get(s,Project,body['project_id'])
+        project=get(s,Project,project_id)
         node=get(s,Node,body['node_id']) if body.get('node_id') else None
         if node and node.project_id!=project.id: error('CROSS_PROJECT','Selected node belongs to another project',422)
         if scope in ('node','branch') and not node: error('NODE_REQUIRED','Select a node to choose node or branch scope',422)
@@ -346,7 +355,8 @@ def theory_check(body:dict=Body(...)):
         get(s,Project,body['project_id']); r=Derivation(project_id=body['project_id'],title=body.get('title',expression),data=data,status='checked'); s.add(r); s.flush(); emit(s,r.project_id,'tool_finished',{'kind':'theory','id':r.id}); return asdict(r)
 @router.post('/api/reviews')
 def review(body:dict=Body(...)):
-    with Session.begin() as s: return asdict(enqueue(s,body['project_id'],'review',body,body.get('request_id')))
+    project_id=_require_project_id(body)
+    with Session.begin() as s: return asdict(enqueue(s,project_id,'review',body,body.get('request_id')))
 @router.post('/api/experiments/{ident}/launch')
 def launch(ident:str,body:dict=Body(default={})):
     with Session.begin() as s:
@@ -376,6 +386,7 @@ def compare_experiments(body:dict=Body(...)):
         return {'runs':rows,**comparison}
 @router.post('/api/analysis/run')
 def analysis(body:dict=Body(...)):
+    project_id=_require_project_id(body)
     with Session.begin() as s:
         run_ids=body.get('run_ids')
         if run_ids is not None:
@@ -384,12 +395,12 @@ def analysis(body:dict=Body(...)):
                     or len(run_ids)!=len(set(run_ids))):
                 error('INVALID_RUN_SELECTION','Select a nonempty list of unique run IDs',422)
             runs=[get(s,TaskRun,run_id) for run_id in run_ids]
-            if any(run.project_id!=body['project_id'] for run in runs):
+            if any(run.project_id!=project_id for run in runs):
                 error('CROSS_PROJECT','Selected runs must belong to this project',422)
             if any(run.status!='completed' for run in runs):
                 error('INELIGIBLE_RUNS','Only completed runs can be analyzed',422,
                       'Remove queued, running, failed, or cancelled runs from the selection.')
-        return asdict(enqueue(s,body['project_id'],'analysis',body,body.get('request_id')))
+        return asdict(enqueue(s,project_id,'analysis',body,body.get('request_id')))
 # The raw-data browser filters and sorts the whole table, unlike file previews.
 _DATA_ROWS_MAX_BYTES = 8 * 1024 * 1024
 _DATA_ROWS_MAX_PARQUET_VALUES = 1_000_000
