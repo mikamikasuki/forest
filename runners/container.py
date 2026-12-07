@@ -301,20 +301,22 @@ class ContainerRunner:
                     continue
                 if index == skip:
                     offset = partial
-                read_stamps.append(timestamp)
                 end = min(len(payload), offset + bound - size)
                 if end < len(payload):
-                    # Split on a UTF-8 character boundary. If the bound is
-                    # smaller than the first character, return that whole
-                    # character (at most 3 extra bytes) rather than corrupt it.
                     boundary = end
                     while boundary > offset and payload[boundary] & 0xC0 == 0x80:
                         boundary -= 1
                     if boundary == offset:
+                        # Leave a new character for the next read if this read
+                        # can already return output. Keep the forward step for
+                        # tiny limits and a character continuing across records.
+                        if size and payload[offset] & 0xC0 != 0x80:
+                            break
                         boundary = end
                         while boundary < len(payload) and payload[boundary] & 0xC0 == 0x80:
                             boundary += 1
                     end = boundary
+                read_stamps.append(timestamp)
                 out += payload[offset:end]
                 size += end - offset
                 last_part = (end - offset, end)
