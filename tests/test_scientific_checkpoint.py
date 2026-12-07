@@ -53,6 +53,62 @@ def test_ledger_ahead_of_checkpoint_requires_reconciliation_without_reset(tmp_pa
     assert json.loads((tmp_path / 'agent_usage.json').read_text()) == ledger
 
 
+@pytest.mark.parametrize('field,value', [
+    ('cost', -25.0),
+    ('cost', float('nan')),
+    ('known_cost', -1.0),
+    ('input_tokens', -1),
+    ('output_tokens', 1.5),
+    ('cached_input_tokens', True),
+    ('reasoning_tokens', -2),
+])
+def test_malformed_accounting_totals_require_reconciliation_without_overwrite(tmp_path, field, value):
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    totals = {'input_tokens': 100, 'output_tokens': 20, 'cost': 25.0}
+    totals[field] = value
+    ledger = {'run_id': 'same', 'totals': totals, 'active_seconds': 0,
+              'cost_complete': True, 'usage_complete': True, 'accounted_transcript_steps': 1}
+    path = tmp_path / 'agent_usage.json'; path.write_text(json.dumps(ledger, allow_nan=True)); before = path.read_text()
+    with pytest.raises(ReconciliationRequired, match='invalid'):
+        load_accounting({'run_id': 'same', 'transcript': [{'step': 1}]}, workspace)
+    assert path.read_text() == before
+
+
+@pytest.mark.parametrize('field,value', [
+    ('active_seconds', -1.0),
+    ('active_seconds', float('inf')),
+    ('accounted_transcript_steps', -1),
+    ('accounted_transcript_steps', 1.5),
+    ('cost_complete', 1),
+    ('usage_complete', 'true'),
+])
+def test_malformed_accounting_metadata_requires_reconciliation(tmp_path, field, value):
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    ledger = {'run_id': 'same', 'totals': {'input_tokens': 0, 'output_tokens': 0, 'cost': None},
+              'active_seconds': 0, 'cost_complete': True, 'usage_complete': True,
+              'accounted_transcript_steps': 0}
+    ledger[field] = value
+    path = tmp_path / 'agent_usage.json'; path.write_text(json.dumps(ledger, allow_nan=True)); before = path.read_text()
+    with pytest.raises(ReconciliationRequired, match='invalid'):
+        load_accounting({'run_id': 'same', 'transcript': []}, workspace)
+    assert path.read_text() == before
+
+
+def test_valid_accounting_ledger_is_restored(tmp_path):
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    ledger = {'run_id': 'same', 'totals': {'input_tokens': 100, 'output_tokens': 20,
+                                            'cached_input_tokens': 10, 'reasoning_tokens': 5,
+                                            'cost': 25.0, 'known_cost': 25.0},
+              'active_seconds': 1.5, 'cost_complete': True, 'usage_complete': True,
+              'accounted_transcript_steps': 1}
+    (tmp_path / 'agent_usage.json').write_text(json.dumps(ledger))
+    state = {'run_id': 'same', 'transcript': [{'step': 1}]}
+    load_accounting(state, workspace)
+    assert state['totals'] == ledger['totals']
+    assert state['active_seconds'] == 1.5
+    assert state['cost_complete'] is True and state['usage_complete'] is True
+
+
 def test_unchanged_verified_file_pages_are_reused_without_protocol_reread(tmp_path):
     (tmp_path / 'protocol.txt').write_text('validated controls')
     tool = ToolRuntime('local-observation', tmp_path, config={'execution_backend': 'local'})
