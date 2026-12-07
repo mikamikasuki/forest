@@ -344,6 +344,36 @@ def case_library_pdf_upload_invalidates_replaced_source(client, app):
         assert session.get(SourcePaper, source["id"]).revision == current_revision
 
 
+def case_library_compare_validates_source_ids(client, app):
+    from services.api.db import Session, SourcePaper
+
+    endpoint = "/api/library/compare"
+    for body in ({}, {"ids": None}, {"ids": "source"}, {"ids": 5},
+                 {"ids": True}, {"ids": [1]}, {"ids": ["source", None]}):
+        detail = ok(client.post(endpoint, json=body), 422)["detail"]
+        assert detail["code"] == "INVALID_SOURCE_IDS"
+        assert detail["retryable"] is False
+
+    project_id = create(client)["id"]
+    other_project_id = create(client)["id"]
+    with Session.begin() as session:
+        papers = [
+            SourcePaper(project_id=project_id, title="First"),
+            SourcePaper(project_id=project_id, title="Second"),
+            SourcePaper(project_id=other_project_id, title="Other"),
+        ]
+        session.add_all(papers)
+        session.flush()
+        first, second, other = [paper.id for paper in papers]
+
+    assert ok(client.post(endpoint, json={"ids": []})) == {"papers": []}
+    selected = ok(client.post(endpoint, json={"ids": [second, first]}))["papers"]
+    assert [paper["id"] for paper in selected] == [second, first]
+    assert [paper["title"] for paper in selected] == ["Second", "First"]
+    assert ok(client.post(endpoint, json={"ids": ["missing"]}), 404)["detail"]["code"] == "NOT_FOUND"
+    assert ok(client.post(endpoint, json={"ids": [first, other]}), 400)["detail"]["code"] == "CROSS_PROJECT"
+
+
 def case_library_search_validates_parameters_before_provider_call(client, app):
     from unittest.mock import patch
 

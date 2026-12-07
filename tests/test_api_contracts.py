@@ -93,6 +93,9 @@ def case_schema_registry(client, app):
     from starlette.routing import Match
 
     document = app.openapi()
+    compare_422 = document["paths"]["/api/library/compare"]["post"]["responses"]["422"]
+    assert "Request validation" in compare_422["description"]
+    assert "INVALID_SOURCE_IDS" in compare_422["description"]
     # Newer FastAPI versions retain include_router containers. Use its native
     # traversal for effective paths and matching rather than counting only
     # routes registered directly on the root application.
