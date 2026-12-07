@@ -101,6 +101,25 @@ def case_bootstrap_and_persistence(client, app):
     assert client.get(f"/api/projects/{p['id']}").status_code == 404
 
 
+def case_project_request_id_replay_covers_non_configuration_edits(client, app):
+    project = create(client)
+    request_id = 'project-name-replay'
+    first = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'expected_revision': project['revision'], 'request_id': request_id,
+    }))
+    assert first['intervention']['kind'] == 'project_edit'
+    replay = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'expected_revision': first['revision'], 'request_id': request_id,
+    }))
+    assert replay['name'] == 'First name'
+    conflict = client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'Second name', 'expected_revision': first['revision'], 'request_id': request_id,
+    })
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+    assert ok(client.get(f"/api/projects/{project['id']}"))['name'] == 'First name'
+
+
 def case_library_reindex_replaces_passage_rows(client, app):
     from services.api.common import project_dir
     from services.api.db import Session, SourcePassage
