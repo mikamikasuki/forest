@@ -154,7 +154,7 @@ def test_legacy_checkpoint_with_incomplete_totals_requires_reconciliation_before
     del totals[missing_field]
     state = {'run_id': 'same', 'transcript': [], 'totals': totals}
 
-    with pytest.raises(ReconciliationRequired, match='missing required totals'):
+    with pytest.raises(ReconciliationRequired, match='Legacy checkpoint accounting is missing required totals'):
         load_accounting(state, workspace)
 
     assert not (tmp_path / 'agent_usage.json').exists()

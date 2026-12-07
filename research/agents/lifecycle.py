@@ -197,10 +197,10 @@ def _is_finite_nonnegative_number(value):
         return False
 
 
-def _validate_accounting_ledger(ledger):
+def _validate_accounting_ledger(ledger, *, context='Supervisory usage ledger'):
     """Reject readable but unsafe accounting before restoring it into a run."""
     if not isinstance(ledger, dict) or not isinstance(ledger.get('totals'), dict):
-        raise ReconciliationRequired('Supervisory usage ledger is invalid; reconcile accounting before resuming')
+        raise ReconciliationRequired(f'{context} is invalid; reconcile accounting before resuming')
 
     totals = ledger['totals']
     required_totals = {'input_tokens', 'output_tokens', 'cost'}
@@ -208,31 +208,31 @@ def _validate_accounting_ledger(ledger):
     if missing_totals:
         fields = ', '.join(missing_totals)
         raise ReconciliationRequired(
-            f'Supervisory usage ledger is missing required totals ({fields}); reconcile accounting before resuming')
+            f'{context} is missing required totals ({fields}); reconcile accounting before resuming')
 
     integer_fields = {'input_tokens', 'output_tokens', 'cached_input_tokens', 'reasoning_tokens'}
     integer_fields.update(key for key in totals if key.endswith('_tokens'))
     for key in integer_fields:
         if key in totals and (isinstance(totals[key], bool) or not isinstance(totals[key], int) or totals[key] < 0):
-            raise ReconciliationRequired(f'Supervisory usage ledger has invalid {key}; reconcile accounting before resuming')
+            raise ReconciliationRequired(f'{context} has invalid {key}; reconcile accounting before resuming')
 
     if 'cost' in totals and totals['cost'] is not None and not _is_finite_nonnegative_number(totals['cost']):
-        raise ReconciliationRequired('Supervisory usage ledger has invalid cost; reconcile accounting before resuming')
+        raise ReconciliationRequired(f'{context} has invalid cost; reconcile accounting before resuming')
     if 'known_cost' in totals and not _is_finite_nonnegative_number(totals['known_cost']):
-        raise ReconciliationRequired('Supervisory usage ledger has invalid known_cost; reconcile accounting before resuming')
+        raise ReconciliationRequired(f'{context} has invalid known_cost; reconcile accounting before resuming')
 
     active_seconds = ledger.get('active_seconds')
     if 'active_seconds' in ledger and not _is_finite_nonnegative_number(active_seconds):
-        raise ReconciliationRequired('Supervisory usage ledger has invalid active_seconds; reconcile accounting before resuming')
+        raise ReconciliationRequired(f'{context} has invalid active_seconds; reconcile accounting before resuming')
 
     if 'accounted_transcript_steps' in ledger:
         steps = ledger['accounted_transcript_steps']
         if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
-            raise ReconciliationRequired('Supervisory usage ledger has invalid accounted_transcript_steps; reconcile accounting before resuming')
+            raise ReconciliationRequired(f'{context} has invalid accounted_transcript_steps; reconcile accounting before resuming')
 
     for key in ('cost_complete', 'usage_complete'):
         if key in ledger and not isinstance(ledger[key], bool):
-            raise ReconciliationRequired(f'Supervisory usage ledger has invalid {key}; reconcile accounting before resuming')
+            raise ReconciliationRequired(f'{context} has invalid {key}; reconcile accounting before resuming')
 
 
 def load_accounting(state, workspace):
@@ -258,7 +258,7 @@ def load_accounting(state, workspace):
     elif 'totals' in state:
         # Before agent_usage.json was introduced, accounting lived in the
         # scientific checkpoint. Validate it before the next save migrates it.
-        _validate_accounting_ledger(state)
+        _validate_accounting_ledger(state, context='Legacy checkpoint accounting')
     elif state.get('transcript'):
         raise ReconciliationRequired('Existing scientific checkpoint has no external usage ledger; reconnect the original supervisor rather than initialize new accounting')
     state.setdefault('totals', {'input_tokens': 0, 'output_tokens': 0, 'cost': None})
