@@ -513,6 +513,57 @@ def update_settings(body:dict=Body(...)):
         p=s.get(Preference,'settings')
         if not p: p=Preference(key='settings',value=dict(DEFAULT_SETTINGS)); s.add(p)
         p.value={**p.value,**body}; return p.value
+def _invalidate_cleaned_run_results(s, project, removed_paths):
+    """Clear removed output pointers and mark surviving derived results stale."""
+    from collections import defaultdict
+
+    dependents = defaultdict(set)
+    for run in s.scalars(select(TaskRun).where(TaskRun.project_id == project.id)):
+        for dependency in run.dependencies:
+            dependents[dependency].add(run.id)
+
+    stale_runs = set(removed_paths)
+    pending = list(stale_runs)
+    while pending:
+        for dependent in dependents[pending.pop()] - stale_runs:
+            stale_runs.add(dependent)
+            pending.append(dependent)
+
+    def removed_output(ref):
+        path = ref.get('path', '')
+        if ref.get('run_id') in removed_paths or (ref.get('kind') == 'run' and ref.get('id') in removed_paths):
+            return True
+        return isinstance(path, str) and any(
+            path == root or path.startswith(root + '/') for root in removed_paths.values() if root
+        )
+
+    changed = False
+    for node in s.scalars(select(Node).where(Node.project_id == project.id)):
+        extra = dict(node.extra or {})
+        latest_run = extra.get('latest_run_id')
+        last_run = extra.get('last_run_id')
+        outputs = [ref for ref in node.outputs if not isinstance(ref, dict) or not removed_output(ref)]
+        if outputs == node.outputs and latest_run not in stale_runs and last_run not in stale_runs:
+            continue
+
+        if latest_run in removed_paths:
+            extra.pop('latest_run_id', None)
+            node.execution_status = 'idle'
+        if last_run in removed_paths:
+            extra.pop('last_run_id', None)
+            extra.pop('result_revision', None)
+        node.outputs = outputs
+        node.deliverable_status = 'needs_update'
+        extra.update(results_current=False, needs_rerun=True, context_stale=True,
+                     rerun_generation=int(extra.get('rerun_generation', 0)) + 1)
+        node.extra = extra
+        changed = True
+
+    if changed:
+        project.revision += 1
+        emit(s, project.id, 'project_changed', {'revision': project.revision})
+
+
 @app.post('/api/settings/cleanup')
 def cleanup(body:dict=Body(...)):
     cutoff=(dt.datetime.now(dt.timezone.utc)-dt.timedelta(days=max(0,int(body.get('days',30))))).isoformat(); removed=0
@@ -524,6 +575,7 @@ def cleanup(body:dict=Body(...)):
             from services.worker.scheduler import _lock_project
             project=_lock_project(s,project_id)
             if not project_scope or project_id==project_scope:
+                removed_paths = {}
                 for run in s.scalars(select(TaskRun).where(TaskRun.project_id==project_id,
                         TaskRun.finished_at<cutoff,TaskRun.status.in_(TERMINAL)).with_for_update()):
                     from services.interventions.controls import close_unconsumed
@@ -547,7 +599,10 @@ def cleanup(body:dict=Body(...)):
                         ObservationScope.object_id==run.id,
                         ObservationScope.kind.in_(('run_output','run_workspace','remote_workspace'))))
                     close_unconsumed(s,run)
+                    removed_paths[run.id] = run.output_path.rstrip('/')
                     touch_dependents(s,project_id,run.id); s.delete(run); removed+=1
+                if removed_paths:
+                    _invalidate_cleaned_run_results(s, project, removed_paths)
             if body.get('clear_edit_history'):
                 project.graph_meta={key:value for key,value in project.graph_meta.items() if key!='_history'}
     return {'deleted_runs':removed}

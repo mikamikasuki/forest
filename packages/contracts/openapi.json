@@ -9641,7 +9641,7 @@
     },
     "/api/data/{ident}/rows": {
       "get": {
-        "description": "ident resolves a TaskRun first, then an Analysis record (not a DatasetAsset ID). path defaults to run.output_path/predictions.csv or analysis.data.path. CSV/Parquet is fully read; filter is literal substring across cells and sort is an existing column. Return columns/selected rows/filtered total/origin. offset is clamped at zero; limit is capped at 1000. For bounded uploaded-table previews use /projects/{ident}/file/preview.",
+        "description": "ident resolves a TaskRun first, then an Analysis record (not a DatasetAsset ID). path defaults to run.output_path/predictions.csv or analysis.data.path. CSV/Parquet is fully read within an 8 MiB file limit. Parquet is additionally limited to 8 MiB of uncompressed row group data and 1,000,000 values. Filter is literal substring across cells and sort is an existing column. Return columns/selected rows/filtered total/origin. offset is clamped at zero; limit is capped at 1000. For larger tables, use /projects/{ident}/file/preview, download the file, or create a smaller slice.",
         "operationId": "data_rows_api_data__ident__rows_get",
         "parameters": [
           {
@@ -9731,6 +9731,16 @@
             },
             "description": "Successful response; queued work may still be incomplete."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "NOT_FILE"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -9760,6 +9770,16 @@
               }
             },
             "description": "NOT_FOUND or MISSING_ARTIFACT"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "TABLE_TOO_LARGE"
           },
           "422": {
             "content": {
@@ -14144,7 +14164,7 @@
                 }
               }
             },
-            "description": "Request validation or documented domain field validation failed."
+            "description": "INVALID_SEARCH_QUERY or INVALID_SEARCH_SOURCE or INVALID_SEARCH_LIMIT"
           },
           "500": {
             "content": {
@@ -17743,7 +17763,7 @@
                 }
               }
             },
-            "description": "Request validation or documented domain field validation failed."
+            "description": "INVALID_EXPORT_PATHS"
           },
           "500": {
             "content": {
