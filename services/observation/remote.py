@@ -20,7 +20,7 @@ def capture(run_id, observation, attempt_id=None):
         scope=s.scalar(select(ObservationScope).where(ObservationScope.project_id==run.project_id,ObservationScope.kind=='remote_workspace',ObservationScope.object_id==run_id))
         if not scope: return
         if not observation:
-            scope.coverage='unavailable'; scope.error='Remote host disconnected; last observations retained'; return
+            scope.coverage='unavailable'; scope.error='Remote inventory unavailable; last observations retained'; return
         if not observation.get('cursor_found',True):
             scope.coverage='partial'; scope.error='Remote inventory cursor disappeared; next pass restarts'; return
         scope.coverage='partial' if observation.get('has_more') else 'complete'; scope.error=None
