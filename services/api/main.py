@@ -128,7 +128,8 @@ def edit_project(ident:str,body:dict=Body(...)):
             old=s.scalar(select(Intervention).where(Intervention.project_id==ident,Intervention.request_id==body['request_id']))
             if old:
                 intent={key:value for key,value in body.items() if key not in ('request_id','expected_revision')}
-                if old.kind!='configuration' or old.intent!=intent: error('REQUEST_ID_CONFLICT','Request identity belongs to different intent',409)
+                if old.kind not in ('configuration', 'project_edit') or old.intent!=intent:
+                    error('REQUEST_ID_CONFLICT','Request identity belongs to different intent',409)
                 return {**asdict(p),'intervention':readback(s,old)}
         if body.get('expected_revision',p.revision)!=p.revision: error('REVISION_CONFLICT','Project changed',409)
         observed=p.revision

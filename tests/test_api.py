@@ -101,6 +101,64 @@ def case_bootstrap_and_persistence(client, app):
     assert client.get(f"/api/projects/{p['id']}").status_code == 404
 
 
+def case_project_request_id_replay_covers_non_configuration_edits(client, app):
+    project = create(client)
+    request_id = 'project-name-replay'
+    first = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'expected_revision': project['revision'], 'request_id': request_id,
+    }))
+    assert first['intervention']['kind'] == 'project_edit'
+    assert first['intervention']['impact']['changed_fields'] == ['name']
+    replay = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'expected_revision': first['revision'], 'request_id': request_id,
+    }))
+    assert replay['name'] == 'First name'
+    conflict = client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'Second name', 'expected_revision': first['revision'], 'request_id': request_id,
+    })
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+    assert ok(client.get(f"/api/projects/{project['id']}"))['name'] == 'First name'
+
+
+def case_project_configuration_receipt_excludes_transition_provenance(client, app):
+    project = create(client)
+    response = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'goal': 'Estimate a revised target',
+        'reason': 'New evidence motivates a narrower target',
+        'evidence_run_ids': [],
+        'affected_branch_ids': [],
+        'request_id': 'goal-transition-metadata',
+    }))
+    assert response['intervention']['impact']['changed_fields'] == ['goal']
+    history = ok(client.get(f"/api/projects/{project['id']}/goal-contract"))
+    assert history['current']['reason'] == 'New evidence motivates a narrower target'
+    assert history['current']['evidence_run_ids'] == []
+    assert history['current']['affected_branch_ids'] == []
+
+
+def case_project_request_id_does_not_replay_other_intervention_kinds(client, app):
+    project = create(client)
+    from services.api.db import Session
+    from services.interventions.models import Intervention
+    with Session.begin() as session:
+        session.add(Intervention(project_id=project['id'], request_id='shared-request', actor='owner',
+                                 kind='graph', observed_revision=0, applied_revision=0,
+                                 intent={'name': 'First name'}, impact={}, accepted_at='test'))
+    conflict = client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'request_id': 'shared-request', 'expected_revision': project['revision'],
+    })
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+
+
+def case_project_metadata_edit_without_request_id_has_no_receipt(client, app):
+    project = create(client)
+    updated = ok(client.patch(f"/api/projects/{project['id']}", json={'name': 'No receipt'}))
+    assert 'intervention' not in updated
+    assert ok(client.get(f"/api/projects/{project['id']}/interventions")) == []
+
+
 def case_library_reindex_replaces_passage_rows(client, app):
     from services.api.common import project_dir
     from services.api.db import Session, SourcePassage
