@@ -2244,6 +2244,59 @@ def case_regenerated_run_output_does_not_inherit_file_tombstone_origin(client, a
     assert rows['origin'] == 'measured', rows
 
 
+def case_data_rows_enforces_table_read_limits(client, app):
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from services.api.common import project_dir
+    from services.api.db import Session, TaskRun
+
+    project = create(client)
+    with Session.begin() as session:
+        run = TaskRun(project_id=project["id"], request_id="row-preview-limits", kind="experiment",
+                      status="completed", output_path="runs/fixture")
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    root = project_dir(project["id"])
+    folder = root / "runs/fixture"
+    folder.mkdir(parents=True)
+    path = f"/api/data/{run_id}/rows"
+
+    with (folder / "predictions.csv").open("wb") as output:
+        output.write(b"name,value\n" + b"fixture,1234\n" * 700_000)
+    oversized = ok(client.get(path, params={"limit": 1}), 413)["detail"]
+    assert oversized["code"] == "TABLE_TOO_LARGE"
+    assert "smaller" in oversized["suggestion"]
+
+    parquet_path = folder / "predictions.parquet"
+    chunk = pa.table({"label": ["long value " * 137 + str(i) for i in range(3250)]})
+    with pq.ParquetWriter(parquet_path, chunk.schema, compression="gzip") as output:
+        output.write_table(chunk)
+        output.write_table(chunk)
+    assert parquet_path.stat().st_size < 8 * 1024 * 1024
+    with pq.ParquetFile(parquet_path) as reader:
+        group_sizes = [reader.metadata.row_group(i).total_byte_size
+                       for i in range(reader.metadata.num_row_groups)]
+    assert max(group_sizes) < 8 * 1024 * 1024 < sum(group_sizes)
+    response = ok(client.get(path, params={"path": "runs/fixture/predictions.parquet", "limit": 1}), 413)
+    assert response["detail"]["code"] == "TABLE_TOO_LARGE"
+
+    pq.write_table(pa.table({"score": np.zeros(1_000_001, dtype=np.int8)}), parquet_path)
+    with pq.ParquetFile(parquet_path) as reader:
+        assert sum(reader.metadata.row_group(i).total_byte_size
+                   for i in range(reader.metadata.num_row_groups)) < 8 * 1024 * 1024
+    response = ok(client.get(path, params={"path": "runs/fixture/predictions.parquet", "limit": 1}), 413)
+    assert response["detail"]["code"] == "TABLE_TOO_LARGE"
+
+    pq.write_table(pa.table({"label": ["Keep", "keep again", "discard"], "score": [1, 5, 10]}), parquet_path)
+    view = ok(client.get(path, params={"path": "runs/fixture/predictions.parquet", "filter": "keep",
+                                       "sort": "score", "descending": "true", "limit": 1}))
+    assert view == {"columns": ["label", "score"], "rows": [{"label": "keep again", "score": 5}],
+                    "total": 2, "origin": "measured"}
+
+
 def case_zero_padded_csv_identifiers_survive_data_rows(client, app):
     from services.api.db import Session, TaskRun
     project = create(client)
