@@ -1088,7 +1088,7 @@ Body: `application/json`: `IdListRequest`; required.
 
 Success `200`: `application/json`: `LibraryCompareResult`.
 
-Known domain failures: `400` CROSS_PROJECT; `404` NOT_FOUND.
+Known domain failures: `400` CROSS_PROJECT; `404` NOT_FOUND; `422` Request validation or INVALID_SOURCE_IDS.
 
 #### `GET /api/library/export-bibtex`
 

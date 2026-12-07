@@ -11,16 +11,19 @@ from .application import summarize, readback
 
 def record_change(session, project, observed_revision, intent, request_id=None):
     keys = set(intent) & {'goal', 'mode', 'budget', 'config'}
-    if not keys: return None
+    changed_fields = sorted(set(intent) & {
+        'name', 'description', 'goal', 'current_direction', 'archived', 'mode', 'budget', 'config'})
+    if not keys and not request_id: return None
     if keys & {'goal','config'}:
         from services.research_evolution.service import record_goal_transition
         record_goal_transition(session,project,reason=intent.get('reason','Scientific objective or criteria edited'),
             evidence_run_ids=intent.get('evidence_run_ids',[]),affected_branch_ids=intent.get('affected_branch_ids',[]))
-    parent = Intervention(project_id=project.id, request_id=request_id or uid(), actor='owner', kind='configuration',
+    parent = Intervention(project_id=project.id, request_id=request_id or uid(), actor='owner',
+        kind='configuration' if keys else 'project_edit',
         observed_revision=observed_revision, applied_revision=project.revision, intent=deepcopy(intent), accepted_at=now(),
-        impact={'changed_fields': sorted(keys), 'boundaries': {'goal': 'next_model_request_and_evidence_use',
+        impact={'changed_fields': changed_fields, 'boundaries': {'goal': 'next_model_request_and_evidence_use',
             'tools': 'next_tool_acceptance_and_model_request', 'budget': 'current_usage_and_next_admission',
-            'mode': 'next_controller_cycle'}, 'configuration_saved': True})
+            'mode': 'next_controller_cycle'}, 'configuration_saved': bool(keys)})
     session.add(parent); session.flush()
     effects = list(session.scalars(select(InterventionEffect).join(Intervention).where(
         Intervention.project_id == project.id, Intervention.kind == 'configuration',

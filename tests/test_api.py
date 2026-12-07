@@ -101,6 +101,64 @@ def case_bootstrap_and_persistence(client, app):
     assert client.get(f"/api/projects/{p['id']}").status_code == 404
 
 
+def case_project_request_id_replay_covers_non_configuration_edits(client, app):
+    project = create(client)
+    request_id = 'project-name-replay'
+    first = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'expected_revision': project['revision'], 'request_id': request_id,
+    }))
+    assert first['intervention']['kind'] == 'project_edit'
+    assert first['intervention']['impact']['changed_fields'] == ['name']
+    replay = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'expected_revision': first['revision'], 'request_id': request_id,
+    }))
+    assert replay['name'] == 'First name'
+    conflict = client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'Second name', 'expected_revision': first['revision'], 'request_id': request_id,
+    })
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+    assert ok(client.get(f"/api/projects/{project['id']}"))['name'] == 'First name'
+
+
+def case_project_configuration_receipt_excludes_transition_provenance(client, app):
+    project = create(client)
+    response = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'goal': 'Estimate a revised target',
+        'reason': 'New evidence motivates a narrower target',
+        'evidence_run_ids': [],
+        'affected_branch_ids': [],
+        'request_id': 'goal-transition-metadata',
+    }))
+    assert response['intervention']['impact']['changed_fields'] == ['goal']
+    history = ok(client.get(f"/api/projects/{project['id']}/goal-contract"))
+    assert history['current']['reason'] == 'New evidence motivates a narrower target'
+    assert history['current']['evidence_run_ids'] == []
+    assert history['current']['affected_branch_ids'] == []
+
+
+def case_project_request_id_does_not_replay_other_intervention_kinds(client, app):
+    project = create(client)
+    from services.api.db import Session
+    from services.interventions.models import Intervention
+    with Session.begin() as session:
+        session.add(Intervention(project_id=project['id'], request_id='shared-request', actor='owner',
+                                 kind='graph', observed_revision=0, applied_revision=0,
+                                 intent={'name': 'First name'}, impact={}, accepted_at='test'))
+    conflict = client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'request_id': 'shared-request', 'expected_revision': project['revision'],
+    })
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+
+
+def case_project_metadata_edit_without_request_id_has_no_receipt(client, app):
+    project = create(client)
+    updated = ok(client.patch(f"/api/projects/{project['id']}", json={'name': 'No receipt'}))
+    assert 'intervention' not in updated
+    assert ok(client.get(f"/api/projects/{project['id']}/interventions")) == []
+
+
 def case_library_reindex_replaces_passage_rows(client, app):
     from services.api.common import project_dir
     from services.api.db import Session, SourcePassage
@@ -284,6 +342,36 @@ def case_library_pdf_upload_invalidates_replaced_source(client, app):
     ]
     with Session() as session:
         assert session.get(SourcePaper, source["id"]).revision == current_revision
+
+
+def case_library_compare_validates_source_ids(client, app):
+    from services.api.db import Session, SourcePaper
+
+    endpoint = "/api/library/compare"
+    for body in ({}, {"ids": None}, {"ids": "source"}, {"ids": 5},
+                 {"ids": True}, {"ids": [1]}, {"ids": ["source", None]}):
+        detail = ok(client.post(endpoint, json=body), 422)["detail"]
+        assert detail["code"] == "INVALID_SOURCE_IDS"
+        assert detail["retryable"] is False
+
+    project_id = create(client)["id"]
+    other_project_id = create(client)["id"]
+    with Session.begin() as session:
+        papers = [
+            SourcePaper(project_id=project_id, title="First"),
+            SourcePaper(project_id=project_id, title="Second"),
+            SourcePaper(project_id=other_project_id, title="Other"),
+        ]
+        session.add_all(papers)
+        session.flush()
+        first, second, other = [paper.id for paper in papers]
+
+    assert ok(client.post(endpoint, json={"ids": []})) == {"papers": []}
+    selected = ok(client.post(endpoint, json={"ids": [second, first]}))["papers"]
+    assert [paper["id"] for paper in selected] == [second, first]
+    assert [paper["title"] for paper in selected] == ["Second", "First"]
+    assert ok(client.post(endpoint, json={"ids": ["missing"]}), 404)["detail"]["code"] == "NOT_FOUND"
+    assert ok(client.post(endpoint, json={"ids": [first, other]}), 400)["detail"]["code"] == "CROSS_PROJECT"
 
 
 def case_library_search_validates_parameters_before_provider_call(client, app):
@@ -2965,6 +3053,48 @@ def case_duplicate_public_pdf_import_keeps_only_the_saved_file(client, app):
     assert first == second
     assert set(folder.glob("source-*.pdf")) == {pdf, Path(first["data"]["pdf_path"])}
     assert not list(folder.glob(".import-*"))
+
+def case_concurrent_research_config_edits(client, app):
+    from threading import Barrier
+    from unittest.mock import patch
+
+    from services.api import research_runtime
+
+    for secondary, update in (
+        ("publication", {"datasets": 4}),
+        ("objective", {"metric": "f1", "direction": "max"}),
+    ):
+        project = create(client)
+        endpoint = f"/api/projects/{project['id']}"
+        reads = Barrier(2)
+        real_get = research_runtime.get
+
+        def read_without_lock(*args, **kwargs):
+            row = real_get(*args, **kwargs)
+            # A reader that bypasses the project writer lock must see the
+            # same snapshot as the other concurrent request.
+            reads.wait(timeout=5)
+            return row
+
+        with patch.object(research_runtime, "get", side_effect=read_without_lock):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(client.patch, f"{endpoint}/publication", json={"accepted_papers": 16})
+                second = pool.submit(client.patch, f"{endpoint}/{secondary}", json=update)
+                first_result, second_result = ok(first.result(timeout=10)), ok(second.result(timeout=10))
+
+        saved = ok(client.get(endpoint))
+        assert saved["revision"] == project["revision"] + 2
+        assert first_result["profile"]["accepted_papers"] == 16
+        assert saved["config"]["publication_profile"]["accepted_papers"] == 16
+        if secondary == "publication":
+            assert sorted([first_result["revision"], second_result["revision"]]) == [
+                project["revision"] + 1, project["revision"] + 2,
+            ]
+            assert saved["config"]["publication_profile"]["datasets"] == 4
+        else:
+            assert saved["config"]["objective"] == second_result
+            assert second_result["metric"] == "f1"
+            assert second_result["direction"] == "max"
 
 
 def case_cleanup_invalidates_deleted_graph_results(client, app):

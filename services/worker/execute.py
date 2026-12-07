@@ -310,19 +310,34 @@ def conflicting_input_destinations(bindings):
     return sorted(conflicts)
 
 
+def read_workspace_preparation(output):
+    """Read the durable workspace receipt, if a preparation has started."""
+    try:
+        return json.loads((output/'workspace_preparation.json').read_text())
+    except FileNotFoundError:
+        return None
+
+
 def prepare_task_workspace(root, source_workspace, output, config):
     """Resume interrupted input preparation before running any model or fit."""
     from research.agents.processes import atomic_json
     from research.agents.path_access import copy_origin_catalog,copy_origins,denied_origin
     workspace=output/'workspace'
     marker=output/'workspace_preparation.json'
-    preparation=json.loads(marker.read_text()) if marker.exists() else None
+    preparation=read_workspace_preparation(output)
+    prepared=bool(preparation and preparation.get('status')=='completed')
     catalog=copy_origin_catalog(root)
     for binding in [*config.get('resolved_inputs',[]),*config.get('resolved_branch_references',[])]:
-        origin=safe_path(root,binding['source_path'],True)
-        if denied_origin(origin,config,copy_origins(root,origin,catalog)):
+        origin=safe_path(root,binding['source_path'],must_exist=not prepared)
+        origins=copy_origins(root,origin,catalog)
+        if prepared:
+            destination=Path(binding['destination']).as_posix()
+            origins.extend(preparation.get('source_origins',{}).get(destination,[]))
+        if denied_origin(origin,config,origins):
             raise PermissionError('Explicitly requested task input has a denied origin: '+str(origin))
-    if preparation and preparation.get('status')=='completed':
+        if prepared and not safe_path(workspace,binding['destination']).is_file():
+            raise FileNotFoundError('Missing run input snapshot: '+binding['destination'])
+    if prepared:
         return
     if preparation is None and config.get('execution_attempt',{}).get('number',1)>1:
         # Legacy workspaces can already contain executed, edited outputs. Never
