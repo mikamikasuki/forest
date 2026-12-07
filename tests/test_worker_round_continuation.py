@@ -24,7 +24,7 @@ def round_worker(tmp_path_factory):
         harness.cleanup()
 
 
-def _round_node(harness, content, *, timeout=30):
+def _round_node(harness, content, *, timeout=30, input_content=None):
     project = harness.request('POST', '/api/projects', json={
         'name': 'Durable round test', 'goal': 'Finish the registered work rounds',
         'budget': {'seconds': 90, 'allow_paid': False, 'max_runs': 1},
@@ -34,12 +34,16 @@ def _round_node(harness, content, *, timeout=30):
     branch_root = harness.directory / 'data' / 'projects' / project['id'] / branch['workspace']
     branch_root.mkdir(parents=True, exist_ok=True)
     (branch_root / 'round_work.py').write_text(content)
+    inputs = []
+    if input_content is not None:
+        (branch_root / 'observations.csv').write_text(input_content)
+        inputs.append({'path': 'observations.csv', 'destination': 'data/input.csv'})
     ident = str(uuid.uuid4())
     result = harness.request('POST', f"/api/projects/{project['id']}/graph/commands", json={
         'request_id': str(uuid.uuid4()), 'expected_revision': graph['revision'],
         'operation': 'add_node', 'targets': [], 'params': {
             'id': ident, 'branch_id': branch['id'], 'type': 'experiment',
-            'title': 'Deterministic bounded work', 'config': {
+            'title': 'Deterministic bounded work', 'inputs': inputs, 'config': {
                 'kind': 'experiment', 'entrypoint': 'round_work:run', 'timeout': timeout,
             },
         },
@@ -85,6 +89,55 @@ def test_real_rounds_continue_same_run_and_preserve_accounting(round_worker):
     assert (h.output(run) / 'observed_work.txt').read_text().splitlines() == ['1', '2', '3', '4']
     runs = h.request('GET', f"/api/projects/{run['project_id']}/runs")
     assert [entry['id'] for entry in runs] == [run['id']]
+
+
+@pytest.mark.parametrize('delete_snapshot', [False, True])
+def test_checkpoint_continuation_uses_bound_input_snapshot(round_worker, delete_snapshot):
+    h = round_worker
+    source = '''
+from pathlib import Path
+import time
+from research.agents.runtime import AgentYield
+
+def run(parameters, output):
+    workspace = Path(output) / 'workspace'
+    value = int((workspace / 'data/input.csv').read_text().splitlines()[1])
+    checkpoint = workspace / 'input_checkpoint.txt'
+    if not checkpoint.exists():
+        checkpoint.write_text(str(value))
+        raise AgentYield(status='waiting', reason='Input value checkpointed', wait_for={
+            'type': 'work_round', 'round_id': 1, 'resume_after': time.time() + 4,
+        })
+    return {'first': int(checkpoint.read_text()), 'second': value}
+'''
+    run = h.launch(_round_node(h, source, input_content='value\n7\n'))
+    waiting = wait_until(lambda: (current if (current := h.run(run))['status']
+                                  in ('waiting', 'waiting_input', 'failed') else None))
+    assert waiting['status'] == 'waiting', waiting
+    output = h.output(run)
+    root = h.directory / 'data' / 'projects' / run['project_id']
+    binding, = waiting['config']['resolved_inputs']
+    original = root / binding['source_path']
+    snapshot = output / 'workspace' / binding['destination']
+    assert snapshot.read_text() == 'value\n7\n'
+    original.rename(original.with_suffix('.old.csv'))
+    if delete_snapshot:
+        snapshot.unlink()
+        original.write_text('value\n12\n')
+
+    resumed = wait_until(lambda: (current if (current := h.run(run))['status']
+                                 in ('completed', 'waiting_input', 'failed') else None))
+    if delete_snapshot:
+        assert resumed['status'] == 'waiting_input', resumed
+        assert resumed['resource']['blocked_reason'] == 'input_missing'
+        assert 'data/input.csv' in resumed['error']
+        assert not snapshot.exists()
+        assert len(resumed['resource']['attempts']) == 1
+    else:
+        assert resumed['status'] == 'completed', resumed
+        assert resumed['metrics']['first'] == resumed['metrics']['second'] == 7
+        assert len(resumed['resource']['attempts']) == 2
+        assert resumed['config']['resolved_inputs'] == [binding]
 
 
 def test_round_receipt_waits_for_executor_exit_and_survives_worker_restart(round_worker):
@@ -204,12 +257,18 @@ def test_workspace_preparation_resumes_partial_first_attempt_and_preserves_later
     source.mkdir(parents=True)
     workspace.mkdir(parents=True)
     (source/'method.py').write_text('original method')
-    (root/'dataset.csv').write_text('registered training data')
     (workspace/'method.py').write_text('partial copy')
     marker=output/'workspace_preparation.json'
     marker.write_text(json.dumps({'status':'preparing'}))
     config={'execution_attempt':{'number':2},'resolved_inputs':[
         {'source_path':'dataset.csv','destination':'data/train.csv'}]}
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as missing:
+        prepare_task_workspace(root,source,output,config)
+    assert missing.value.detail['code']=='MISSING_ARTIFACT'
+    assert json.loads(marker.read_text())['status']=='preparing'
+    assert (workspace/'method.py').read_text()=='partial copy'
+    (root/'dataset.csv').write_text('registered training data')
     prepare_task_workspace(root,source,output,config)
     assert (workspace/'method.py').read_text()=='original method'
     assert (workspace/'data/train.csv').read_text()=='registered training data'
