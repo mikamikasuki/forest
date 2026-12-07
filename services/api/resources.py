@@ -1,6 +1,7 @@
 import ast
 import io
 import json
+import os
 import re
 import shutil
 import zipfile
@@ -84,7 +85,16 @@ def _assign_library_citation(data, title, used):
 @router.post('/api/library/search')
 def search_library(body:dict=Body(...)):
     from research.literature.sources import search
-    try: result=search(body['query'],body.get('source','crossref'),min(int(body.get('limit',8)),30)); return {'results':result}
+    query = body.get('query')
+    source = body.get('source', 'crossref')
+    limit = body.get('limit', 8)
+    if not isinstance(query, str) or not query.strip():
+        error('INVALID_SEARCH_QUERY', 'query must be a nonempty string.', 422)
+    if source not in ('crossref', 'arxiv'):
+        error('INVALID_SEARCH_SOURCE', 'source must be crossref or arxiv.', 422)
+    if not isinstance(limit, int) or isinstance(limit, bool):
+        error('INVALID_SEARCH_LIMIT', 'limit must be an integer.', 422)
+    try: result=search(query,source,min(limit,30)); return {'results':result}
     except Exception as exc: error('LITERATURE_SEARCH_FAILED',str(exc),502,'Try the other source or import a DOI.',True)
 @router.post('/api/library/import')
 def import_library(body: dict = Body(...)):
@@ -408,6 +418,16 @@ def analysis(body:dict=Body(...)):
                 error('INELIGIBLE_RUNS','Only completed runs can be analyzed',422,
                       'Remove queued, running, failed, or cancelled runs from the selection.')
         return asdict(enqueue(s,body['project_id'],'analysis',body,body.get('request_id')))
+# The raw-data browser filters and sorts the whole table, unlike file previews.
+_DATA_ROWS_MAX_BYTES = 8 * 1024 * 1024
+_DATA_ROWS_MAX_PARQUET_VALUES = 1_000_000
+
+
+def _data_rows_too_large():
+    error('TABLE_TOO_LARGE', 'This table is too large to filter or sort here. Open a file preview or use a smaller slice.',
+          413, 'Use the file preview, download the table, or create a smaller slice to filter and sort.')
+
+
 @router.get('/api/data/{ident}/rows')
 def data_rows(ident:str,path:str|None=None,offset:int=0,limit:int=100,filter:str='',sort:str='',descending:bool=False):
     import pandas as pd
@@ -416,9 +436,26 @@ def data_rows(ident:str,path:str|None=None,offset:int=0,limit:int=100,filter:str
         if not run and not rec: error('NOT_FOUND','Dataset or analysis missing',404)
         pid=run.project_id if run else rec.project_id
         rel=path or (run.output_path+'/predictions.csv' if run else rec.data.get('path',''))
-    p=safe_path(project_dir(pid),rel,True)
-    frame=pd.read_parquet(p) if p.suffix=='.parquet' else infer_csv_column_types(
-        pd.read_csv(p,dtype=str,keep_default_na=False,na_values=['']))
+    p = safe_path(project_dir(pid), rel, True)
+    if not p.is_file():
+        error('NOT_FILE', 'Select a CSV or Parquet table file', 400)
+    with p.open('rb') as source:
+        if os.fstat(source.fileno()).st_size > _DATA_ROWS_MAX_BYTES:
+            _data_rows_too_large()
+        if p.suffix.lower() == '.parquet':
+            from pyarrow.parquet import ParquetFile
+
+            with ParquetFile(source) as table:
+                uncompressed_bytes = value_count = 0
+                for index in range(table.metadata.num_row_groups):
+                    group = table.metadata.row_group(index)
+                    uncompressed_bytes += group.total_byte_size
+                    value_count += sum(group.column(column).num_values for column in range(group.num_columns))
+                    if uncompressed_bytes > _DATA_ROWS_MAX_BYTES or value_count > _DATA_ROWS_MAX_PARQUET_VALUES:
+                        _data_rows_too_large()
+                frame = table.read(use_pandas_metadata=True).to_pandas()
+        else:
+            frame = infer_csv_column_types(pd.read_csv(source, dtype=str, keep_default_na=False, na_values=['']))
     if filter:
         mask=frame.astype(str).apply(lambda col:col.str.contains(filter,case=False,regex=False)).any(axis=1); frame=frame[mask]
     if sort in frame.columns: frame=frame.sort_values(sort,ascending=not descending)

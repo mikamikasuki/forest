@@ -286,6 +286,37 @@ def case_library_pdf_upload_invalidates_replaced_source(client, app):
         assert session.get(SourcePaper, source["id"]).revision == current_revision
 
 
+def case_library_search_validates_parameters_before_provider_call(client, app):
+    from unittest.mock import patch
+
+    endpoint = "/api/library/search"
+    with patch("research.literature.sources.search", return_value=[]) as search:
+        for body, code in (
+            ({}, "INVALID_SEARCH_QUERY"),
+            ({"query": None}, "INVALID_SEARCH_QUERY"),
+            ({"query": "   "}, "INVALID_SEARCH_QUERY"),
+            ({"query": 123}, "INVALID_SEARCH_QUERY"),
+            ({"query": "test", "source": []}, "INVALID_SEARCH_SOURCE"),
+            ({"query": "test", "source": "unknown"}, "INVALID_SEARCH_SOURCE"),
+            ({"query": "test", "limit": "8"}, "INVALID_SEARCH_LIMIT"),
+            ({"query": "test", "limit": True}, "INVALID_SEARCH_LIMIT"),
+        ):
+            detail = ok(client.post(endpoint, json=body), 422)["detail"]
+            assert detail["code"] == code
+            assert detail["retryable"] is False
+        search.assert_not_called()
+
+        assert ok(client.post(endpoint, json={"query": "test"})) == {"results": []}
+        search.assert_called_once_with("test", "crossref", 8)
+        assert ok(client.post(endpoint, json={"query": "test", "source": "arxiv", "limit": 50})) == {"results": []}
+        search.assert_called_with("test", "arxiv", 30)
+
+        search.side_effect = RuntimeError("provider unavailable")
+        detail = ok(client.post(endpoint, json={"query": "test"}), 502)["detail"]
+        assert detail["code"] == "LITERATURE_SEARCH_FAILED"
+        assert detail["retryable"] is True
+
+
 def case_library_citation_keys_match_project_export(client, app):
     from unittest.mock import patch
 
@@ -969,6 +1000,30 @@ def case_export_import_reference_roundtrip(client, app):
     assert ok(client.get(f"/api/runs/{new_runs[0]['id']}/output"))["text"] == "actual saved output\n"
 
 
+def case_project_export_validates_path_prefixes(client, app):
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}"
+    for name in ("keep.txt", "other.txt"):
+        ok(client.put(f"{endpoint}/file", json={"path": name, "content": name}))
+
+    for paths in (None, "keep.txt", {}, 1, [1], ["keep.txt", None]):
+        detail = ok(client.post(f"{endpoint}/export", json={"paths": paths}), 422)["detail"]
+        assert detail["code"] == "INVALID_EXPORT_PATHS"
+        assert detail["retryable"] is False
+
+    for body, included in (
+        ({}, {"files/keep.txt", "files/other.txt"}),
+        ({"paths": []}, {"files/keep.txt", "files/other.txt"}),
+        ({"paths": ["keep"]}, {"files/keep.txt"}),
+    ):
+        response = client.post(f"{endpoint}/export", json=body)
+        assert response.status_code == 200, response.text
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            assert set(archive.namelist()) & {"files/keep.txt", "files/other.txt"} == included
+            manifest = json.loads(archive.read("forest-project.json"))
+            assert manifest["project"]["id"] == project["id"]
+
+
 def case_export_rejects_oversized_files_and_keeps_boundary_roundtrip(client, app):
     p = create(client)
     root = Path(os.environ["FOREST_DATA_DIR"]) / "projects" / p["id"]
@@ -1426,6 +1481,66 @@ def case_real_provider_failure_and_local_host(client, app):
     assert secrets_path.stat().st_mode & 0o077 == 0
 
 
+def case_evaluation_feedback_follows_declared_scope(client, app):
+    from services.api.db import Session, TaskRun
+
+    project = create(client)
+    project_id = project["id"]
+    with Session.begin() as session:
+        run = TaskRun(project_id=project_id, request_id="selection-run", kind="experiment", status="completed")
+        session.add(run)
+        session.flush()
+        feedback_id = run.id
+
+    path = f"/api/projects/{project_id}/evaluation-protocols"
+    selection = {"dataset": "selection-data", "dataset_version": "v1", "split": "validation"}
+    confirmation = {"dataset": "fresh-confirmation-data", "dataset_version": "v2", "split": "held-out"}
+
+    def revise(definition, previous=None, **fields):
+        version = ({
+            "protocol_id": previous["protocol_id"],
+            "expected_protocol_revision": previous["revision"],
+        } if previous else {})
+        return ok(client.post(path, json={
+            **version, "definition": definition, "classification": "independent_confirmation", **fields,
+        }))
+
+    original = revise(selection, feedback_run_ids=[feedback_id])
+    assert original["classification"] == "adaptive"
+    same_scope = revise({**selection, "metric": "error"}, previous=original, feedback_run_ids=[])
+    assert same_scope["feedback_run_ids"] == [feedback_id]
+
+    distinct = revise(confirmation, previous=same_scope)
+    assert distinct["parent_version_id"] == same_scope["id"]
+    assert distinct["classification"] == "independent_confirmation"
+    assert distinct["feedback_run_ids"] == []
+
+    node = add_node(client, project, config={
+        "kind": "command", "command": [sys.executable, "-c", "print('fixture')"],
+        "evaluation_protocol_version_id": distinct["id"],
+    })
+    queued = ok(client.post(f"/api/nodes/{node['id']}/run", json={"scope": "single"}))
+    context = queued["config"]["evaluation_context"]
+    assert context["protocol_version_id"] == distinct["id"]
+    assert context["classification"] == "independent_confirmation"
+    assert context["feedback_run_ids"] == []
+
+    returned = revise(selection, previous=distinct)
+    assert returned["classification"] == "adaptive"
+    assert returned["feedback_run_ids"] == [feedback_id]
+    unknown_version = revise({"dataset": "selection-data", "split": "validation"})
+    assert unknown_version["feedback_run_ids"] == [feedback_id]
+    explicit = revise(confirmation, previous=returned, feedback_run_ids=[feedback_id])
+    assert explicit["classification"] == "adaptive"
+    assert explicit["feedback_run_ids"] == [feedback_id]
+    partial = revise({"dataset": "fresh-confirmation-data"}, previous=explicit)
+    assert partial["feedback_run_ids"] == [feedback_id]
+
+    historical = {row["id"]: row for row in ok(client.get(path))}
+    assert historical[original["id"]]["feedback_run_ids"] == [feedback_id]
+    assert historical[distinct["id"]]["feedback_run_ids"] == []
+
+
 def case_run_receipt_and_immutable_start_config(client, app):
     p = create(client)
     n = add_node(client, p, instructions="Original instructions", config={"kind": "command", "command": ["python", "-c", "print(1)"]})
@@ -1859,6 +1974,40 @@ def case_selected_dependency_runs_defer_time_reservation(client, app):
     assert second['resource']['time_budget']['effective_total_timeout_seconds'] is None
 
 
+def case_statistical_review_worker_rejects_unverified_rerun(client, app):
+    from unittest.mock import patch
+
+    from sqlalchemy import select
+
+    from research.validation.review import CHECKS
+    from services.api.common import project_dir
+    from services.api.db import Review, Session
+    from services.worker.execute import execute
+
+    project_id = create(client)["id"]
+    queued = ok(client.post(f"/api/projects/{project_id}/statistics/review", json={}))
+    review = {"checks": [
+        {"id": key, "status": "not_assessed", "finding": "No run supplied", "evidence": [], "resolution": question}
+        for key, question in CHECKS.items()
+    ], "reproducibility_status": "rerun_reviewed"}
+    output = project_dir(project_id) / queued["output_path"] / "statistical_review.json"
+    with patch("services.worker.execute.model_json", return_value=(review, None)) as model:
+        with pytest.raises(ValueError, match="source-bound rerun comparison"):
+            execute(queued["id"])
+    assert '"rerun_comparisons": []' in model.call_args.args[1]
+    assert not output.exists()
+    with Session() as session:
+        assert session.scalar(select(Review).where(Review.project_id == project_id)) is None
+
+    review["reproducibility_status"] = "not_rerun"
+    with patch("services.worker.execute.model_json", return_value=(review, None)):
+        assert execute(queued["id"])["reproducibility_status"] == "not_rerun"
+    assert json.loads(output.read_text())["reproducibility_status"] == "not_rerun"
+    with Session() as session:
+        saved = session.scalar(select(Review).where(Review.project_id == project_id))
+        assert saved.data["reproducibility_status"] == "not_rerun"
+
+
 def case_verifier_linked_to_active_producer_defers_when_budget_is_reserved(client, app):
     project = ok(client.post('/api/projects', json={
         'name': 'Verification dependency waits for reserved project time',
@@ -2153,6 +2302,59 @@ def case_regenerated_run_output_does_not_inherit_file_tombstone_origin(client, a
     path.write_text('measurement\n8\n')
     rows = ok(client.get(f"/api/data/{run['id']}/rows"))
     assert rows['origin'] == 'measured', rows
+
+
+def case_data_rows_enforces_table_read_limits(client, app):
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from services.api.common import project_dir
+    from services.api.db import Session, TaskRun
+
+    project = create(client)
+    with Session.begin() as session:
+        run = TaskRun(project_id=project["id"], request_id="row-preview-limits", kind="experiment",
+                      status="completed", output_path="runs/fixture")
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    root = project_dir(project["id"])
+    folder = root / "runs/fixture"
+    folder.mkdir(parents=True)
+    path = f"/api/data/{run_id}/rows"
+
+    with (folder / "predictions.csv").open("wb") as output:
+        output.write(b"name,value\n" + b"fixture,1234\n" * 700_000)
+    oversized = ok(client.get(path, params={"limit": 1}), 413)["detail"]
+    assert oversized["code"] == "TABLE_TOO_LARGE"
+    assert "smaller" in oversized["suggestion"]
+
+    parquet_path = folder / "predictions.parquet"
+    chunk = pa.table({"label": ["long value " * 137 + str(i) for i in range(3250)]})
+    with pq.ParquetWriter(parquet_path, chunk.schema, compression="gzip") as output:
+        output.write_table(chunk)
+        output.write_table(chunk)
+    assert parquet_path.stat().st_size < 8 * 1024 * 1024
+    with pq.ParquetFile(parquet_path) as reader:
+        group_sizes = [reader.metadata.row_group(i).total_byte_size
+                       for i in range(reader.metadata.num_row_groups)]
+    assert max(group_sizes) < 8 * 1024 * 1024 < sum(group_sizes)
+    response = ok(client.get(path, params={"path": "runs/fixture/predictions.parquet", "limit": 1}), 413)
+    assert response["detail"]["code"] == "TABLE_TOO_LARGE"
+
+    pq.write_table(pa.table({"score": np.zeros(1_000_001, dtype=np.int8)}), parquet_path)
+    with pq.ParquetFile(parquet_path) as reader:
+        assert sum(reader.metadata.row_group(i).total_byte_size
+                   for i in range(reader.metadata.num_row_groups)) < 8 * 1024 * 1024
+    response = ok(client.get(path, params={"path": "runs/fixture/predictions.parquet", "limit": 1}), 413)
+    assert response["detail"]["code"] == "TABLE_TOO_LARGE"
+
+    pq.write_table(pa.table({"label": ["Keep", "keep again", "discard"], "score": [1, 5, 10]}), parquet_path)
+    view = ok(client.get(path, params={"path": "runs/fixture/predictions.parquet", "filter": "keep",
+                                       "sort": "score", "descending": "true", "limit": 1}))
+    assert view == {"columns": ["label", "score"], "rows": [{"label": "keep again", "score": 5}],
+                    "total": 2, "origin": "measured"}
 
 
 def case_zero_padded_csv_identifiers_survive_data_rows(client, app):
@@ -2763,6 +2965,64 @@ def case_duplicate_public_pdf_import_keeps_only_the_saved_file(client, app):
     assert first == second
     assert set(folder.glob("source-*.pdf")) == {pdf, Path(first["data"]["pdf_path"])}
     assert not list(folder.glob(".import-*"))
+
+
+def case_cleanup_invalidates_deleted_graph_results(client, app):
+    import datetime as dt
+
+    from services.api.common import project_dir
+    from services.api.db import Node, Session, TaskRun
+
+    project = create(client)
+    producer = add_node(client, project)
+    consumer = add_node(client, project)
+    downstream = add_node(client, project)
+    unrelated = add_node(client, project)
+    ok(command(client, project, "add_dependency", source=producer["id"], target=consumer["id"]))
+    ok(command(client, project, "add_dependency", source=consumer["id"], target=downstream["id"]))
+    run_ids = []
+    with Session.begin() as session:
+        for info, finished, depends_on_previous in (
+            (producer, "2000-01-01T00:00:00+00:00", False),
+            (consumer, dt.datetime.now(dt.timezone.utc).isoformat(), True),
+            (downstream, dt.datetime.now(dt.timezone.utc).isoformat(), True),
+            (unrelated, dt.datetime.now(dt.timezone.utc).isoformat(), False),
+        ):
+            node = session.get(Node, info["id"])
+            run = TaskRun(project_id=project["id"], node_id=node.id, branch_id=node.branch_id,
+                          kind="command", status="completed", request_id=str(uuid4()),
+                          node_revision=node.revision, dependencies=run_ids[-1:] if depends_on_previous else [], finished_at=finished)
+            session.add(run)
+            session.flush()
+            run.output_path = f"runs/{run.id}"
+            output = project_dir(project["id"]) / run.output_path
+            output.mkdir(parents=True)
+            (output / "result.txt").write_text("completed")
+            node.execution_status = "completed"
+            node.outputs = [
+                {"kind": "run", "id": run.id, "path": f"{run.output_path}/result.json"},
+                {"kind": "file", "path": f"{run.output_path}/result.txt"},
+            ]
+            node.extra = {**node.extra, "latest_run_id": run.id, "last_run_id": run.id, "results_current": True}
+            run_ids.append(run.id)
+
+    before = {node["id"]: node for node in graph(client, project)["nodes"]}
+    assert before[producer["id"]]["results_current"] is True
+    assert before[consumer["id"]]["results_current"] is True
+    assert ok(client.post("/api/settings/cleanup", json={"project_id": project["id"], "days": 30})) == {"deleted_runs": 1}
+    assert client.get(f"/api/runs/{run_ids[0]}").status_code == 404
+    assert not (project_dir(project["id"]) / "runs" / run_ids[0]).exists()
+    assert ok(client.get(f"/api/runs/{run_ids[1]}"))["dependencies"] == [run_ids[0]]
+
+    after = {node["id"]: node for node in graph(client, project)["nodes"]}
+    assert after[producer["id"]]["results_current"] is False
+    assert after[consumer["id"]]["results_current"] is False
+    assert after[downstream["id"]]["results_current"] is False
+    assert after[unrelated["id"]] == before[unrelated["id"]]
+    assert after[producer["id"]].get("latest_run_id") != run_ids[0]
+    assert after[producer["id"]].get("last_run_id") != run_ids[0]
+    assert after[producer["id"]]["outputs"] == []
+    assert after[consumer["id"]]["outputs"] == before[consumer["id"]]["outputs"]
 
 
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]

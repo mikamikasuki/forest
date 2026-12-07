@@ -130,7 +130,10 @@ root=pathlib.Path(ROOT).resolve(); page=[]; more=False; budget=0
 excluded={'node_modules','__pycache__','agent_session.json','secrets.json','credentials.json','model_context','planning_sessions','model_responses','venv'}
 # Sorted depth-first order and a cursor in that order; no full-tree materialization.
 found=not CURSOR
-for directory,dirs,files in os.walk(root,followlinks=False):
+# A failed traversal is not evidence that the previously observed paths were deleted.
+def fail_walk(error):
+ raise error
+for directory,dirs,files in os.walk(root,followlinks=False,onerror=fail_walk):
  dirs[:]=sorted(v for v in dirs if not v.startswith('.') and v not in excluded and not (pathlib.Path(directory)/v).is_symlink())
  for name in sorted(files):
   p=pathlib.Path(directory)/name; relative=p.relative_to(root).as_posix()
@@ -276,6 +279,7 @@ def execute_remote(config, workspace, output, env=None, require_metrics=False):
                 manifest_cursor=observed.get('next_cursor') or ''
             except Exception:
                 capture(os.environ.get('FOREST_RUN_ID'),None,os.environ.get('FOREST_ATTEMPT_ID'))
+                manifest_cursor=''
             last_observation=time.monotonic()
         chunk = runner.output(job, offset)
         if chunk['text']: print(chunk['text'], end='', flush=True)
