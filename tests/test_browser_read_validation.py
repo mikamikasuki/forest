@@ -6,10 +6,11 @@ with a structured, non-retryable 422 that names the offending field *before* any
 browser or network work happens. A well-formed but nonexistent project stays a
 404, and a valid request still saves the page through the existing path.
 
-Scope note: this file covers missing, blank, and wrong-type fields only.
-Syntactically malformed nonempty URLs (e.g. invalid schemes or unparseable
-strings) and SSRF-shaped inputs are out of scope for this fix and are not
-asserted here.
+Scope note: this file covers missing, blank, and wrong-type ``project_id`` or
+``url`` values plus wrong-type values for the optional boolean ``screenshot``
+field. Syntactically malformed nonempty URLs (e.g. invalid schemes or
+unparseable strings) and SSRF-shaped inputs are out of scope for this fix and
+are not asserted here.
 
 Production modules are not imported in the pytest parent: each scenario runs in
 its own interpreter with an isolated SQLite database and data directory, matching
@@ -45,6 +46,27 @@ INVALID_VALUES = {
 
 INVALID_LABELS = list(INVALID_VALUES)
 
+# ``screenshot`` is an optional boolean. Omitting it is valid (defaults to
+# false), so only present non-boolean values belong in this mapping. Note that
+# booleans are not accepted for ``project_id``/``url`` above but are the only
+# valid values here.
+SCREENSHOT_INVALID_VALUES = {
+    "null": None,
+    "string-false": "false",
+    "string-true": "true",
+    "empty": "",
+    "whitespace": "   ",
+    "integer": 1,
+    "zero": 0,
+    "float": 0.0,
+    "list": [True],
+    "object": {"enabled": True},
+}
+
+SCREENSHOT_INVALID_LABELS = list(SCREENSHOT_INVALID_VALUES)
+
+SCREENSHOT_VALID_VALUES = {"true": True, "false": False}
+
 
 def _isolated_env(tmp_path):
     return {
@@ -78,6 +100,22 @@ def test_invalid_browser_read_rejected_before_browser_access(tmp_path, field, la
     Does not cover malformed nonempty URL syntax or SSRF validation.
     """
     _run_scenario(tmp_path, "--case", "invalid", field, label)
+
+
+@pytest.mark.parametrize("label", SCREENSHOT_INVALID_LABELS)
+def test_invalid_screenshot_rejected_before_browser_access(tmp_path, label):
+    """A present non-boolean screenshot -> 422 before any browser access."""
+    _run_scenario(tmp_path, "--case", "invalid-screenshot", label)
+
+
+@pytest.mark.parametrize(
+    "label,expected",
+    [("true", True), ("false", False), ("omitted", False)],
+)
+def test_valid_screenshot_reaches_page_reader(tmp_path, label, expected):
+    """Explicit booleans reach read_page unchanged; omission defaults to false."""
+    _run_scenario(tmp_path, "--case", "valid-screenshot", label,
+                  "true" if expected else "false")
 
 
 def test_nonexistent_well_formed_project_returns_404(tmp_path):
@@ -170,6 +208,69 @@ def scenario_invalid(field, label):
     assert calls == [], (field, label, calls)
 
 
+def scenario_invalid_screenshot(label):
+    from fastapi.testclient import TestClient
+    from services.api.main import app
+    from research.literature import browser
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        project = _create_project(client)
+        calls = []
+        original = browser.read_page
+        browser.read_page = _fake_read_page(calls)
+        try:
+            response = client.post(
+                "/api/browser/read",
+                json={
+                    "project_id": project["id"],
+                    "url": "https://example.org/article",
+                    "screenshot": SCREENSHOT_INVALID_VALUES[label],
+                },
+            )
+        finally:
+            browser.read_page = original
+
+    assert response.status_code == 422, (label, response.status_code, response.text)
+    detail = response.json().get("detail")
+    assert isinstance(detail, dict), (label, detail)
+    assert isinstance(detail.get("code"), str) and detail["code"], detail
+    assert detail["code"] != "INTERNAL_ERROR", detail
+    assert detail.get("retryable") is False, detail
+    message = detail.get("message")
+    assert isinstance(message, str) and "screenshot" in message.lower(), (label, detail)
+    assert calls == [], (label, calls)
+
+
+def scenario_valid_screenshot(label, expected_raw):
+    assert expected_raw in ("true", "false"), expected_raw
+    expected = expected_raw == "true"
+    assert label in {*SCREENSHOT_VALID_VALUES, "omitted"}, label
+
+    from fastapi.testclient import TestClient
+    from services.api.main import app
+    from research.literature import browser
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        project = _create_project(client)
+        body = {"project_id": project["id"], "url": "https://example.org/article"}
+        if label != "omitted":
+            body["screenshot"] = SCREENSHOT_VALID_VALUES[label]
+        calls = []
+        original = browser.read_page
+        browser.read_page = _fake_read_page(calls)
+        try:
+            response = client.post("/api/browser/read", json=body)
+        finally:
+            browser.read_page = original
+
+        assert response.status_code == 200, (label, response.status_code, response.text)
+        saved = response.json()
+        assert saved["project_id"] == project["id"], (label, saved)
+
+    assert calls == [{"url": "https://example.org/article", "screenshot": expected}], (
+        label, calls)
+
+
 def scenario_nonexistent_project():
     from fastapi.testclient import TestClient
     from services.api.main import app
@@ -235,6 +336,10 @@ if __name__ == "__main__":
     case = sys.argv[2]
     if case == "invalid":
         scenario_invalid(sys.argv[3], sys.argv[4])
+    elif case == "invalid-screenshot":
+        scenario_invalid_screenshot(sys.argv[3])
+    elif case == "valid-screenshot":
+        scenario_valid_screenshot(sys.argv[3], sys.argv[4])
     elif case == "nonexistent-project":
         scenario_nonexistent_project()
     elif case == "valid":

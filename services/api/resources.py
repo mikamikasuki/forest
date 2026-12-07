@@ -874,6 +874,9 @@ def run_selected(ident:str,body:dict=Body(...)):
 
 @router.post('/api/browser/read')
 def browser_read(body:dict=Body(...)):
+    screenshot=body.get('screenshot',False)
+    if type(screenshot) is not bool:
+        error('INVALID_SCREENSHOT','screenshot must be a boolean.',422)
     from research.literature.browser import read_page
     project_id=body.get('project_id')
     if not isinstance(project_id,str) or not project_id.strip():
@@ -883,7 +886,7 @@ def browser_read(body:dict=Body(...)):
         error('INVALID_URL','url must be a nonempty string.',422)
     with Session() as s: get(s,Project,project_id)
     root=project_dir(project_id); folder=root/'library'/('page-'+uid())
-    result=read_page(url,folder,body.get('screenshot',False))
+    result=read_page(url,folder,screenshot)
     for key in ('text_path','screenshot_path'):
         if result.get(key): result[key]=str(Path(result[key]).relative_to(root))
     with Session.begin() as s:
