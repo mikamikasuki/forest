@@ -11,6 +11,8 @@ from .application import summarize, readback
 
 def record_change(session, project, observed_revision, intent, request_id=None):
     keys = set(intent) & {'goal', 'mode', 'budget', 'config'}
+    changed_fields = sorted(set(intent) & {
+        'name', 'description', 'goal', 'current_direction', 'archived', 'mode', 'budget', 'config'})
     if not keys and not request_id: return None
     if keys & {'goal','config'}:
         from services.research_evolution.service import record_goal_transition
@@ -19,7 +21,7 @@ def record_change(session, project, observed_revision, intent, request_id=None):
     parent = Intervention(project_id=project.id, request_id=request_id or uid(), actor='owner',
         kind='configuration' if keys else 'project_edit',
         observed_revision=observed_revision, applied_revision=project.revision, intent=deepcopy(intent), accepted_at=now(),
-        impact={'changed_fields': sorted(intent), 'boundaries': {'goal': 'next_model_request_and_evidence_use',
+        impact={'changed_fields': changed_fields, 'boundaries': {'goal': 'next_model_request_and_evidence_use',
             'tools': 'next_tool_acceptance_and_model_request', 'budget': 'current_usage_and_next_admission',
             'mode': 'next_controller_cycle'}, 'configuration_saved': bool(keys)})
     session.add(parent); session.flush()

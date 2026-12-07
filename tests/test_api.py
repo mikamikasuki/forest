@@ -108,6 +108,7 @@ def case_project_request_id_replay_covers_non_configuration_edits(client, app):
         'name': 'First name', 'expected_revision': project['revision'], 'request_id': request_id,
     }))
     assert first['intervention']['kind'] == 'project_edit'
+    assert first['intervention']['impact']['changed_fields'] == ['name']
     replay = ok(client.patch(f"/api/projects/{project['id']}", json={
         'name': 'First name', 'expected_revision': first['revision'], 'request_id': request_id,
     }))
@@ -118,6 +119,22 @@ def case_project_request_id_replay_covers_non_configuration_edits(client, app):
     assert conflict.status_code == 409
     assert conflict.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
     assert ok(client.get(f"/api/projects/{project['id']}"))['name'] == 'First name'
+
+
+def case_project_configuration_receipt_excludes_transition_provenance(client, app):
+    project = create(client)
+    response = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'goal': 'Estimate a revised target',
+        'reason': 'New evidence motivates a narrower target',
+        'evidence_run_ids': [],
+        'affected_branch_ids': [],
+        'request_id': 'goal-transition-metadata',
+    }))
+    assert response['intervention']['impact']['changed_fields'] == ['goal']
+    history = ok(client.get(f"/api/projects/{project['id']}/goal-contract"))
+    assert history['current']['reason'] == 'New evidence motivates a narrower target'
+    assert history['current']['evidence_run_ids'] == []
+    assert history['current']['affected_branch_ids'] == []
 
 
 def case_project_request_id_does_not_replay_other_intervention_kinds(client, app):
