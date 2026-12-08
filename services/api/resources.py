@@ -5,7 +5,9 @@ import os
 import re
 import shutil
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from fastapi import APIRouter, Body, UploadFile, File
 from fastapi.responses import Response, FileResponse
 from sqlalchemy import select
@@ -102,33 +104,59 @@ def search_library(body:dict=Body(...)):
     try: result=search(query,source,min(limit,30)); return {'results':result}
     except Exception as exc: error('LITERATURE_SEARCH_FAILED',str(exc),502,'Try the other source or import a DOI.',True)
 @router.post('/api/library/import')
-def import_library(body:dict=Body(...)):
-    from research.literature.sources import import_identifier,matches_publication
-    pid=body['project_id']; folder=project_dir(pid)/'library'; folder.mkdir(parents=True,exist_ok=True)
-    if body.get('paper'): paper=body['paper']
-    elif body.get('identifier'):
-        try: paper=import_identifier(body['identifier'],folder)
-        except Exception as exc: error('IMPORT_FAILED',str(exc),422)
-    else: error('MISSING_IDENTIFIER','Provide DOI, arXiv URL, public PDF URL or paper metadata')
-    if isinstance(paper,list): rows=paper
-    else: rows=[paper]
-    saved=[]
-    with Session.begin() as s:
-        _lock_project(s,pid)
-        existing = _library_rows(s, pid)
-        keys, used = _library_citation_keys([(row.id, row.data) for row in existing])
-        for paper in rows:
-            old=next((r for r in existing
-                      if matches_publication(paper,r.data,r.title)),None)
-            if old: saved.append(_library_record(old, keys[old.id])); continue
-            title = paper.get('title', 'Imported paper')
-            data = _assign_library_citation(paper, title, used)
-            r=SourcePaper(project_id=pid,title=title,data=data,status='available'); s.add(r); s.flush()
-            keys[r.id] = data['citation_key']
-            existing.append(r)
-            for passage in paper.get('passages',[]): s.add(SourcePassage(project_id=pid,title=r.title,data={'paper_id':r.id,**passage},status='available'))
-            saved.append(asdict(r)); emit(s,pid,'artifact_available',{'kind':'library','id':r.id})
-    return saved[0] if len(saved)==1 else {'records':saved}
+def import_library(body: dict = Body(...)):
+    from research.literature.sources import import_identifier, matches_publication
+
+    pid = body['project_id']
+    folder = project_dir(pid) / 'library'
+    folder.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as staging:
+        staged_pdf = None
+        if body.get('paper'):
+            paper = body['paper']
+        elif body.get('identifier'):
+            try:
+                pdf_staging_dir = Path(staging.enter_context(TemporaryDirectory(prefix='.import-', dir=folder)))
+                paper = import_identifier(body['identifier'], folder, pdf_staging_dir=pdf_staging_dir)
+                if paper.get('source') == 'public_pdf':
+                    staged_pdf = Path(paper['pdf_path'])
+            except Exception as exc:
+                error('IMPORT_FAILED', str(exc), 422)
+        else:
+            error('MISSING_IDENTIFIER', 'Provide DOI, arXiv URL, public PDF URL or paper metadata')
+
+        rows = paper if isinstance(paper, list) else [paper]
+        saved = []
+        with Session.begin() as s, ExitStack() as rollback:
+            _lock_project(s, pid)
+            existing = _library_rows(s, pid)
+            keys, used = _library_citation_keys([(row.id, row.data) for row in existing])
+            for paper in rows:
+                old = next((row for row in existing if matches_publication(paper, row.data, row.title)), None)
+                if old:
+                    saved.append(_library_record(old, keys[old.id]))
+                    continue
+                if staged_pdf is not None:
+                    pdf = staged_pdf.rename(folder / staged_pdf.name)
+                    rollback.callback(pdf.unlink, missing_ok=True)
+                    paper = {**paper, 'pdf_path': str(pdf)}
+                title = paper.get('title', 'Imported paper')
+                data = _assign_library_citation(paper, title, used)
+                row = SourcePaper(project_id=pid, title=title, data=data, status='available')
+                s.add(row)
+                s.flush()
+                keys[row.id] = data['citation_key']
+                existing.append(row)
+                for passage in paper.get('passages', []):
+                    s.add(SourcePassage(project_id=pid, title=row.title,
+                                        data={'paper_id': row.id, **passage}, status='available'))
+                saved.append(asdict(row))
+                emit(s, pid, 'artifact_available', {'kind': 'library', 'id': row.id})
+            # Detect database write failures before disarming cleanup. A failed commit can
+            # have an uncertain outcome, so never remove a PDF after the commit attempt.
+            s.flush()
+            rollback.pop_all()
+    return saved[0] if len(saved) == 1 else {'records': saved}
 @router.get('/api/library/export-bibtex')
 def export_bibtex(project_id:str):
     with Session() as s:
