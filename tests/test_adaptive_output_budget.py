@@ -242,3 +242,80 @@ def test_truncated_direct_paper_response_restarts_as_audited_json_chunks(tmp_pat
     saved = json.loads((session / 'session.json').read_text())
     assert saved['output_split_recovery']['assembled'] is True
     assert saved['model_requests'] == 4
+
+
+def test_responses_native_schema_is_reserved_by_request_builder():
+    import math
+    from research.agents.policy import ensure_research_messages
+    messages = [{'role': 'user', 'content': 'Use the supplied tool.'}]
+    tools = [{'type': 'function', 'name': 'inspect', 'description': '界' * 1000,
+              'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False}}]
+    client = ModelClient({'kind': 'openai', 'base_url': 'http://127.0.0.1:1/v1', 'model': 'fixture',
+        'config': {'api': 'responses', 'adaptive_output_fallback_tokens': 50000,
+                   'model_capabilities': {'context_window_tokens': 20000}}})
+    _, payload = client.build_request(messages, tools=tools)
+    prepared = ensure_research_messages(messages, client.config, None)
+    message_estimate = output_allocation(client.config, prepared)['estimated_input_tokens']
+    schema_estimate = math.ceil(len(json.dumps(tools, ensure_ascii=False).encode('utf-8')) / 3)
+    assert payload['tools'] == tools
+    assert payload['max_output_tokens'] + message_estimate + schema_estimate <= 20000
+
+
+def test_native_schema_bounds_initial_and_recovery_allocations():
+    messages = [{'role': 'user', 'content': 'task'}]
+    config = {'model_capabilities': {'context_window_tokens': 2000}}
+    tools = [{'type': 'function', 'name': 'inspect', 'description': 'x' * 3000}]
+    allocation = output_allocation(config, messages, tools=tools, requested=100)
+    assert allocation['estimated_input_tokens'] > output_allocation(config, messages)['estimated_input_tokens']
+    ceiling = allocation['remaining_context_tokens']
+    assert grow_output_allocation(config, messages, ceiling - 1, tools=tools) == ceiling
+    assert grow_output_allocation(config, messages, ceiling, tools=tools) is None
+    assert output_allocation(config, messages, tools=tools, requested=10000)['tokens'] == ceiling
+    assert output_allocation(config, messages, tools=[]) == output_allocation(config, messages)
+    assert output_allocation(config, messages, tools=None) == output_allocation(config, messages)
+
+
+def test_runtime_output_recovery_reserves_native_schema():
+    from research.agents.output_recovery import prepare_output_recovery
+    messages = [{'role': 'user', 'content': 'task'}]
+    tools = [{'type': 'function', 'name': 'inspect', 'description': 'x' * 3000}]
+    config = {'model_capabilities': {'context_window_tokens': 2000}}
+    ceiling = output_allocation(config, messages, tools=tools, requested=10000)['tokens']
+    state = {'transcript': [], 'messages': []}
+    error = ProviderError('truncated', code='incomplete_response', incomplete_reason='max_output_tokens',
+                          requested_output_tokens=ceiling - 1)
+    assert prepare_output_recovery(state, error, config, ['inspect'], messages=messages,
+                                   output_budget=ceiling - 1, tools=tools)
+    assert state['output_recovery']['next_output_tokens'] == ceiling
+
+
+@pytest.mark.parametrize('native', [True, False])
+def test_provider_complete_and_truncation_growth_use_same_schema(monkeypatch, native):
+    import httpx
+    from research.agents.policy import ensure_research_messages
+    tools = [{'type': 'function', 'name': 'inspect', 'description': 'x' * 3000}] if native else None
+    messages = [{'role': 'user', 'content': 'task'}]
+    client = ModelClient({'kind': 'openai', 'base_url': 'http://127.0.0.1:1/v1', 'model': 'fixture',
+        'config': {'api': 'responses', 'adaptive_output_fallback_tokens': 1000, 'max_retries': 0}})
+    prepared = ensure_research_messages(messages, client.config, None)
+    estimate = output_allocation({}, prepared, tools=tools)['estimated_input_tokens']
+    client.config['model_capabilities'] = {'context_window_tokens': estimate + 1500}
+    requests = []
+
+    def post(_client, url, **kwargs):
+        payload = json.loads(kwargs['content'])
+        requests.append(payload)
+        first = len(requests) == 1
+        body = {'id': 'synthetic', 'status': 'incomplete' if first else 'completed',
+                'usage': {'input_tokens': 1, 'output_tokens': 1},
+                'output': [{'type': 'message', 'status': 'incomplete' if first else 'completed',
+                            'content': [{'type': 'output_text', 'text': '{' if first else '{"ok":true}'}]}]}
+        if first:
+            body['incomplete_details'] = {'reason': 'max_output_tokens'}
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(httpx.Client, 'post', post)
+    result = client.complete(messages, tools=tools)
+    assert result['text'] == '{"ok":true}'
+    assert [request['max_output_tokens'] for request in requests] == [1000, 1500]
+    assert all(request.get('tools') == tools for request in requests)
