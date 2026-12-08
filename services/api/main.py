@@ -576,9 +576,18 @@ def cleanup(body:dict=Body(...)):
             from services.worker.scheduler import _lock_project
             project=_lock_project(s,project_id)
             if not project_scope or project_id==project_scope:
+                # Enqueue uses the same project lock when selecting and recording input runs.
+                pinned_run_ids = {
+                    run_id
+                    for dependencies in s.scalars(select(TaskRun.dependencies).where(
+                        TaskRun.project_id == project_id, TaskRun.status.in_(ACTIVE)))
+                    for run_id in dependencies
+                }
                 removed_paths = {}
                 for run in s.scalars(select(TaskRun).where(TaskRun.project_id==project_id,
                         TaskRun.finished_at<cutoff,TaskRun.status.in_(TERMINAL)).with_for_update()):
+                    if run.id in pinned_run_ids:
+                        continue
                     from services.interventions.controls import close_unconsumed
                     # Keep the run and cached observations retryable until disk removal succeeds.
                     if run.output_path:
