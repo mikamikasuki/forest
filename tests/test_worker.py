@@ -289,6 +289,68 @@ def test_worker_claim_locks_project_before_task_run(monkeypatch):
     assert events == [("project", "project-id"), "run"]
 
 
+def test_retention_preserves_inputs_of_queued_runs(tmp_path):
+    import sqlite3
+
+    h = Harness(tmp_path)
+    try:
+        h.start_api()
+        project = h.request("POST", "/api/projects", json={
+            "name": "Queued input retention",
+            "goal": "Preserve the exact queued input across storage cleanup",
+            "budget": {"max_runs": 6, "seconds": 120, "allow_paid": False},
+        })
+        graph_path = f"/api/projects/{project['id']}/graph"
+
+        def add_command(title, source, inputs=None):
+            graph = h.request("GET", graph_path)
+            node_id = str(uuid.uuid4())
+            result = h.request("POST", graph_path + "/commands", json={
+                "request_id": str(uuid.uuid4()),
+                "expected_revision": graph["revision"],
+                "operation": "add_node",
+                "params": {
+                    "id": node_id, "branch_id": graph["branches"][0]["id"],
+                    "type": "experiment", "title": title, "inputs": inputs or [],
+                    "config": {"kind": "command", "command": [sys.executable, "-c", source]},
+                },
+            })
+            return next(node for node in result["graph"]["nodes"] if node["id"] == node_id)
+
+        producer = add_command("Producer", "from pathlib import Path; Path('sample.csv').write_text('7')")
+        unused = add_command("Unrelated producer", "print('unreferenced')")
+        h.start_worker()
+        produced = h.terminal(h.launch(producer))
+        unreferenced = h.terminal(h.launch(unused))
+        assert produced["status"] == unreferenced["status"] == "completed"
+        h.stop(h.worker)
+        with sqlite3.connect(tmp_path / "integration.db") as db:
+            db.executemany("UPDATE task_runs SET finished_at = '2000-01-01T00:00:00+00:00' WHERE id = ?",
+                           [(produced["id"],), (unreferenced["id"],)])
+
+        consumer = add_command("Consumer", "from pathlib import Path; Path('checked.txt').write_text("
+                               "Path('sample.csv').read_text())",
+                               [{"node_id": producer["id"], "path": "sample.csv"}])
+        queued = h.launch(consumer)
+        assert queued["status"] == "queued" and queued["dependencies"] == [produced["id"]]
+
+        cleanup = {"project_id": project["id"], "days": 30}
+        assert h.request("POST", "/api/settings/cleanup", json=cleanup) == {"deleted_runs": 1}
+        assert not h.output(unreferenced).exists()
+        assert h.run(produced)["status"] == "completed"
+        assert (h.output(produced) / "workspace" / "sample.csv").read_text() == "7"
+
+        h.start_worker()
+        completed = h.terminal(queued)
+        assert completed["status"] == "completed", completed
+        assert (h.output(completed) / "workspace" / "checked.txt").read_text() == "7"
+
+        assert h.request("POST", "/api/settings/cleanup", json=cleanup) == {"deleted_runs": 1}
+        assert not h.output(produced).exists()
+    finally:
+        h.cleanup()
+
+
 def test_real_process_survives_client_close_and_api_restart(actual_worker):
     h = actual_worker
     _, node = h.project_node(seconds=3)
