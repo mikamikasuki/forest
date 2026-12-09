@@ -636,6 +636,10 @@ class GraphCommandService:
                 raise GraphError("invalid_split", "Supply at least two editable steps.")
             previous = [e for e in graph["edges"] if e["target"] == original["id"] and e.get("relation") in EXECUTION]
             following = [e for e in graph["edges"] if e["source"] == original["id"] and e.get("relation") in EXECUTION]
+            # File bindings can define dependencies without a stored edge.
+            bindings = [(consumer, ref) for consumer in nodes.values() if consumer is not original
+                        for ref in consumer.get("inputs", [])
+                        if isinstance(ref, dict) and ref.get("node_id") == original["id"]]
             graph["edges"] = [e for e in graph["edges"] if e not in previous + following]
             fresh = [add(part, original["branch_id"]) for part in parts]
             fresh[0]["inputs"] = deepcopy(original.get("inputs", []))
@@ -645,13 +649,11 @@ class GraphCommandService:
                 edge(a["id"], b["id"])
             for old in following:
                 edge(fresh[-1]["id"], old["target"])
-                consumer = require(old["target"])
-                for ref in consumer.get("inputs", []):
-                    if isinstance(ref, dict) and ref.get("node_id") == original["id"]:
-                        ref["previous_node_id"] = original["id"]
-                        ref["node_id"] = fresh[-1]["id"]
-                        ref["needs_rebinding"] = True
-                        missing.append({"node_id": consumer["id"], "reference": deepcopy(ref), "reason": "Confirm the final split step's output binding"})
+            for consumer, ref in bindings:
+                ref["previous_node_id"] = original["id"]
+                ref["node_id"] = fresh[-1]["id"]
+                ref["needs_rebinding"] = True
+                missing.append({"node_id": consumer["id"], "reference": deepcopy(ref), "reason": "Confirm the final split step's output binding"})
             original["archived"] = True
             original["split_into"] = [n["id"] for n in fresh]
             for node in fresh:

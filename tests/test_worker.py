@@ -351,6 +351,62 @@ def test_retention_preserves_inputs_of_queued_runs(tmp_path):
         h.cleanup()
 
 
+@pytest.mark.parametrize("explicit_edge", [False, True])
+def test_split_rebinds_file_consumers_to_final_step(actual_worker, explicit_edge):
+    h = actual_worker
+    project = h.request("POST", "/api/projects", json={
+        "name": "Split output rebinding",
+        "goal": "Keep file inputs connected after splitting a producer",
+        "budget": {"max_runs": 8, "seconds": 120, "allow_paid": False},
+    })
+    graph_path = f"/api/projects/{project['id']}/graph"
+
+    def graph_command(operation, params, targets=()):
+        graph = h.request("GET", graph_path)
+        return h.request("POST", graph_path + "/commands", json={
+            "request_id": str(uuid.uuid4()), "expected_revision": graph["revision"],
+            "operation": operation, "targets": list(targets), "params": params,
+        })
+
+    def step(title, source, **fields):
+        return {"id": str(uuid.uuid4()), "type": "experiment", "title": title,
+                "config": {"kind": "command", "command": [sys.executable, "-c", source]},
+                **fields}
+
+    def run(node):
+        result = h.terminal(h.launch(node))
+        assert result["status"] == "completed", result
+        return h.output(result) / "workspace"
+
+    producer = step("Producer", "from pathlib import Path; Path('sample.csv').write_text('7')")
+    binding = {"node_id": producer["id"], "path": "sample.csv", "destination": "input.csv"}
+    consumer = step("Consumer", "from pathlib import Path; Path('checked.txt').write_text("
+                    "Path('input.csv').read_text())", inputs=[binding])
+    graph_command("add_node", producer)
+    graph_command("add_node", consumer)
+    if explicit_edge:
+        graph_command("add_dependency", {"source": producer["id"], "target": consumer["id"]})
+    original_output = run(producer)
+    assert (run(consumer) / "checked.txt").read_text() == "7"
+
+    first = step("First step", "print('preparation')")
+    final = step("Final step", "from pathlib import Path; Path('sample.csv').write_text('99')")
+    split = graph_command("split_node", {"parts": [first, final]}, [producer["id"]])
+    nodes = {node["id"]: node for node in split["graph"]["nodes"]}
+    rebound = nodes[consumer["id"]]["inputs"][0]
+    assert rebound == {**binding, "node_id": final["id"], "previous_node_id": producer["id"],
+                       "needs_rebinding": True}
+    assert nodes[producer["id"]]["archived"]
+    assert (original_output / "sample.csv").read_text() == "7"
+    assert sum(edge["source"] == final["id"] and edge["target"] == consumer["id"]
+               for edge in split["graph"]["edges"]) == int(explicit_edge)
+
+    run(first)
+    run(final)
+    graph_command("edit_node", {"inputs": [{**binding, "node_id": final["id"]}]}, [consumer["id"]])
+    assert (run(consumer) / "checked.txt").read_text() == "99"
+
+
 def test_real_process_survives_client_close_and_api_restart(actual_worker):
     h = actual_worker
     _, node = h.project_node(seconds=3)
