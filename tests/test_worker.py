@@ -352,6 +352,54 @@ def test_retention_preserves_inputs_of_queued_runs(tmp_path):
 
 
 @pytest.mark.parametrize("explicit_edge", [False, True])
+def test_insert_before_runs_file_producer_first(actual_worker, explicit_edge):
+    h = actual_worker
+    project, producer = h.project_node(seconds=0.5)
+    graph_path = f"/api/projects/{project['id']}/graph"
+
+    def graph_command(operation, params, targets=()):
+        graph = h.request("GET", graph_path)
+        return h.request("POST", graph_path + "/commands", json={
+            "request_id": str(uuid.uuid4()), "expected_revision": graph["revision"],
+            "operation": operation, "targets": list(targets), "params": params,
+        })
+
+    consumer_id, checkpoint_id = str(uuid.uuid4()), str(uuid.uuid4())
+    binding = {"node_id": producer["id"], "path": "metrics.json", "destination": "input.json"}
+    graph_command("add_node", {
+        "id": consumer_id, "type": "analysis", "title": "Consume metrics", "inputs": [binding],
+        "config": {"kind": "command", "command": [
+            sys.executable, "-c",
+            "from pathlib import Path; Path('copied.json').write_bytes(Path('input.json').read_bytes())",
+        ]},
+    })
+    if explicit_edge:
+        graph_command("add_dependency", {"source": producer["id"], "target": consumer_id})
+    inserted = graph_command("insert_before", {"node": {
+        "id": checkpoint_id, "type": "experiment", "title": "Checkpoint",
+        "config": {"kind": "command", "command": [sys.executable, "-c", "print('checkpoint')"]},
+    }}, [consumer_id])
+    consumer = next(node for node in inserted["graph"]["nodes"] if node["id"] == consumer_id)
+    assert consumer["inputs"] == [binding]
+
+    result = h.request("POST", f"/api/nodes/{checkpoint_id}/run", json={
+        "request_id": str(uuid.uuid4()), "scope": "to_here",
+    })
+    scheduled = result.get("runs", [result])
+    assert [run["node_id"] for run in scheduled] == [producer["id"], checkpoint_id]
+    producer_run, checkpoint_run = scheduled
+    assert checkpoint_run["dependencies"] == [producer_run["id"]]
+    assert h.terminal(checkpoint_run)["status"] == "completed"
+    assert h.run(producer_run)["status"] == "completed"
+
+    consumer_run = h.terminal(h.launch(consumer))
+    assert consumer_run["status"] == "completed"
+    produced = h.output(producer_run) / "workspace" / "metrics.json"
+    consumed = h.output(consumer_run) / "workspace" / "copied.json"
+    assert consumed.read_bytes() == produced.read_bytes()
+
+
+@pytest.mark.parametrize("explicit_edge", [False, True])
 def test_split_rebinds_file_consumers_to_final_step(actual_worker, explicit_edge):
     h = actual_worker
     project = h.request("POST", "/api/projects", json={
