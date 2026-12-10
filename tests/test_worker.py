@@ -407,6 +407,68 @@ def test_split_rebinds_file_consumers_to_final_step(actual_worker, explicit_edge
     assert (run(consumer) / "checked.txt").read_text() == "99"
 
 
+@pytest.mark.parametrize("explicit_edge", [False, True])
+@pytest.mark.parametrize("mapped", [False, True])
+def test_reparent_handles_file_only_parent(actual_worker, explicit_edge, mapped):
+    h = actual_worker
+    project = h.request("POST", "/api/projects", json={
+        "name": "File-only reparent",
+        "goal": "Use the new parent's output, or require a binding review",
+        "budget": {"max_runs": 6, "seconds": 120, "allow_paid": False},
+    })
+    graph_path = f"/api/projects/{project['id']}/graph"
+
+    def command(operation, params, targets=()):
+        graph = h.request("GET", graph_path)
+        return h.request("POST", graph_path + "/commands", json={
+            "request_id": str(uuid.uuid4()), "expected_revision": graph["revision"],
+            "operation": operation, "targets": list(targets), "params": params,
+        })
+
+    def add_step(title, source, **fields):
+        node = {"id": str(uuid.uuid4()), "type": "experiment", "title": title,
+                "config": {"kind": "command", "command": [sys.executable, "-c", source]},
+                **fields}
+        command("add_node", node)
+        return node
+
+    def run(node):
+        result = h.terminal(h.launch(node))
+        assert result["status"] == "completed", result
+        return h.output(result) / "workspace"
+
+    def producer(value):
+        return add_step(f"Producer {value}",
+                        f"from pathlib import Path; Path('sample.csv').write_text({value!r})")
+
+    old, new = producer("7"), producer("99")
+    binding = {"node_id": old["id"], "path": "sample.csv", "destination": "input.csv"}
+    consumer = add_step("Consumer", "from pathlib import Path; Path('checked.txt').write_text("
+                        "Path('input.csv').read_text())", inputs=[binding])
+    if explicit_edge:
+        command("add_dependency", {"source": old["id"], "target": consumer["id"]})
+    run(old)
+    run(new)
+    assert (run(consumer) / "checked.txt").read_text() == "7"
+
+    params = {"parent_id": new["id"]}
+    if mapped:
+        params["input_map"] = {old["id"]: new["id"]}
+    result = command("reparent_subtree", params, [consumer["id"]])
+    rebound = next(node["inputs"][0] for node in result["graph"]["nodes"]
+                   if node["id"] == consumer["id"])
+    if mapped:
+        assert (run(consumer) / "checked.txt").read_text() == "99"
+        assert rebound == {**binding, "node_id": new["id"]}
+    else:
+        launch = h.client.post(f"/api/nodes/{consumer['id']}/run",
+                               json={"request_id": str(uuid.uuid4()), "scope": "single"})
+        assert launch.status_code == 409, launch.text
+        assert "INPUT_UNAVAILABLE" in launch.text
+        assert rebound == {**binding, "needs_rebinding": True}
+        assert result["impact"]["input_bindings_required"][0]["node_id"] == consumer["id"]
+
+
 def test_real_process_survives_client_close_and_api_restart(actual_worker):
     h = actual_worker
     _, node = h.project_node(seconds=3)

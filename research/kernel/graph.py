@@ -586,6 +586,10 @@ class GraphCommandService:
             if parent["id"] in subtree:
                 raise GraphError("dependency_cycle", "A subtree cannot be moved beneath one of its descendants.")
             previous = {e["source"] for e in graph["edges"] if e["target"] == pivot["id"] and e.get("relation") in EXECUTION}
+            # A node input is an execution dependency even without a stored edge.
+            previous.update(ref["node_id"] for ref in pivot.get("inputs", [])
+                            if isinstance(ref, dict) and isinstance(ref.get("node_id"), str)
+                            and ref["node_id"] in nodes)
             graph["edges"] = [e for e in graph["edges"] if not (e["target"] == pivot["id"] and e.get("relation") in EXECUTION)]
             edge(parent["id"], pivot["id"])
             input_map = params.get("input_map", {})
