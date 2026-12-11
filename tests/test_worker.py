@@ -1263,6 +1263,67 @@ def test_historical_retry_does_not_shadow_current_verified_producer(actual_worke
     assert h.terminal(consumed)['status'] == 'completed'
 
 
+def test_retry_of_recreated_node_keeps_old_output_historical(actual_worker):
+    h = actual_worker
+    project, node = h.project_node(seconds=1)
+    marker = h.directory / ("recreated-retry-" + str(uuid.uuid4()))
+    old_config = {"kind": "command", "timeout": 10, "command": [sys.executable, "-c",
+        "import sys; from pathlib import Path; p=Path(sys.argv[1]); existed=p.exists(); "
+        "p.touch(); Path('sample.txt').write_text('old'); sys.exit(0 if existed else 7)",
+        str(marker)]}
+    new_config = {"kind": "command", "timeout": 10, "command": [sys.executable, "-c",
+        "from pathlib import Path; Path('sample.txt').write_text('replacement')"]}
+    graph_path = f"/api/projects/{project['id']}/graph"
+
+    def command(operation, params, targets=()):
+        graph = h.request("GET", graph_path)
+        return h.request("POST", graph_path + "/commands", json={
+            "request_id": str(uuid.uuid4()), "expected_revision": graph["revision"],
+            "operation": operation, "targets": list(targets), "params": params,
+        })
+
+    def retry(run):
+        retried = h.request("POST", f"/api/runs/{run['id']}/retry",
+                            json={"request_id": str(uuid.uuid4())})
+        assert h.terminal(retried)["status"] == "completed"
+        assert (h.output(retried) / "workspace" / "sample.txt").read_text() == "old"
+        return retried
+
+    def current_node():
+        return h.request("GET", f"/api/nodes/{node['id']}")
+
+    command("delete_node", {}, [node["id"]])
+    identity = {"id": node["id"], "branch_id": node["branch_id"], "type": "experiment"}
+    command("add_node", {**identity, "title": "Original", "config": old_config})
+    source = h.launch(node)
+    assert h.terminal(source)["status"] == "failed"
+    command("delete_node", {}, [node["id"]])
+    command("add_node", {**identity, "title": "Replacement", "config": new_config})
+    replacement = current_node()
+    assert replacement["revision"] == source["node_revision"]
+
+    historical = retry(source)
+    fields = ("execution_status", "latest_run_id", "last_run_id", "results_current", "outputs", "config")
+    assert {key: current_node().get(key) for key in fields} == {key: replacement.get(key) for key in fields}
+
+    consumer = {"id": str(uuid.uuid4()), "type": "analysis", "title": "Read producer output",
+                "config": {"kind": "command", "command": [sys.executable, "-c",
+                    "from pathlib import Path; assert Path('input.txt').read_text() == 'replacement'"]},
+                "inputs": [{"node_id": node["id"], "path": "sample.txt", "destination": "input.txt"}]}
+    command("add_node", consumer)
+    launch = h.client.post(f"/api/nodes/{consumer['id']}/run",
+                           json={"request_id": str(uuid.uuid4()), "scope": "single"})
+    assert launch.status_code == 409 and "INPUT_UNAVAILABLE" in launch.text, launch.text
+
+    live = h.launch(node)
+    assert h.terminal(live)["status"] == "completed"
+    retry(historical)
+    assert current_node()["last_run_id"] == live["id"]
+    downstream = h.launch(consumer)
+    assert downstream["dependencies"] == [live["id"]]
+    assert h.terminal(downstream)["status"] == "completed"
+
+
 def test_same_revision_retry_remains_current(actual_worker):
     h = actual_worker
     _, node = h.project_node(seconds=1)
