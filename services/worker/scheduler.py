@@ -271,14 +271,26 @@ def _lock_project(s, project_id):
 
 
 def enqueue(s, project_id, kind, config, request_id=None, node=None, dependencies=None,
-            requested_timeout_override=_TIMEOUT_UNSET, defer_time_budget_reservation=False, node_revision=None):
-    retry_snapshot = node_revision is not None
-    provider_origin='run' if config.get('provider_id') else 'node' if node and node.config.get('provider_id') else None
+            requested_timeout_override=_TIMEOUT_UNSET, defer_time_budget_reservation=False,
+            node_revision=None, retry_source=None):
     p = _lock_project(s, project_id)
     if node is not None:
         # An edit may have committed while this session waited for the project.
         # Check promotion against the current row, not the pre-lock identity map.
         s.refresh(node)
+    historical_node_id = None
+    if retry_source is not None:
+        historical_node_id = (retry_source.resource or {}).get('historical_node_id')
+        if retry_source.node_id and (node is None or node.project_id != project_id or
+                                     not _node_created_before_run(node, retry_source)):
+            historical_node_id = retry_source.node_id
+        if historical_node_id:
+            # A historical replay belongs to the project and source run, not
+            # the live node that happens to reuse its ID and revision.
+            node = None
+            node_revision = retry_source.node_revision
+    retry_snapshot = node_revision is not None
+    provider_origin='run' if config.get('provider_id') else 'node' if node and node.config.get('provider_id') else None
     request_id = request_id or uid()
     old = s.scalar(select(TaskRun).where(TaskRun.project_id == project_id, TaskRun.request_id == request_id))
     if old:
@@ -398,11 +410,14 @@ def enqueue(s, project_id, kind, config, request_id=None, node=None, dependencie
         'resume_history': [],
     }
     run_revision = node_revision if node_revision is not None else node.revision if node else 0
-    run = TaskRun(project_id=project_id, node_id=node.id if node else None, branch_id=node.branch_id if node else merged.get('branch_id'),
+    branch_id = retry_source.branch_id if historical_node_id else node.branch_id if node else merged.get('branch_id')
+    resource = {'time_budget': time_budget,
+                'rerun_generation_at_enqueue': int(node.extra.get('rerun_generation', 0)) if node else 0}
+    if historical_node_id:
+        resource.update(historical_node_id=historical_node_id, retry_source_run_id=retry_source.id)
+    run = TaskRun(project_id=project_id, node_id=node.id if node else None, branch_id=branch_id,
                   request_id=request_id, kind=kind, config=merged, node_revision=run_revision,
-                  dependencies=dependencies or [], priority=int(config.get('priority', 0)),
-                  resource={'time_budget': time_budget,
-                            'rerun_generation_at_enqueue': int(node.extra.get('rerun_generation', 0)) if node else 0})
+                  dependencies=dependencies or [], priority=int(config.get('priority', 0)), resource=resource)
     s.add(run)
     s.flush()
     run.resource = {**run.resource, 'verification_status': 'unverified'}
