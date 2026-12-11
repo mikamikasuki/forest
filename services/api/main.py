@@ -395,7 +395,7 @@ def run_action(ident:str,action:str,body:dict=Body(default={})):
             requested_timeout,_=requested_task_timeout(s,r)
             return asdict(enqueue(s,r.project_id,r.kind,r.config,body.get('request_id'),s.get(Node,r.node_id) if r.node_id else None,r.dependencies,
                                   requested_timeout_override=requested_timeout,
-                                  node_revision=r.node_revision if r.node_id else None))
+                                  node_revision=r.node_revision if r.node_id else None, retry_source=r))
         elif action=='skip':
             if r.status!='queued': error('INVALID_RUN_STATE','Only queued steps may be skipped',409)
             r.status='skipped'; r.finished_at=now()
