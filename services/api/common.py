@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import re
@@ -186,26 +187,46 @@ def emit(s,project_id,event_type,data):
     s.add(Event(project_id=project_id,sequence=sequence,type=event_type,data=data))
     if sequence%100==0: s.execute(delete(Event).where(Event.project_id==project_id,Event.sequence<sequence-500))
 
-def secret_store():
-    p=settings.data_dir/'secrets.json'
-    if not p.exists(): p.write_text('{}'); p.chmod(0o600)
-    return p
+def _read_secrets():
+    try:
+        return json.loads((settings.data_dir/'secrets.json').read_text())
+    except FileNotFoundError:
+        return {}
+
+def _update_secret(ref,value):
+    # Backups already exclude the secrets directory, including interrupted writes.
+    staging=settings.data_dir/'secrets'
+    staging.mkdir(mode=0o700,exist_ok=True)
+    # Lock a stable file because each write replaces the store's inode.
+    with (staging/'store.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        # Only a crashed writer can have left this file behind.
+        tmp=staging/'store.tmp'
+        tmp.unlink(missing_ok=True)
+        data=_read_secrets()
+        if value is None:
+            if ref not in data: return
+            del data[ref]
+        else:
+            data[ref]=value
+        fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        try:
+            with os.fdopen(fd,'w') as stream:
+                json.dump(data,stream)
+            tmp.replace(settings.data_dir/'secrets.json')
+        finally:
+            tmp.unlink(missing_ok=True)
 
 def put_secret(value,ref=None):
-    ref=ref or uid(); p=secret_store(); data=json.loads(p.read_text()); data[ref]=value
-    tmp=p.with_suffix('.tmp'); tmp.write_text(json.dumps(data)); tmp.chmod(0o600); tmp.replace(p); return ref
+    ref=ref or uid()
+    _update_secret(ref,value)
+    return ref
 
 def read_secret(ref):
-    return json.loads(secret_store().read_text()).get(ref,'') if ref else ''
+    return _read_secrets().get(ref,'') if ref else ''
 
 def delete_secret(ref):
-    if not ref: return
-    p=settings.data_dir/'secrets.json'
-    if not p.exists(): return
-    data=json.loads(p.read_text())
-    if ref not in data: return
-    data.pop(ref,None)
-    tmp=p.with_suffix('.tmp'); tmp.write_text(json.dumps(data)); tmp.chmod(0o600); tmp.replace(p)
+    if ref: _update_secret(ref,None)
 
 def owner_token():
     if settings.owner_token: return settings.owner_token

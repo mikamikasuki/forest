@@ -1548,6 +1548,107 @@ def case_visitors_shares_and_origin_denial(client, app):
     assert client.get("/api/shares/" + share["token"]).status_code == 404
 
 
+def case_concurrent_provider_secrets(client, app):
+    from threading import Barrier, BrokenBarrierError
+    from unittest.mock import patch
+    from services.api.db import Provider, Session
+
+    path = Path(os.environ["FOREST_DATA_DIR"]).resolve() / "secrets.json"
+    original_read = Path.read_text
+
+    def overlap(first, second):
+        reads = Barrier(2)
+
+        def read_snapshot(file, *args, **kwargs):
+            text = original_read(file, *args, **kwargs)
+            if file == path:
+                # Unlocked writers both start with the same snapshot. With
+                # serialization the second reader waits for the first write.
+                try:
+                    reads.wait(timeout=0.5)
+                except BrokenBarrierError:
+                    pass
+            return text
+
+        with patch.object(Path, "read_text", read_snapshot), ThreadPoolExecutor(2) as pool:
+            a, b = pool.submit(first), pool.submit(second)
+            return ok(a.result()), ok(b.result())
+
+    def create_provider(name):
+        return client.post("/api/providers", json={
+            "name": name, "base_url": "http://127.0.0.1:1/v1", "model": "test",
+            "api_key": "dummy-" + name,
+        })
+
+    a, b = overlap(lambda: create_provider("a"), lambda: create_provider("b"))
+    with Session() as session:
+        ref_a = session.get(Provider, a["id"]).credential_ref
+        ref_b = session.get(Provider, b["id"]).credential_ref
+    assert ref_a and ref_b and ref_a != ref_b
+    assert json.loads(path.read_text()) == {ref_a: "dummy-a", ref_b: "dummy-b"}
+
+    # Simulate an interrupted write that still contains the key being retired.
+    stale = path.parent / "secrets" / "store.tmp"
+    stale.write_bytes(path.read_bytes())
+    overlap(
+        lambda: client.patch(f"/api/providers/{a['id']}", json={"api_key": "updated"}),
+        lambda: client.post(f"/api/providers/{b['id']}/retire", json={}),
+    )
+    with Session() as session:
+        assert session.get(Provider, a["id"]).credential_ref == ref_a
+        assert session.get(Provider, b["id"]).credential_ref is None
+    assert json.loads(path.read_text()) == {ref_a: "updated"}
+    assert not stale.exists()
+    assert path.stat().st_mode & 0o777 == 0o600
+
+    # Two first keys for the same provider must share one committed reference.
+    endpoint = f"/api/providers/{b['id']}"
+    ok(client.post(endpoint + "/restore"))
+    overlap(
+        lambda: client.patch(endpoint, json={"api_key": "first"}),
+        lambda: client.patch(endpoint, json={"api_key": "second"}),
+    )
+    with Session() as session:
+        restored_ref = session.get(Provider, b["id"]).credential_ref
+    saved = json.loads(path.read_text())
+    assert set(saved) == {ref_a, restored_ref}
+    assert saved[restored_ref] in {"first", "second"}
+
+
+def case_provider_retirement_during_first_key_edit(client, app):
+    from threading import Event
+    from unittest.mock import patch
+    from services.api import main
+    from services.api.db import Provider, Session
+
+    provider = ok(client.post("/api/providers", json={
+        "name": "no key", "base_url": "http://127.0.0.1:1/v1", "model": "test",
+    }))
+    endpoint = f"/api/providers/{provider['id']}"
+    loaded, edited = Event(), Event()
+    references = main.provider_references
+
+    def pause_after_lookup(session, ident):
+        # Without the writer lock, the edit can commit after retirement
+        # has already read a null credential reference.
+        loaded.set()
+        edited.wait(timeout=0.5)
+        return references(session, ident)
+
+    with patch.object(main, "provider_references", pause_after_lookup), ThreadPoolExecutor(1) as pool:
+        retirement = pool.submit(client.post, endpoint + "/retire", json={})
+        assert loaded.wait(timeout=5)
+        ok(client.patch(endpoint, json={"api_key": "dummy-new"}))
+        edited.set()
+        ok(retirement.result())
+
+    with Session() as session:
+        row = session.get(Provider, provider["id"])
+        assert (row.status == "retired") == (row.credential_ref is None)
+        expected = {row.credential_ref: "dummy-new"} if row.credential_ref else {}
+    assert json.loads((Path(os.environ["FOREST_DATA_DIR"]) / "secrets.json").read_text()) == expected
+
+
 def case_real_provider_failure_and_local_host(client, app):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
