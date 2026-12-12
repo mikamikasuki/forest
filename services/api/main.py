@@ -653,6 +653,7 @@ def provider_retire(ident:str,body:dict=Body(default={} )):
     replacement_id=body.get('replacement_provider_id')
     credential_ref=None
     with Session.begin() as s:
+        begin_sqlite_write(s)
         p=get(s,Provider,ident,for_update=True)
         replacement=None
         if replacement_id:
@@ -716,7 +717,8 @@ def provider_create(body:dict=Body(...)):
 @app.patch('/api/providers/{ident}')
 def provider_edit(ident:str,body:dict=Body(...)):
     with Session.begin() as s:
-        p=get(s,Provider,ident)
+        begin_sqlite_write(s)
+        p=get(s,Provider,ident,for_update=True)
         for k in ('name','kind','base_url','model','allow_paid','config'):
             if k in body: setattr(p,k,body[k])
         if body.get('api_key'): p.credential_ref=put_secret(body['api_key'],p.credential_ref)
