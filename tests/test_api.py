@@ -1088,6 +1088,73 @@ def case_export_import_reference_roundtrip(client, app):
     assert ok(client.get(f"/api/runs/{new_runs[0]['id']}/output"))["text"] == "actual saved output\n"
 
 
+def case_export_keeps_inputs_during_concurrent_rename(client, app):
+    import threading
+    from concurrent.futures import wait
+    from unittest.mock import patch
+
+    from services.api import files
+
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}"
+    inputs = {"a.csv", "b.csv"}
+    for name in inputs:
+        ok(client.put(f"{endpoint}/file", json={"path": name, "content": name}))
+    add_node(client, project, inputs=[{"path": name} for name in sorted(inputs)])
+
+    # Freeze the ZIP after its first input. Rename whichever file the filesystem
+    # enumerated second, while the manifest still references both original paths.
+    first_written = threading.Event()
+    resume_export = threading.Event()
+    rename_waiting = threading.Event()
+    write = zipfile.ZipFile.write
+    guard = files.file_publication_lock
+    remaining = inputs.copy()
+
+    def pause_zip(archive, path, *args, **kwargs):
+        write(archive, path, *args, **kwargs)
+        if Path(path).name in inputs and not first_written.is_set():
+            remaining.remove(Path(path).name)
+            first_written.set()
+            assert resume_export.wait(10)
+
+    def observe_guard(ident, relative):
+        if relative in remaining:
+            rename_waiting.set()
+        return guard(ident, relative)
+
+    with patch.object(zipfile.ZipFile, "write", pause_zip), patch.object(
+        files, "file_publication_lock", observe_guard
+    ), ThreadPoolExecutor(max_workers=2) as pool:
+        export = pool.submit(client.post, f"{endpoint}/export", json={})
+        try:
+            assert first_written.wait(5)
+            source, = remaining
+            rename = pool.submit(client.post, f"{endpoint}/file/rename",
+                                 json={"path": source, "new_path": "moved.csv"})
+            assert rename_waiting.wait(5)
+            # Let an unguarded rename finish before the archive walk resumes.
+            wait([rename], timeout=0.5)
+        finally:
+            resume_export.set()
+        response = export.result(timeout=10)
+        ok(rename.result(timeout=10))
+
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        manifest = json.loads(archive.read("forest-project.json"))
+        assert {ref["path"] for ref in manifest["graph"]["nodes"][0]["inputs"]} == inputs
+        for name in inputs:
+            assert archive.read(f"files/{name}") == name.encode()
+        assert "files/moved.csv" not in archive.namelist()
+
+    restored = ok(client.post("/api/projects/import", files={
+        "file": ("snapshot.zip", response.content, "application/zip"),
+    }))
+    for name in inputs:
+        assert ok(client.get(f"/api/projects/{restored['id']}/file", params={"path": name}))["content"] == name
+
+
 def case_project_export_validates_path_prefixes(client, app):
     project = create(client)
     endpoint = f"/api/projects/{project['id']}"
