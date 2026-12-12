@@ -456,6 +456,22 @@ def test_delete_requires_strategy_and_preserves_missing_material(tmp_path):
     assert get(result["graph"], "c")["inputs"][0]["missing"]
 
 
+def test_reconnect_traverses_file_only_chain_without_rebinding_missing_input(tmp_path):
+    g = graph()
+    g["edges"] = [{"id": "history", "source": "other", "target": "b", "relation": "history"}]
+    for source, target in [("a", "b"), ("b", "c"), ("c", "d")]:
+        get(g, target)["inputs"] = [{"node_id": source, "path": "sample.csv"}]
+
+    result = apply(g, tmp_path, "delete_node", ["b", "c"], strategy="reconnect")
+    updated = result["graph"]
+    assert [(edge["source"], edge["target"], edge["relation"]) for edge in updated["edges"]] == [
+        ("a", "d", "depends_on")
+    ]
+    binding, = get(updated, "d")["inputs"]
+    assert binding["node_id"] == "c" and binding["missing"] and not binding["available"]
+    assert result["impact"]["input_bindings_required"]
+
+
 def test_delete_subtree_and_visual_group_are_distinct(tmp_path):
     g = graph()
     grouped = apply(g, tmp_path, "group_nodes", ["a", "b"], title="Workflow")["graph"]
