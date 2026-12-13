@@ -493,19 +493,24 @@ class GraphCommandService:
                 if strategy == "subtree":
                     selected |= descendants
                 if strategy == "reconnect":
-                    # Preserve reachability through a chain of multiple selected nodes.
+                    # Snapshot the same DAG used by scheduling, including implicit
+                    # file and verification bindings, before adding bypass edges.
+                    successors = {}
+                    for dependency in execution_edges(graph):
+                        successors.setdefault(dependency["source"], []).append(dependency["target"])
                     for outside in set(nodes) - selected:
                         reachable = {outside}
                         frontier = [outside]
                         while frontier:
                             current = frontier.pop()
-                            for e in graph["edges"]:
-                                if e["source"] == current and e.get("relation") in EXECUTION and e["target"] not in reachable:
-                                    reachable.add(e["target"])
-                                    if e["target"] in selected:
-                                        frontier.append(e["target"])
-                                    elif current in selected:
-                                        edge(outside, e["target"])
+                            for target in successors.get(current, ()):
+                                if target in reachable:
+                                    continue
+                                reachable.add(target)
+                                if target in selected:
+                                    frontier.append(target)
+                                elif current in selected:
+                                    edge(outside, target)
                 for nid in selected:
                     changed(nid, "semantic", "Deleted material; file and run side effects are retained")
                 for n in graph["nodes"]:

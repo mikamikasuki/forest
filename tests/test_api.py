@@ -78,6 +78,22 @@ def add_node(client, project, **fields):
     return result["graph"]["nodes"][-1]
 
 
+def case_delete_reconnect_preserves_file_producer_in_run_to_here(client, app):
+    project = create(client)
+    config = {"kind": "command", "command": ["python", "-c", "print(1)"]}
+    producer = add_node(client, project, config=config)
+    middle = add_node(client, project, inputs=[{"node_id": producer["id"], "path": "sample.csv"}])
+    final = add_node(client, project, config=config)
+    ok(command(client, project, "add_dependency", source=middle["id"], target=final["id"]))
+
+    ok(command(client, project, "delete_node", [middle["id"]], strategy="reconnect"))
+    queued = ok(client.post(f"/api/nodes/{final['id']}/run",
+                            json={"request_id": "run-after-delete", "scope": "to_here"}))
+    runs = queued.get("runs", [queued])
+    assert [run["node_id"] for run in runs] == [producer["id"], final["id"]]
+    assert runs[1]["dependencies"] == [runs[0]["id"]]
+
+
 def case_bootstrap_and_persistence(client, app):
     health = ok(client.get("/api/health"))
     assert health["database"] == "sqlite"
