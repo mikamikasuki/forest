@@ -469,7 +469,7 @@ def _csv(check, producer, verifier):
     return {'status': 'rejected' if issues else 'accepted', 'source': check['source'], 'workspace': check['workspace'],
             'columns': columns, 'required_columns': check['required_columns'], 'unique_by': check['unique_by'],
             'numeric_columns': check['numeric_columns'], 'row_count': len(rows), 'unique_units': len(identities),
-            'expected_cells': len(check.get('expected', [])), 'missing': missing, 'unexpected': unexpected,
+            'expected_cells': len(check.get('expected') or []), 'missing': missing, 'unexpected': unexpected,
             'incompatible': incompatible, 'issues': issues,
             'verification_scope': 'All actual CSV rows checked for declared columns, finite values, unit identity and configured matrix; row count is not a training-replication count'}
 

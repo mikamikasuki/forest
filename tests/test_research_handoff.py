@@ -615,3 +615,25 @@ def test_comparison_missing_and_difference_checks_aggregate_without_vacuity(work
     assert check_contract(contract(numeric(), missing), producer, verifier)['verification_status'] == 'inconclusive'
     write_json(verifier / 'metrics.json', {'score': 5})
     assert check_contract(contract(numeric(), missing), producer, verifier)['verification_status'] == 'rejected'
+
+
+@pytest.mark.parametrize('body,status', [('a,0.5\n', 'accepted'), ('a,0.5\na,0.6\n', 'rejected')])
+def test_csv_integrity_null_expected_matches_omitted_matrix(workspaces, body, status):
+    producer, verifier = workspaces
+    (producer / 'observations.csv').write_text('id,score\n' + body)
+    check = csv_check(kind='csv_integrity', required_columns=['id', 'score'],
+                      unique_by=['id'], numeric_columns=['score'])
+    check.pop('expected')
+    omitted = check_contract(contract(check), producer, verifier)
+    check['expected'] = None
+    explicit_null = check_contract(contract(check), producer, verifier)
+    assert explicit_null == omitted
+    assert explicit_null['verification_status'] == status
+    assert explicit_null['checks'][0]['expected_cells'] == 0
+
+
+@pytest.mark.parametrize('expected', [None, []])
+def test_csv_coverage_still_requires_nonempty_expected_matrix(workspaces, expected):
+    producer, verifier = workspaces
+    with pytest.raises(ValueError, match='nonempty expected matrix'):
+        check_contract(contract(csv_check(expected=expected)), producer, verifier)
