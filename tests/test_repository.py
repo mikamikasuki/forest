@@ -253,6 +253,41 @@ def test_actual_checkout_records_commit_and_preserves_edits_on_resume(tmp_path, 
     assert fresh['commit']==latest
 
 
+
+def test_interrupted_repository_requires_the_original_checkout(tmp_path, local_git, monkeypatch):
+    _, first, _, _ = local_git
+    output = tmp_path / "output"
+    workspace = output / "workspace"
+    spec = {"url": "https://github.com/example/research", "ref": "v1"}
+    write_manifest = repository._write_manifest
+
+    def interrupted(path, manifest):
+        if path.name == "repository.json":
+            raise OSError("interrupted before recording source")
+        write_manifest(path, manifest)
+
+    with monkeypatch.context() as context:
+        context.setattr(repository, "_write_manifest", interrupted)
+        with pytest.raises(OSError, match="interrupted"):
+            prepare_repository(spec, workspace, output)
+
+    source = workspace / "source"
+    original = workspace / "original"
+    source.rename(original)
+    replacement = tmp_path / "replacement"
+    assert prepare_repository(spec, replacement / "workspace", replacement)["commit"] == first
+    (replacement / "workspace/source").rename(source)
+
+    with pytest.raises(RepositoryError) as error:
+        prepare_repository(spec, workspace, output)
+    assert error.value.code in {"REPOSITORY_DIRECTORY_OCCUPIED", "REPOSITORY_SOURCE_MISMATCH"}
+    assert not (output / "repository.json").exists()
+
+    source.rename(workspace / "replacement")
+    original.rename(source)
+    assert prepare_repository(spec, workspace, output)["commit"] == first
+
+
 def test_existing_unrelated_directory_and_changed_head_are_preserved(tmp_path, local_git):
     output = tmp_path/'output'; workspace = output/'workspace'; source = workspace/'source'
     source.mkdir(parents=True); (source/'keep').write_text('keep')
