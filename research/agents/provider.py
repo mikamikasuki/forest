@@ -296,7 +296,7 @@ class ModelClient:
                    cfg.get('max_output_tokens', cfg.get('max_tokens')))
         if maximum is None:
             from .output_budget import output_allocation
-            maximum = output_allocation(cfg, messages)['tokens']
+            maximum = output_allocation(cfg, messages, tools=tools if self.native_tools else None)['tokens']
         maximum = int(maximum)
         if maximum <= 0:
             raise ProviderError('Maximum output tokens must be positive', code='configuration')
@@ -354,7 +354,7 @@ class ModelClient:
         recovery_history = list(_output_recovery_history or [])
         if max_output_tokens is None:
             from .output_budget import output_allocation
-            max_output_tokens = output_allocation(self.config, messages, stage=output_stage)['tokens']
+            max_output_tokens = output_allocation(self.config, messages, stage=output_stage, tools=tools if self.native_tools else None)['tokens']
             if max_output_tokens < 1:
                 raise ProviderError('No output capacity remains in the declared model context window',
                                     code='context_window_exceeded')
@@ -435,7 +435,7 @@ class ModelClient:
                             and error.code == 'incomplete_response' and error.incomplete_reason == 'max_output_tokens'
                             and not error.ambiguous):
                         from .output_budget import grow_output_allocation
-                        next_limit = grow_output_allocation(cfg, messages, error.requested_output_tokens)
+                        next_limit = grow_output_allocation(cfg, messages, error.requested_output_tokens, tools=tools if self.native_tools else None)
                         if next_limit:
                             attempt = {'request_id': error.request_id, 'response_id': error.response_id,
                                 'model': error.model or self.provider['model'], 'requested_output_tokens': error.requested_output_tokens,
