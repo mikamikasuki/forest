@@ -595,7 +595,12 @@ def export_project(ident:str,body:dict=Body(default={})):
     paths = body.get('paths', [])
     if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
         error('INVALID_EXPORT_PATHS', 'paths must be an array of string prefixes.', 422)
-    with Session() as s: p=get(s,Project,ident); data=project_export(s,p,paths)
+    validate_project(ident)
+    # Take the same project-wide guard as file moves and publications before
+    # reading the manifest, and hold it until the last ZIP member is written.
+    with file_publication_lock(ident,''), Session() as s:
+        p=get(s,Project,ident)
+        data=project_export(s,p,paths)
     return Response(data,media_type='application/zip',headers={'Content-Disposition':'attachment; filename="forest-project.zip"'})
 
 def imported_run_timestamp(value, fallback=None):
