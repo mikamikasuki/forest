@@ -655,7 +655,8 @@ class GraphCommandService:
                         if isinstance(ref, dict) and ref.get("node_id") == original["id"]]
             graph["edges"] = [e for e in graph["edges"] if e not in previous + following]
             fresh = [add(part, original["branch_id"]) for part in parts]
-            fresh[0]["inputs"] = deepcopy(original.get("inputs", []))
+            if "inputs" not in parts[0]:
+                fresh[0]["inputs"] = deepcopy(original.get("inputs", []))
             for old in previous:
                 edge(old["source"], fresh[0]["id"])
             for a, b in zip(fresh, fresh[1:]):
