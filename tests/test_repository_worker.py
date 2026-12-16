@@ -139,4 +139,46 @@ if __name__=='__main__':
             raise AssertionError('Occupied input directory must be preserved')
         assert (occupied_output/'workspace/source/keep.txt').read_text()=='preserved input'
         assert not (occupied_output/'repository.json').exists()
+
+        # An interrupted receipt write must resume the same checkout without
+        # resolving the moving ref a second time.
+        git('tag', 'moving')
+        restarted_id, restarted_output = queue('experiment', {
+            'repository': {**spec, 'ref': 'moving'}, 'command': command,
+            'metrics_file': 'source/metrics.json',
+            'recovery': {'mode': 'restart', 'retry_on_failure': True},
+        }, 'interrupted-repository')
+        write_manifest = repository._write_manifest
+
+        def interrupt_receipt(path, receipt):
+            if path.name == 'repository.json':
+                raise OSError('interrupted before recording source')
+            write_manifest(path, receipt)
+
+        with patch.object(repository, '_write_manifest', interrupt_receipt):
+            try:
+                execute(restarted_id)
+            except OSError as error:
+                assert 'interrupted before recording source' in str(error)
+            else:
+                raise AssertionError('The first attempt must hit the interruption')
+        assert (restarted_output / 'workspace/source/.git').is_dir()
+        assert not (restarted_output / 'repository.json').exists()
+        assert not (restarted_output / 'execution.json').exists()
+        (origin / 'calculation.py').write_text('raise SystemExit(9)\n')
+        git('add', 'calculation.py')
+        git('commit', '-qm', 'Move the upstream ref after interruption')
+        git('tag', '-f', 'moving')
+        assert git('rev-parse', 'moving') != commit
+        with Session.begin() as session:
+            run = session.get(TaskRun, restarted_id)
+            run.config = {**run.config, 'execution_attempt': {'number': 2, 'mode': 'restart'}}
+        with patch.object(repository, '_git', wraps=local_transport) as git_calls:
+            restarted = execute(restarted_id)
+        assert [call.args[0][0] for call in git_calls.call_args_list] == ['rev-parse']
+        assert restarted['observed'] == 42
+        assert restarted['repository_source']['commit'] == commit
+        assert json.loads((restarted_output / 'repository.json').read_text()) == restarted['repository_source']
+        assert not (restarted_output / '.repository-pending.json').exists()
+
     print('Repository executor integration passed')

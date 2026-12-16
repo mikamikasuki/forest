@@ -70,6 +70,7 @@ def test_research_paths_do_not_import_digest_algorithms():
         root / 'research' / 'planning' / 'workspace_analysis.py',
         root / 'services' / 'api' / 'research_analysis.py',
     }
+    prepared_dataset_module = root / 'research' / 'experiments' / 'case.py'
     for directory in ('research', 'services', 'forest_cli'):
         for path in (root / directory).rglob('*.py'):
             # These paired analysis modules use SHA-256 for context freshness,
@@ -81,5 +82,10 @@ def test_research_paths_do_not_import_digest_algorithms():
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     assert all(item.name != 'hashlib' for item in node.names), path
-                elif isinstance(node, ast.ImportFrom):
-                    assert node.module != 'hashlib', path
+                elif isinstance(node, ast.ImportFrom) and node.module == 'hashlib':
+                    # The experiment records and verifies the checksum of prepared CSV bytes.
+                    assert (
+                        path == prepared_dataset_module
+                        and node.level == 0
+                        and [item.name for item in node.names] == ['sha256']
+                    ), path

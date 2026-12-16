@@ -4,15 +4,30 @@ from __future__ import annotations
 from collections import defaultdict
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 
 
 DEFAULTS = {'enabled': True, 'window': 12, 'repeated_failures': 3,
             'unchanged_counterexample_repeats': 2, 'planning_without_execution': 4, 'review_every_runs': 6}
 CONTROL_KINDS = {'research_plan', 'research_route_review', 'research_analysis', 'ideas', 'suggest_paths'}
+ROUTE_FINDING_KINDS = frozenset({
+    'goal_drift', 'error_accumulation', 'repeated_failure', 'tunnel_vision',
+    'excessive_counterexample_checks', 'other',
+})
+BLOCKING_ROUTE_FINDING_KINDS = frozenset(ROUTE_FINDING_KINDS - {'other'})
 PRIVATE_MATERIALS = {'stdout.txt', 'stderr.txt', 'agent_session.json', 'agent_transcript.json',
                      'task_config.json', 'container_task.json', 'remote_task.json',
                      'secrets.json', 'credentials.json', 'tokens.json'}
+
+
+def _validate_route_finding_kinds(findings):
+    if not isinstance(findings, list):
+        raise ValueError('Route findings must be an array')
+    for finding in findings:
+        kind=finding.get('kind') if isinstance(finding, dict) else None
+        if not isinstance(kind,str) or not kind.strip() or kind not in ROUTE_FINDING_KINDS:
+            raise ValueError('Every route finding needs one of the recognized finding kinds: ' + ', '.join(sorted(ROUTE_FINDING_KINDS)))
 
 
 def review_context_value(value):
@@ -136,6 +151,33 @@ def route_health(graph, runs, config=None):
             'scope': 'Observed repetition only; semantic goal drift and scientific value require the full route review.'}
 
 
+def _material_version(stat):
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def route_review_current(project, report):
+    """Revalidate only the material versions captured by this review.
+
+    Call under the existing project writer lock when saving or consuming a
+    decision, so ordinary file API publication cannot race its acceptance.
+    """
+    from services.api.common import project_dir, safe_path
+    if report.get('project_revision') != project.revision or report.get('project_goal') != project.goal:
+        return False
+    versions = report.get('material_versions')
+    if not isinstance(versions, dict):
+        return False  # Legacy reviews did not record which file versions they read.
+    root = project_dir(project.id)
+    for relative, version in versions.items():
+        try:
+            path = safe_path(root, relative)
+            if version is None or path.is_symlink() or _material_version(path.stat()) != version:
+                return False
+        except (OSError, ValueError):
+            return False
+    return True
+
+
 def route_context(session, project, *, include_materials=True, excluded_run_kinds=(), excluded_resource_origins=()):
     """Retain every recorded node, run and research resource, with file locators."""
     from sqlalchemy import select
@@ -186,9 +228,12 @@ def route_context(session, project, *, include_materials=True, excluded_run_kind
                                   'content_loaded': False, 'trust': 'untrusted_source_material'})
                 continue
             with path.open('rb') as stream:
+                before = _material_version(os.fstat(stream.fileno()))
                 content = stream.read(text_limit + 1)
+                after = _material_version(os.fstat(stream.fileno()))
             materials.append({'path': relative, 'content': content[:text_limit].decode('utf-8', errors='replace'),
-                              'complete': len(content) <= text_limit, 'bytes': path.stat().st_size,
+                              'complete': len(content) <= text_limit, 'bytes': after[2],
+                              'source_version': after if before == after else None,
                               'trust': 'untrusted_source_material'})
         except OSError:
             materials.append({'path': relative, 'available': False})
@@ -229,6 +274,7 @@ def validate_route_review(report, context):
     findings = report.get('findings')
     if not isinstance(findings, list):
         raise ValueError('Route findings must be an array')
+    _validate_route_finding_kinds(findings)
     for finding in findings:
         if not isinstance(finding, dict) or not isinstance(finding.get('finding'), str) or not finding['finding'].strip():
             raise ValueError('Every route finding needs a concrete explanation')
@@ -243,8 +289,8 @@ def validate_route_review(report, context):
         raise ValueError('The direction needs a question and an explicit probability success event')
     result = deepcopy(report)
     result['recommendation'] = validate_idea(recommendation)
-    blocking_findings = {'goal_drift', 'error_accumulation', 'repeated_failure', 'tunnel_vision', 'excessive_counterexample_checks'}
-    detected = context['route_health']['replan_required'] or any(finding.get('kind') in blocking_findings for finding in findings)
+    detected = context['route_health']['replan_required'] or any(
+        finding['kind'] in BLOCKING_ROUTE_FINDING_KINDS for finding in findings)
     if detected and report['decision'] == 'continue':
         raise ValueError('Detected route defects require a new direction, not continuation of the same route')
     result['evidence_label'] = 'INFERRED'
@@ -254,6 +300,8 @@ def validate_route_review(report, context):
 
 def route_review_transition(control, report, current):
     """Advice to continue never forces a change; missing input stops dispatch."""
+    if 'findings' in report:
+        _validate_route_finding_kinds(report['findings'])
     result = {**control}
     if current and report.get('decision') == 'continue':
         result.update(replan_required=False, phase='EXECUTE')
@@ -298,10 +346,12 @@ def execute_route_review(run_id, config, output):
     result = validate_route_review(report, context)
     result.update(project_revision=context['project']['revision'], project_goal=context['project']['goal'],
                   reviewed_run_ids=context['coverage']['run_ids'], review_run_id=run_id,
-                  model=response.get('model'))
+                  model=response.get('model'),
+                  material_versions={item['path']: item.get('source_version') for item in context['materials']})
     with Session.begin() as session:
-        project = get(session, Project, context['project']['id'])
-        result['current'] = project.revision == result['project_revision'] and project.goal == result['project_goal']
+        from services.worker.scheduler import _lock_project
+        project = _lock_project(session, context['project']['id'])
+        result['current'] = route_review_current(project, result)
         session.add(Review(project_id=project.id, title='Research direction review', status='proposed', data=result))
         emit(session, project.id, 'route_review_available', {'run_id': run_id, 'current': result['current'], 'decision': result['decision']})
     (Path(output) / 'route_review.json').write_text(json.dumps(result, ensure_ascii=False, indent=2))

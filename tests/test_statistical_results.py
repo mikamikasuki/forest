@@ -245,6 +245,28 @@ def test_permutation_p_value_is_null_based_not_percentile_tail():
     assert contrast['p_value'] == .25
 
 
+@pytest.mark.parametrize('pairs', [8, 20])
+def test_permutation_p_value_is_invariant_to_unit_conversion(pairs):
+    def comparison(scale, unit):
+        rows = observations([2 * scale] * pairs, method='candidate')
+        rows += observations([scale] * pairs, method='baseline')
+        run = explicit(rows, metrics={'score': {'direction': 'higher', 'unit': unit, 'precision': 2}},
+                       uncertainty={'type': 'sd', 'independent': True, 'samples': 2000, 'seed': 17},
+                       comparisons=[{'candidate': 'candidate', 'baseline': 'baseline',
+                                     'test': 'permutation', 'exchangeable_signs': True}])
+        return build_statistical_results([run])['comparisons'][0]
+
+    pg = comparison(1, 'pg')
+    kg = comparison(1e-15, 'kg')
+    assert kg['improvement'] == pytest.approx(pg['improvement'] * 1e-15, rel=1e-12, abs=0)
+    assert pg['p_value'] == kg['p_value']
+    assert pg['adjusted_p'] == kg['adjusted_p'] == pg['p_value']
+    if pairs == 8:
+        assert pg['p_value'] == 2 / 256
+    else:
+        assert 0 < pg['p_value'] < 0.01
+
+
 def test_holm_family_accounts_for_all_declared_tests():
     rows = observations([6, 8, 10, 12], method='candidate')
     rows += observations([1, 4, 6, 7], method='B')
@@ -268,6 +290,21 @@ def test_legacy_comparison_reorients_ci_but_does_not_promote_bootstrap_tail():
     assert contrast['improvement'] == .1
     assert contrast['ci_low'] == .05 and contrast['ci_high'] == .15
     assert contrast['p_value'] is contrast['adjusted_p'] is None
+
+
+def test_legacy_single_object_comparison_keeps_effect_but_drops_interval():
+    metrics = {'summary': [{'dataset': 'D', 'method': method, 'brier': value, 'seeds': 3}
+                           for method, value in [('new', .1), ('old', .2)]],
+               'comparisons': [{'dataset': 'D', 'metric': 'brier', 'candidate': 'new', 'baseline': 'old',
+                                'difference': -.1, 'ci_low': -.1, 'ci_high': -.1, 'confidence': .95,
+                                'unique_test_objects': 1, 'p_bootstrap': .001, 'p_holm': .001}]}
+    contrast = build_statistical_results([{'id': 'r', 'metrics': metrics}])['comparisons'][0]
+    assert contrast['improvement'] == .1
+    assert contrast['n_pairs'] == 1
+    assert contrast['ci_low'] is contrast['ci_high'] is contrast['confidence'] is None
+    assert contrast['uncertainty']['type'] == 'none'
+    assert all(ref['pointer'] not in {'/comparisons/0/ci_low', '/comparisons/0/ci_high',
+                                      '/comparisons/0/confidence'} for ref in contrast['source_locations'])
 
 
 def test_attach_binds_every_derived_value_to_real_pointer_and_original_source():

@@ -170,6 +170,73 @@ def test_remote_environment_through_actual_worker(tmp_path, kind):
         harness.cleanup()
 
 
+def observe_missing_workspace(directory):
+    from sqlalchemy import select
+    from runners.remote import RemoteRunner, execute_remote
+    from services.api.db import Project, Session, TaskRun, migrate
+    from services.observation.models import ObservationScope, ObservedFile
+
+    migrate()
+    config = {'remote': {'hostname': 'example.invalid', 'username': 'test', 'workdir': str(directory)},
+              'execution_attempt': {'id': 'attempt'}}
+    with Session.begin() as session:
+        project = Project(name='Remote observation regression')
+        session.add(project)
+        session.flush()
+        run = TaskRun(project_id=project.id, request_id='observe', status='running',
+                      output_path='runs/observe', config=config)
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    os.environ.update(FOREST_RUN_ID=run_id, FOREST_ATTEMPT_ID='attempt')
+    remote, output = directory / 'remote', directory / 'output'
+    remote.mkdir()
+    output.mkdir()
+    (remote / 'metrics.json').write_text('{"value": 7}')
+    (output / 'remote_task.json').write_text(json.dumps({'workdir': str(remote)}))
+
+    class LocalInventory(RemoteRunner):
+        def command(self, argv):
+            return subprocess.check_output([sys.executable, *argv[1:]], text=True)
+
+        def status(self, job):
+            return {'status': 'completed', 'exit_code': 0}
+
+        def output(self, job, offset):
+            return {'text': '', 'offset': offset}
+
+    def saved():
+        with Session() as session:
+            scope = session.scalar(select(ObservationScope).where(
+                ObservationScope.kind == 'remote_workspace',
+                ObservationScope.object_id == run_id))
+            row = session.scalar(select(ObservedFile).where(ObservedFile.scope_id == scope.id))
+            return scope.coverage, scope.scan_generation, row.state, row.content
+
+    with patch('runners.remote.RemoteRunner', LocalInventory):
+        execute_remote(config, directory, output)
+        assert saved() == ('complete', 1, 'available', b'{"value": 7}')
+        remote.rename(directory / 'unmounted')
+        execute_remote(config, directory, output)
+        assert saved() == ('unavailable', 1, 'available', b'{"value": 7}')
+        remote.mkdir()
+        execute_remote(config, directory, output)
+        assert saved() == ('complete', 2, 'deleted', None)
+
+
+def test_remote_observation_preserves_files_when_workspace_disappears(tmp_path):
+    env = {**os.environ, 'FOREST_DATA_DIR': str(tmp_path / 'data'),
+           'FOREST_DATABASE_URL': 'sqlite:///' + str(tmp_path / 'isolated.db'),
+           'FOREST_MODEL': '', 'PYTHONPATH': str(ROOT)}
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()),
+                             'observe_missing_workspace', str(tmp_path)],
+                            cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 if __name__ == '__main__':
-    assert sys.argv[1] in CASES
-    environment_case(sys.argv[1], Path(sys.argv[2]))
+    if sys.argv[1] == 'observe_missing_workspace':
+        observe_missing_workspace(Path(sys.argv[2]))
+    else:
+        assert sys.argv[1] in CASES
+        environment_case(sys.argv[1], Path(sys.argv[2]))

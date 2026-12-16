@@ -5,6 +5,7 @@ working manuscript requires applying a concrete review against its exact revisio
 """
 from copy import deepcopy
 from difflib import unified_diff
+from filecmp import cmp
 from pathlib import Path
 import shutil
 
@@ -137,12 +138,29 @@ def write_working_source(paper):
         raise ValueError('Working manuscript writes require a database transaction')
     folder = safe_path(project_dir(paper.project_id), 'paper')
     folder.mkdir(parents=True, exist_ok=True)
+    files = []
     for name, value in (('paper.tex', paper.data.get('source', '')),
                         ('references.bib', paper.data.get('bibtex', ''))):
         path = safe_path(folder, name)
-        temporary = path.with_name(path.name + '.forest-tmp')
-        temporary.write_text(value, encoding='utf-8')
-        temporary.replace(path)
+        files.append((name, path, path.with_name(path.name + '.forest-tmp'), value))
+    # The two files are one publication: stage both, then swap them in, and put
+    # the earlier contents back if any step fails so changed bytes are never
+    # left behind an unchanged file revision.
+    previous = {path: path.read_bytes() if path.is_file() else None for _, path, _, _ in files}
+    try:
+        for _, _, temporary, value in files:
+            temporary.write_text(value, encoding='utf-8')
+        for _, path, temporary, _ in files:
+            temporary.replace(path)
+    except BaseException:
+        for _, path, temporary, _ in files:
+            temporary.unlink(missing_ok=True)
+            if previous[path] is None:
+                path.unlink(missing_ok=True)
+            elif not path.is_file() or path.read_bytes() != previous[path]:
+                path.write_bytes(previous[path])
+        raise
+    for name, _, _, _ in files:
         relative = 'paper/' + name
         revision = session.scalar(select(FileRevision).where(
             FileRevision.project_id == paper.project_id, FileRevision.path == relative
@@ -156,10 +174,12 @@ def write_working_source(paper):
 
 def sync_working_file_edit(session, project_id, relative, content):
     field = {'paper/paper.tex': 'source', 'paper/references.bib': 'bibtex'}.get(relative)
-    if field is None:
+    if not relative.startswith('paper/'):
         return
     paper = locked_project_paper(session, project_id)
     if paper is None:
+        if field is None:
+            return
         folder = safe_path(project_dir(project_id), 'paper')
         source = safe_path(folder, 'paper.tex')
         bibliography = safe_path(folder, 'references.bib')
@@ -170,8 +190,11 @@ def sync_working_file_edit(session, project_id, relative, content):
         })
         session.add(paper)
         session.flush()
-    paper.data = {**paper.data, field: content, 'manually_edited': True, 'content_origin': 'manual',
-                  'layout_preflight': None, 'layout_plan': None}
+    data = {**paper.data, 'manually_edited': True, 'content_origin': 'manual',
+            'layout_preflight': None, 'layout_plan': None}
+    if field is not None:
+        data[field] = content
+    paper.data = data
     paper.revision += 1
     paper.status = 'needs_update'
     emit(session, project_id, 'paper_changed', {'id': paper.id, 'source_path': relative})
@@ -181,6 +204,7 @@ def _install_bundle(paper, title, data, *, preserve_manual=False, origin='genera
     root = project_dir(paper.project_id)
     source = safe_path(root, data['source_dir'], True)
     destination = safe_path(root, 'paper')
+    previous_dir = paper.data.get('source_dir')
     # Keep the bundle's relative paths intact (macros, styles and figure assets).
     for path in source.rglob('*'):
         if path.is_file() and not path.is_symlink():
@@ -193,6 +217,21 @@ def _install_bundle(paper, title, data, *, preserve_manual=False, origin='genera
                   'content_origin': origin, 'compiled_revision': paper.revision}
     paper.status = 'ready_for_review'
     write_working_source(paper)
+
+    if previous_dir:
+        previous_source = safe_path(root, previous_dir)
+        if previous_source.is_relative_to(destination) or destination.is_relative_to(previous_source):
+            return
+        for path in previous_source.rglob('*'):
+            if not path.is_file() or path.is_symlink():
+                continue
+            relative = path.relative_to(previous_source)
+            if relative in (Path('paper.tex'), Path('references.bib')) or (source / relative).exists():
+                continue
+            working = destination / relative
+            # Retire only unchanged files installed by the previous bundle.
+            if working.is_file() and working.resolve() == working and cmp(path, working, shallow=False):
+                working.unlink()
 
 
 def enqueue_layout(session, paper, layout, template, request_id):

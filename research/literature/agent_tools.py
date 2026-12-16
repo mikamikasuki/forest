@@ -85,6 +85,8 @@ def import_source(project_id,workspace,arguments,action_id):
         record['pdf_path']=str(path.relative_to(root.resolve()))
     record={**record,'origin_action_id':action_id,'trusted_instructions':False}
     with Session.begin() as session:
+        from services.worker.scheduler import _lock_project
+        _lock_project(session, project_id)
         source=next((candidate for candidate in session.scalars(
             select(SourcePaper).where(SourcePaper.project_id==project_id)
         ) if matches_publication(record,candidate.data,candidate.title)),None)

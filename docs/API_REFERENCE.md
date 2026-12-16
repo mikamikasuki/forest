@@ -531,7 +531,7 @@ Known domain failures: `404` NOT_FOUND.
 
 #### `GET /api/data/{ident}/rows`
 
-ident resolves a TaskRun first, then an Analysis record (not a DatasetAsset ID). path defaults to run.output_path/predictions.csv or analysis.data.path. CSV/Parquet is fully read; filter is literal substring across cells and sort is an existing column. Return columns/selected rows/filtered total/origin. offset is clamped at zero; limit is capped at 1000. For bounded uploaded-table previews use /projects/{ident}/file/preview.
+ident resolves a TaskRun first, then an Analysis record (not a DatasetAsset ID). path defaults to run.output_path/predictions.csv or analysis.data.path. CSV/Parquet is fully read within an 8 MiB file limit. Parquet is additionally limited to 8 MiB of uncompressed row group data and 1,000,000 values. Filter is literal substring across cells and sort is an existing column. Return columns/selected rows/filtered total/origin. offset is clamped at zero; limit is capped at 1000. For larger tables, use /projects/{ident}/file/preview, download the file, or create a smaller slice.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |
@@ -545,7 +545,7 @@ ident resolves a TaskRun first, then an Analysis record (not a DatasetAsset ID).
 
 Success `200`: `application/json`: `DataRows`.
 
-Known domain failures: `403` PATH_ESCAPE; `404` NOT_FOUND or MISSING_ARTIFACT.
+Known domain failures: `400` NOT_FILE; `403` PATH_ESCAPE; `404` NOT_FOUND or MISSING_ARTIFACT; `413` TABLE_TOO_LARGE.
 
 #### `POST /api/experiments/compare`
 
@@ -693,7 +693,7 @@ Body: `application/json`: `ProjectExportRequest`; optional.
 
 Success `200`: `application/zip`: `string`.
 
-Known domain failures: `404` NOT_FOUND; `413` EXPORT_FILE_TOO_LARGE.
+Known domain failures: `404` NOT_FOUND; `413` EXPORT_FILE_TOO_LARGE; `422` INVALID_EXPORT_PATHS.
 
 #### `DELETE /api/projects/{ident}/file`
 
@@ -1088,7 +1088,7 @@ Body: `application/json`: `IdListRequest`; required.
 
 Success `200`: `application/json`: `LibraryCompareResult`.
 
-Known domain failures: `400` CROSS_PROJECT; `404` NOT_FOUND.
+Known domain failures: `400` CROSS_PROJECT; `404` NOT_FOUND; `422` Request validation or INVALID_SOURCE_IDS.
 
 #### `GET /api/library/export-bibtex`
 
@@ -1102,7 +1102,7 @@ Success `200`: `application/x-bibtex`: `string`.
 
 #### `POST /api/library/import`
 
-Require project_id and either identifier or paper. identifier may be DOI/arXiv/public PDF; paper may be one metadata object or a list. Save source records and extracted passages, deduplicate DOI/title. A single record returns RecordItem; multiple records return {records:[...]}. Source metadata remains extensible.
+Supply project_id and an identifier (DOI/arXiv/public PDF) or paper metadata as an object or list. Save records and passages. Within a project, a matching publication reuses its saved record during concurrent imports. Returns one RecordItem or {records:[...]}. Source metadata remains extensible.
 
 Body: `application/json`: `LibraryImportRequest`; required.
 
@@ -1118,7 +1118,7 @@ Body: `application/json`: `LibrarySearchRequest`; required.
 
 Success `200`: `application/json`: `LibrarySearchResult`.
 
-Known domain failures: `502` LITERATURE_SEARCH_FAILED (retryable).
+Known domain failures: `422` INVALID_SEARCH_QUERY or INVALID_SEARCH_SOURCE or INVALID_SEARCH_LIMIT; `502` LITERATURE_SEARCH_FAILED (retryable).
 
 #### `GET /api/library/{ident}/passages`
 

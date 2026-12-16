@@ -4,7 +4,7 @@ from services.api.db import *
 from services.api.common import get,project_dir,safe_path,emit,graph_from_db
 from services.worker.scheduler import enqueue_nodes,enqueue,ACTIVE,_lock_project
 from research.planning.loop import submission_audit
-from research.planning.route_review import route_health, route_review_transition, CONTROL_KINDS
+from research.planning.route_review import route_health, route_review_transition, route_review_current, CONTROL_KINDS
 from research.kernel import execution_edges
 from research.agents.research_path import (LOCAL_BLOCKS, HARD_RESOURCE_BLOCKS,
     research_recovery_context, recovery_decision, task_signature, _run_task_signature,
@@ -142,7 +142,7 @@ def advance_projects():
             periodic=health['settings']['enabled'] and len(set(real_runs)-last_reviewed)>=health['settings']['review_every_runs']
             if review_run and review_run.status=='completed' and not route_state.get('consumed'):
                 report=review_run.metrics
-                current=report.get('project_revision')==p.revision and report.get('project_goal')==p.goal
+                current=route_review_current(p,report)
                 route_state={**route_state,'consumed':True,'covered_run_ids':report.get('reviewed_run_ids',[]),
                              'handled_run_ids':route_state.get('trigger_run_ids',[]),'current':current}
                 control=route_review_transition({**control,'route_review':route_state},report,current)

@@ -741,10 +741,14 @@ def _paired(request, left, right, base_config):
                 raise ValueError('Sign permutation requires exchangeable_signs:true under the null')
             output['test_assumption'] = 'Independent pair differences with exchangeable signs under the null'
             n = len(delta)
-            observed = abs(float(delta.mean()))
+            # Compare on a unitless scale so the tie tolerance covers roundoff
+            # consistently when the measurements are expressed in other units.
+            scale = float(np.max(np.abs(delta)))
+            scaled_delta = delta / scale if scale else delta
+            threshold = abs(float(scaled_delta.mean())) - 1e-14
             if n <= 16:
                 signs = np.array(list(product((-1, 1), repeat=n)))
-                output['p_value'] = float(np.mean(np.abs((signs * delta).mean(axis=1)) >= observed - 1e-14))
+                output['p_value'] = float(np.mean(np.abs((signs * scaled_delta).mean(axis=1)) >= threshold))
             else:
                 rng = np.random.default_rng(config['seed'])
                 draws = config['samples']
@@ -752,7 +756,7 @@ def _paired(request, left, right, base_config):
                     raise ValueError('Monte Carlo permutation requires at least 100 integer draws')
                 extreme = 0
                 for _ in range(draws):
-                    extreme += abs(float(np.mean(rng.choice((-1, 1), n) * delta))) >= observed - 1e-14
+                    extreme += abs(float(np.mean(rng.choice((-1, 1), n) * scaled_delta))) >= threshold
                 output['p_value'] = (extreme + 1) / (draws + 1)
     return output
 
@@ -774,6 +778,14 @@ def _comparisons(requests, unit_records, records, definitions):
             difference = _number(request['difference'], 'Reported comparison difference')
             sign = 1 if definition['direction'] == 'higher' else -1
             low, high = request.get('ci_low'), request.get('ci_high')
+            n_objects = request.get('unique_test_objects')
+            interval_fields = ('ci_low', 'ci_high', 'confidence')
+            scope = request.get('interpretation', 'Reported paired contrast')
+            confidence = request.get('confidence')
+            if n_objects == 1:
+                low = high = confidence = None
+                interval_fields = ()
+                scope = 'Interval unavailable with fewer than two distinct test objects'
             if (low is None) != (high is None):
                 raise ValueError('Reported comparisons require both confidence interval endpoints')
             if low is not None:
@@ -786,18 +798,17 @@ def _comparisons(requests, unit_records, records, definitions):
             if candidate_key not in record_index or baseline_key not in record_index:
                 raise ValueError('A reported comparison requires supplied candidate and baseline records')
             locations = [{'run_id': item['run_id'], 'pointer': _pointer(*item['prefix'], field)}
-                         for field in ('difference', 'ci_low', 'ci_high', 'confidence', 'unique_test_objects', 'paired_predictions')
+                         for field in ('difference', *interval_fields, 'unique_test_objects', 'paired_predictions')
                          if isinstance(request.get(field), (int, float)) and not isinstance(request.get(field), bool)]
             result = {key: request.get(key) for key in group_keys}
             result.update(id='c' + str(len(output)), baseline=baseline, candidate=candidate,
                           **definition, improvement=sign * difference, ci_low=low, ci_high=high,
-                          confidence=request.get('confidence'), n_pairs=request.get('unique_test_objects'),
-                          n_units=request.get('unique_test_objects'),
+                          confidence=confidence, n_pairs=n_objects, n_units=n_objects,
                           n_seeds=min(record_index[candidate_key].get('n_seeds') or 0, record_index[baseline_key].get('n_seeds') or 0),
                           sd=None, se=None, p_value=None, adjusted_p=None, test=None, family=None,
                           uncertainty={'type': 'reported_ci' if low is not None else 'none',
-                                       'unit': 'reported paired object', 'scope': request.get('interpretation', 'Reported paired contrast'),
-                                       'confidence': request.get('confidence')},
+                                       'unit': 'reported paired object', 'scope': scope,
+                                       'confidence': confidence},
                           interpretation='Positive improvement favors candidate',
                           source_locations=locations, source_refs=[], origin='reported_comparison')
         else:
@@ -916,11 +927,10 @@ def _numeric_leaves(value, pointer=''):
 
 
 def attach_statistical_evidence(bundle):
-    """Add results and provenance-bound derived metrics atomically, in place.
+    """Attach results and derived metrics atomically and idempotently in place.
 
-    Derived pointers address the saved statistical_results artifact itself, not
-    the original run's metrics file. Reattachment is idempotent. Every original
-    numeric measurement must already have a run-scoped metric ID in the bundle.
+    Derived pointers address the saved statistical_results artifact.
+    Original measurements need run-scoped metric IDs in the bundle.
     """
     result = build_statistical_results(bundle.get('runs', []))
     if not result['recognized']:
@@ -977,7 +987,8 @@ def attach_statistical_evidence(bundle):
         metric['precision'] = 0 if integer_display else precision
         metric['format'] = '.0f' if integer_display else f'.{precision}g'
         if row:
-            metric['statistical_identity'] = {key: row.get(key) for key in ('dataset', 'method', 'metric', 'condition', 'x', 'baseline', 'candidate')}
+            metric['statistical_identity'] = {key: row.get(key) for key in (
+                'dataset', 'method', 'metric', 'condition', 'x', 'baseline', 'candidate', 'unit', 'direction')}
         derived.append(metric)
         numeric_index[pointer] = identifier
     for collection in ('records', 'comparisons'):

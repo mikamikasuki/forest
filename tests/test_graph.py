@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from research.kernel import ArtifactResolver, BranchWorkspace, ContextBuilder, GraphCommandService, GraphError, ImpactAnalyzer, topological_order
+from research.kernel.artifacts import resolve_branch_references
 
 
 def node(identifier, typ="experiment", branch="main", **extra):
@@ -129,6 +130,24 @@ def test_semantic_change_propagates_selectively(tmp_path):
     assert "other" not in result["impact"]["affected_nodes"]
     assert get(result["graph"], "b")["outputs"] == get(g, "b")["outputs"]
     assert get(result["graph"], "b")["deliverable_status"] == "needs_update"
+
+
+def test_readding_dependency_keeps_completed_results_current(tmp_path):
+    g = graph()
+    for nid in ("b", "c"):
+        get(g, nid).update(execution_status="completed", deliverable_status="available",
+                           results_current=True, needs_rerun=False,
+                           outputs=[{"path": f"results/{nid}.json", "revision": 0}])
+
+    result = apply(g, tmp_path, "add_dependency", source="a", target="b")
+    assert result["graph"]["edges"] == g["edges"]
+    assert result["graph"]["nodes"] == g["nodes"]
+    assert result["impact"]["affected_nodes"] == []
+
+    new_dependency = apply(g, tmp_path, "add_dependency", source="other", target="b")
+    assert "b" in new_dependency["impact"]["rerun_nodes"]
+    assert get(new_dependency["graph"], "b")["results_current"] is False
+    assert get(new_dependency["graph"], "c")["results_current"] is False
 
 
 def test_canvas_and_title_do_not_run_experiments(tmp_path):
@@ -268,6 +287,40 @@ def test_three_way_merge_preserves_independent_changes_and_reports_conflicts(tmp
     assert final["requires_revalidation"] is True
 
 
+def test_sibling_reference_forks_merge_a_one_sided_local_override(tmp_path):
+    relative = Path("data/train.csv")
+    origin = tmp_path / relative
+    origin.parent.mkdir()
+    origin.write_text("value\n1\n")
+    g = apply(graph(), tmp_path, "fork_branch", ["a"],
+              name="Left", copy_policy={"data": "reference"})["graph"]
+    left = g["branches"][-1]
+    g = apply(g, tmp_path, "fork_branch", ["a"],
+              name="Right", copy_policy={"data": "reference"})["graph"]
+    right = g["branches"][-1]
+    override = tmp_path / right["workspace"] / relative
+    override.parent.mkdir()
+    override.write_text("value\n2\n")
+
+    workspace = BranchWorkspace(tmp_path, g)
+    forward = workspace.compare(left["id"], right["id"])
+    reverse = workspace.compare(right["id"], left["id"])
+    assert forward["mode"] == reverse["mode"] == "three_way"
+    forward_row, = forward["files"]
+    reverse_row, = reverse["files"]
+    assert (forward_row["status"], forward_row["choice"]) == ("right_changed", "right")
+    assert (reverse_row["status"], reverse_row["choice"]) == ("left_changed", "left")
+    merged = workspace.merge(left["id"], right["id"])
+    assert (tmp_path / merged["workspace"] / relative).read_text() == "value\n2\n"
+    assert origin.read_text() == "value\n1\n"
+
+    second_override = tmp_path / left["workspace"] / relative
+    second_override.parent.mkdir()
+    second_override.write_text("value\n3\n")
+    row, = workspace.compare(left["id"], right["id"])["files"]
+    assert row["status"] == "conflict" and row["choice"] is None
+
+
 def test_merge_without_base_requires_choice_even_one_sided(tmp_path):
     g = graph()
     g["branches"].append({"id": "other_branch", "name": "Independent", "workspace": "branches/other", "config": {}})
@@ -275,6 +328,31 @@ def test_merge_without_base_requires_choice_even_one_sided(tmp_path):
     (tmp_path / "local.txt").write_text("one side")
     preview = BranchWorkspace(tmp_path, g).merge("main", "other_branch", dry_run=True)
     assert preview["mode"] == "two_way" and preview["conflicts"][0]["path"] == "local.txt"
+
+
+def test_three_way_merge_requires_resolution_for_file_directory_overlap(tmp_path):
+    g = apply(graph(), tmp_path, "fork_branch", ["a"])["graph"]
+    right = g["branches"][-1]
+    (tmp_path / "report").write_text("summary")
+    report_dir = tmp_path / right["workspace"] / "report"
+    report_dir.mkdir()
+    (report_dir / "metrics.json").write_text("{}")
+    workspace = BranchWorkspace(tmp_path, g)
+    preview = workspace.merge("main", right["id"], dry_run=True)
+    assert preview["mode"] == "three_way"
+    assert {Path(conflict["path"]).as_posix(): conflict["reason"] for conflict in preview["conflicts"]} == {
+        "report": "file_directory_overlap", "report/metrics.json": "file_directory_overlap",
+    }
+
+    with pytest.raises(GraphError) as exc:
+        workspace.merge("main", right["id"], {"files": {"report": {"content": "edited"}}},
+                        branch_id="unresolved")
+    assert exc.value.code == "merge_conflict"
+    assert not (tmp_path / "branches" / "unresolved").exists()
+
+    merged = workspace.merge("main", right["id"], {"files": {"report": "delete"}})
+    assert merged["conflicts"] == []
+    assert (tmp_path / merged["workspace"] / "report" / "metrics.json").read_text() == "{}"
 
 
 def test_graph_merge_applies_actual_files(tmp_path):
@@ -289,12 +367,104 @@ def test_graph_merge_applies_actual_files(tmp_path):
     assert all(n.get("requires_revalidation") for n in result["graph"]["nodes"] if n["branch_id"] == merged["id"])
 
 
+def test_merge_preserves_inherited_data_references(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "train.csv").write_text("shared observations")
+    g = apply(graph(), tmp_path, "fork_branch", ["a"], name="Left")["graph"]
+    left = g["branches"][-1]
+    g = apply(g, tmp_path, "fork_branch", ["a"], name="Right")["graph"]
+    right = g["branches"][-1]
+
+    result = apply(g, tmp_path, "merge_branches", left=left["id"], right=right["id"])["graph"]
+    merged = result["branches"][-1]
+
+    assert not (tmp_path / merged["workspace"] / "data" / "train.csv").exists()
+    assert merged["input_mapping"] == left["input_mapping"] == right["input_mapping"]
+    bindings, missing = resolve_branch_references(tmp_path, result, merged["id"])
+    assert missing == []
+    assert len(bindings) == 1
+    assert bindings[0]["destination"] == "data/train.csv"
+    assert (tmp_path / bindings[0]["source_path"]).read_text() == "shared observations"
+
+    (data / "train.csv").unlink()
+    bindings, missing = resolve_branch_references(tmp_path, result, merged["id"])
+    assert bindings == []
+    assert missing == merged["input_mapping"]
+
+
+def test_merge_requires_a_choice_for_different_references_at_one_destination(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "train.csv").write_text("left observations")
+    (data / "alternative.csv").write_text("right observations")
+    g = apply(graph(), tmp_path, "fork_branch", ["a"], name="Left")["graph"]
+    g = apply(g, tmp_path, "fork_branch", ["a"], name="Right")["graph"]
+    left, right = g["branches"][-2:]
+    left["input_mapping"] = [ref for ref in left["input_mapping"] if ref["destination"] == "data/train.csv"]
+    right["input_mapping"] = [{**ref, "destination": "data/train.csv"}
+                              for ref in right["input_mapping"] if ref["destination"] == "data/alternative.csv"]
+
+    comparison = BranchWorkspace(tmp_path, g).compare(left["id"], right["id"])
+    assert [(row["path"], row["status"]) for row in comparison["files"]] == [("data/train.csv", "conflict")]
+    with pytest.raises(GraphError) as conflict:
+        apply(g, tmp_path, "merge_branches", left=left["id"], right=right["id"])
+    assert conflict.value.code == "merge_conflict"
+
+    result = apply(g, tmp_path, "merge_branches", left=left["id"], right=right["id"],
+                   resolution={"files": {"data/train.csv": "right"}})["graph"]
+    merged = result["branches"][-1]
+    bindings, missing = resolve_branch_references(tmp_path, result, merged["id"])
+    assert missing == []
+    assert len(bindings) == 1
+    assert (tmp_path / bindings[0]["source_path"]).read_text() == "right observations"
+
+
+def test_merge_local_file_and_reference_to_it_preserves_reference(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "train.csv").write_text("shared observations")
+    g = apply(graph(), tmp_path, "fork_branch", ["a"], name="Right")["graph"]
+    right = g["branches"][-1]
+    assert not (tmp_path / right["workspace"] / "data" / "train.csv").exists()
+
+    comparison = BranchWorkspace(tmp_path, g).compare("main", right["id"])
+    row = next(item for item in comparison["files"] if item["path"] == "data/train.csv")
+    assert (row["status"], row["choice"]) == ("identical", "right")
+
+    result = apply(g, tmp_path, "merge_branches", left="main", right=right["id"])["graph"]
+    merged = result["branches"][-1]
+    assert merged["input_mapping"] == right["input_mapping"]
+    assert not (tmp_path / merged["workspace"] / "data" / "train.csv").exists()
+    bindings, missing = resolve_branch_references(tmp_path, result, merged["id"])
+    assert missing == []
+    assert bindings[0]["destination"] == "data/train.csv"
+    assert (tmp_path / bindings[0]["source_path"]).read_text() == "shared observations"
+
+
 def test_insert_before_and_after_change_execution_order(tmp_path):
     g = graph()
     g = apply(g, tmp_path, "insert_before", ["b"], node={"id": "first", "title": "First"})["graph"]
     g = apply(g, tmp_path, "insert_after", ["b"], node={"id": "last", "title": "Last"})["graph"]
     order = topological_order(g)
     assert order.index("a") < order.index("first") < order.index("b") < order.index("last") < order.index("c")
+
+
+@pytest.mark.parametrize("explicit_edge", [False, True])
+def test_insert_after_orders_file_bound_consumer_without_rebinding(tmp_path, explicit_edge):
+    g = graph()
+    binding = {"node_id": "a", "path": "metrics.json"}
+    g["nodes"] = [node("a"), node("b", inputs=[binding])]
+    g["edges"] = [{"id": "ab", "source": "a", "target": "b", "relation": "depends_on"}] if explicit_edge else []
+    cmd = command(g, "insert_after", ["a"], node={"id": "z-review", "title": "Review"})
+    cmd["run"] = True
+
+    result = GraphCommandService(g, tmp_path).apply(cmd)
+
+    assert result["run_nodes"] == ["a", "z-review", "b"]
+    assert get(result["graph"], "b")["inputs"] == [binding]
+    assert sum(edge["source"] == "z-review" and edge["target"] == "b"
+               for edge in result["graph"]["edges"]) == 1
 
 
 def test_reparent_marks_or_rebinds_input(tmp_path):
@@ -318,6 +488,22 @@ def test_delete_requires_strategy_and_preserves_missing_material(tmp_path):
     assert "b" not in {n["id"] for n in result["graph"]["nodes"]}
     assert any(e["source"] == "a" and e["target"] == "c" for e in result["graph"]["edges"])
     assert get(result["graph"], "c")["inputs"][0]["missing"]
+
+
+def test_reconnect_traverses_file_only_chain_without_rebinding_missing_input(tmp_path):
+    g = graph()
+    g["edges"] = [{"id": "history", "source": "other", "target": "b", "relation": "history"}]
+    for source, target in [("a", "b"), ("b", "c"), ("c", "d")]:
+        get(g, target)["inputs"] = [{"node_id": source, "path": "sample.csv"}]
+
+    result = apply(g, tmp_path, "delete_node", ["b", "c"], strategy="reconnect")
+    updated = result["graph"]
+    assert [(edge["source"], edge["target"], edge["relation"]) for edge in updated["edges"]] == [
+        ("a", "d", "depends_on")
+    ]
+    binding, = get(updated, "d")["inputs"]
+    assert binding["node_id"] == "c" and binding["missing"] and not binding["available"]
+    assert result["impact"]["input_bindings_required"]
 
 
 def test_delete_subtree_and_visual_group_are_distinct(tmp_path):
@@ -372,6 +558,29 @@ def test_undo_redo_restores_content_not_finished_process(tmp_path):
     assert get(redone, "a")["instructions"] == "new parameters"
     assert get(redone, "a")["outputs"] == [{"path": "actual-result.json"}]
     assert redone["revision"] == 3
+
+
+def test_undo_redo_layout_preserves_unrelated_completed_run(tmp_path):
+    g = graph()
+    get(g, "other").update(execution_status="running", latest_run_id="completed-run",
+                           needs_rerun=True, context_stale=True)
+    moved = apply(g, tmp_path, "edit_node", ["a"], position={"x": 42, "y": 1})["graph"]
+    completed = get(moved, "other")
+    completed.update(execution_status="completed", result_revision=0, results_current=True,
+                     deliverable_status="ready_for_review", needs_rerun=False, context_stale=False,
+                     last_run_id="completed-run", verification_status="unverified",
+                     outputs=[{"kind": "run", "id": "completed-run", "path": "runs/completed-run/result.json"}])
+    expected = deepcopy(completed)
+
+    undone = apply(moved, tmp_path, "undo")
+    assert get(undone["graph"], "a")["position"] == get(g, "a")["position"]
+    assert get(undone["graph"], "other") == expected
+    assert undone["impact"]["rerun_nodes"] == []
+
+    redone = apply(undone["graph"], tmp_path, "redo")
+    assert get(redone["graph"], "a")["position"] == {"x": 42, "y": 1}
+    assert get(redone["graph"], "other") == expected
+    assert redone["impact"]["rerun_nodes"] == []
 
 
 def test_safe_artifacts_reject_traversal_and_symlink_escape(tmp_path):

@@ -1,49 +1,168 @@
 import ast
 import io
 import json
+import os
 import re
 import shutil
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from fastapi import APIRouter, Body, UploadFile, File
 from fastapi.responses import Response, FileResponse
 from sqlalchemy import select
+from research.literature.sources import bibtex, default_citation_key, unique_citation_key
 from .common import *
 from .schemas import ResourceCreate
-from services.worker.scheduler import enqueue
+from services.worker.scheduler import _lock_project, enqueue
 from .paper_state import locked_project_paper, locked_paper, write_working_source, apply_generation_review
 router=APIRouter()
+
+
+def _require_project_id(body):
+    project_id=body.get('project_id')
+    if not isinstance(project_id,str) or not project_id.strip():
+        error('INVALID_PROJECT_ID','project_id must be a nonempty string.',422)
+    return project_id
+
+
+def _library_rows(s, project_id):
+    return list(s.scalars(
+        select(SourcePaper).where(SourcePaper.project_id == project_id)
+        .order_by(SourcePaper.created_at, SourcePaper.id)
+    ))
+
+
+def _library_key_inputs(s, project_id):
+    # Keep pagination in SQL and avoid loading passages and full metadata.
+    return [
+        (ident, {'citation_key': key, 'authors': authors, 'year': year})
+        for ident, key, authors, year in s.execute(
+            select(SourcePaper.id, SourcePaper.data['citation_key'],
+                   SourcePaper.data['authors'], SourcePaper.data['year'])
+            .where(SourcePaper.project_id == project_id)
+            .order_by(SourcePaper.created_at, SourcePaper.id)
+        )
+    ]
+
+
+def _library_citation_keys(records):
+    keys = {}
+    used = set()
+    # Give existing explicit keys priority over generated keys.
+    for ident, data in records:
+        preferred = data.get('citation_key')
+        if isinstance(preferred, str) and preferred and preferred.casefold() not in used:
+            keys[ident] = unique_citation_key(preferred, used)
+    for index, (ident, data) in enumerate(records):
+        if ident not in keys:
+            preferred = data.get('citation_key')
+            if not isinstance(preferred, str) or not preferred:
+                preferred = default_citation_key(data, index)
+            keys[ident] = unique_citation_key(preferred, used)
+    return keys, used
+
+
+def _library_data(data, title, key):
+    citation = {**data, 'title': title, 'citation_key': key}
+    return {**data, 'citation_key': key, 'bibtex': bibtex([citation])}
+
+
+def _library_record(row, key):
+    return {**asdict(row), 'data': _library_data(row.data, row.title, key)}
+
+
+def _preserve_library_keys(s, project_id, keys, updated_inputs, edited_id):
+    updated_keys, _ = _library_citation_keys(updated_inputs)
+    changed = [ident for ident in updated_keys if ident != edited_id and keys[ident] != updated_keys[ident]]
+    if changed:
+        rows = s.scalars(select(SourcePaper).where(SourcePaper.project_id == project_id,
+                                                  SourcePaper.id.in_(changed)).with_for_update())
+        for row in rows:
+            row.data = _library_data(row.data, row.title, keys[row.id])
+
+
+def _assign_library_citation(data, title, used):
+    preferred = data.get('citation_key')
+    if not isinstance(preferred, str) or not preferred:
+        preferred = default_citation_key(data)
+    return _library_data(data, title, unique_citation_key(preferred, used))
+
+
 @router.post('/api/library/search')
 def search_library(body:dict=Body(...)):
     from research.literature.sources import search
-    try: result=search(body['query'],body.get('source','crossref'),min(int(body.get('limit',8)),30)); return {'results':result}
+    query = body.get('query')
+    source = body.get('source', 'crossref')
+    limit = body.get('limit', 8)
+    if not isinstance(query, str) or not query.strip():
+        error('INVALID_SEARCH_QUERY', 'query must be a nonempty string.', 422)
+    if source not in ('crossref', 'arxiv'):
+        error('INVALID_SEARCH_SOURCE', 'source must be crossref or arxiv.', 422)
+    if not isinstance(limit, int) or isinstance(limit, bool):
+        error('INVALID_SEARCH_LIMIT', 'limit must be an integer.', 422)
+    try: result=search(query,source,min(limit,30)); return {'results':result}
     except Exception as exc: error('LITERATURE_SEARCH_FAILED',str(exc),502,'Try the other source or import a DOI.',True)
 @router.post('/api/library/import')
-def import_library(body:dict=Body(...)):
-    from research.literature.sources import import_identifier,extract_pdf,matches_publication
-    pid=body['project_id']; folder=project_dir(pid)/'library'; folder.mkdir(parents=True,exist_ok=True)
-    if body.get('paper'): paper=body['paper']
-    elif body.get('identifier'):
-        try: paper=import_identifier(body['identifier'],folder)
-        except Exception as exc: error('IMPORT_FAILED',str(exc),422)
-    else: error('MISSING_IDENTIFIER','Provide DOI, arXiv URL, public PDF URL or paper metadata')
-    if isinstance(paper,list): rows=paper
-    else: rows=[paper]
-    saved=[]
-    with Session.begin() as s:
-        get(s,Project,pid)
-        for paper in rows:
-            old=next((r for r in s.scalars(select(SourcePaper).where(SourcePaper.project_id==pid))
-                      if matches_publication(paper,r.data,r.title)),None)
-            if old: saved.append(asdict(old)); continue
-            r=SourcePaper(project_id=pid,title=paper.get('title','Imported paper'),data=paper,status='available'); s.add(r); s.flush()
-            for passage in paper.get('passages',[]): s.add(SourcePassage(project_id=pid,title=r.title,data={'paper_id':r.id,**passage},status='available'))
-            saved.append(asdict(r)); emit(s,pid,'artifact_available',{'kind':'library','id':r.id})
-    return saved[0] if len(saved)==1 else {'records':saved}
+def import_library(body: dict = Body(...)):
+    from research.literature.sources import import_identifier, matches_publication
+
+    pid = body['project_id']
+    folder = project_dir(pid) / 'library'
+    folder.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as staging:
+        staged_pdf = None
+        if body.get('paper'):
+            paper = body['paper']
+        elif body.get('identifier'):
+            try:
+                pdf_staging_dir = Path(staging.enter_context(TemporaryDirectory(prefix='.import-', dir=folder)))
+                paper = import_identifier(body['identifier'], folder, pdf_staging_dir=pdf_staging_dir)
+                if paper.get('source') == 'public_pdf':
+                    staged_pdf = Path(paper['pdf_path'])
+            except Exception as exc:
+                error('IMPORT_FAILED', str(exc), 422)
+        else:
+            error('MISSING_IDENTIFIER', 'Provide DOI, arXiv URL, public PDF URL or paper metadata')
+
+        rows = paper if isinstance(paper, list) else [paper]
+        saved = []
+        with Session.begin() as s, ExitStack() as rollback:
+            _lock_project(s, pid)
+            existing = _library_rows(s, pid)
+            keys, used = _library_citation_keys([(row.id, row.data) for row in existing])
+            for paper in rows:
+                old = next((row for row in existing if matches_publication(paper, row.data, row.title)), None)
+                if old:
+                    saved.append(_library_record(old, keys[old.id]))
+                    continue
+                if staged_pdf is not None:
+                    pdf = staged_pdf.rename(folder / staged_pdf.name)
+                    rollback.callback(pdf.unlink, missing_ok=True)
+                    paper = {**paper, 'pdf_path': str(pdf)}
+                title = paper.get('title', 'Imported paper')
+                data = _assign_library_citation(paper, title, used)
+                row = SourcePaper(project_id=pid, title=title, data=data, status='available')
+                s.add(row)
+                s.flush()
+                keys[row.id] = data['citation_key']
+                existing.append(row)
+                for passage in paper.get('passages', []):
+                    s.add(SourcePassage(project_id=pid, title=row.title,
+                                        data={'paper_id': row.id, **passage}, status='available'))
+                saved.append(asdict(row))
+                emit(s, pid, 'artifact_available', {'kind': 'library', 'id': row.id})
+            # Detect database write failures before disarming cleanup. A failed commit can
+            # have an uncertain outcome, so never remove a PDF after the commit attempt.
+            s.flush()
+            rollback.pop_all()
+    return saved[0] if len(saved) == 1 else {'records': saved}
 @router.get('/api/library/export-bibtex')
 def export_bibtex(project_id:str):
-    from research.literature.sources import bibtex
-    with Session() as s: records=[{**r.data,'title':r.title} for r in s.scalars(select(SourcePaper).where(SourcePaper.project_id==project_id))]
+    with Session() as s:
+        rows = _library_rows(s, project_id)
+        keys, _ = _library_citation_keys([(row.id, row.data) for row in rows])
+        records = [{**row.data, 'title': row.title, 'citation_key': keys[row.id]} for row in rows]
     return Response(bibtex(records),media_type='application/x-bibtex',headers={'Content-Disposition':'attachment; filename="references.bib"'})
 @router.get('/api/library/{ident}/passages')
 def passages(ident:str):
@@ -52,8 +171,11 @@ def passages(ident:str):
         return existing or r.data.get('passages',[])
 @router.post('/api/library/compare')
 def compare_papers(body:dict=Body(...)):
+    ids = body.get('ids')
+    if not isinstance(ids, list) or any(not isinstance(ident, str) for ident in ids):
+        error('INVALID_SOURCE_IDS', 'ids must be an array of source ID strings.', 422)
     with Session() as s:
-        records=[get(s,SourcePaper,ident) for ident in body['ids']]
+        records=[get(s,SourcePaper,ident) for ident in ids]
         if len({r.project_id for r in records})>1: error('CROSS_PROJECT','Sources must belong to one project')
         return {'papers':[{'id':r.id,'title':r.title,'abstract':r.data.get('abstract',''),'authors':r.data.get('authors',[]),'year':r.data.get('year'),'reading_scope':r.data.get('reading_scope','metadata/abstract'),'notes':r.data.get('notes',''),'evidence_label':'REPORTED'} for r in records]}
 @router.post('/api/library/{ident}/reindex')
@@ -67,7 +189,6 @@ def reindex(ident:str):
     passages=extract_pdf(p)
     if isinstance(passages,dict): passages=passages.get('passages',[])
     with Session.begin() as s:
-        from services.worker.scheduler import _lock_project
         _lock_project(s,pid);r=get(s,SourcePaper,ident,for_update=True)
         if r.revision!=revision:error('REVISION_CONFLICT','Source changed during extraction; reindex the current source',409)
         # Keep the normalized passage rows in sync with the source snapshot. The
@@ -79,16 +200,21 @@ def reindex(ident:str):
         for passage in passages:
             s.add(SourcePassage(project_id=r.project_id,title=r.title,
                                 data={'paper_id':r.id,**passage},status='available'))
-        r.data={**r.data,'passages':passages,'reading_scope':'fulltext'}; r.revision+=1; touch_dependents(s,r.project_id,ident); return asdict(r)
+        keys, _ = _library_citation_keys(_library_key_inputs(s, pid))
+        data = {**r.data, 'passages': passages, 'reading_scope': 'fulltext'}
+        r.data = _library_data(data, r.title, keys[r.id])
+        r.revision+=1; touch_dependents(s,r.project_id,ident); return asdict(r)
 @router.post('/api/research/ideas')
 def generate_ideas(body:dict=Body(...)):
-    with Session.begin() as s: return asdict(enqueue(s,body['project_id'],'ideas',body,body.get('request_id')))
+    project_id=_require_project_id(body)
+    with Session.begin() as s: return asdict(enqueue(s,project_id,'ideas',body,body.get('request_id')))
 @router.post('/api/research/suggest-paths')
 def suggest_paths(body:dict=Body(...)):
+    project_id=_require_project_id(body)
     scope=body.get('scope','node')
     if scope not in ('node','branch','project'): error('INVALID_SCOPE','Scope must be node, branch, or project',422)
     with Session.begin() as s:
-        project=get(s,Project,body['project_id'])
+        project=get(s,Project,project_id)
         node=get(s,Node,body['node_id']) if body.get('node_id') else None
         if node and node.project_id!=project.id: error('CROSS_PROJECT','Selected node belongs to another project',422)
         if scope in ('node','branch') and not node: error('NODE_REQUIRED','Select a node to choose node or branch scope',422)
@@ -260,7 +386,8 @@ def theory_check(body:dict=Body(...)):
         get(s,Project,body['project_id']); r=Derivation(project_id=body['project_id'],title=body.get('title',expression),data=data,status='checked'); s.add(r); s.flush(); emit(s,r.project_id,'tool_finished',{'kind':'theory','id':r.id}); return asdict(r)
 @router.post('/api/reviews')
 def review(body:dict=Body(...)):
-    with Session.begin() as s: return asdict(enqueue(s,body['project_id'],'review',body,body.get('request_id')))
+    project_id=_require_project_id(body)
+    with Session.begin() as s: return asdict(enqueue(s,project_id,'review',body,body.get('request_id')))
 @router.post('/api/experiments/{ident}/launch')
 def launch(ident:str,body:dict=Body(default={})):
     with Session.begin() as s:
@@ -290,6 +417,7 @@ def compare_experiments(body:dict=Body(...)):
         return {'runs':rows,**comparison}
 @router.post('/api/analysis/run')
 def analysis(body:dict=Body(...)):
+    project_id=_require_project_id(body)
     with Session.begin() as s:
         run_ids=body.get('run_ids')
         if run_ids is not None:
@@ -298,12 +426,22 @@ def analysis(body:dict=Body(...)):
                     or len(run_ids)!=len(set(run_ids))):
                 error('INVALID_RUN_SELECTION','Select a nonempty list of unique run IDs',422)
             runs=[get(s,TaskRun,run_id) for run_id in run_ids]
-            if any(run.project_id!=body['project_id'] for run in runs):
+            if any(run.project_id!=project_id for run in runs):
                 error('CROSS_PROJECT','Selected runs must belong to this project',422)
             if any(run.status!='completed' for run in runs):
                 error('INELIGIBLE_RUNS','Only completed runs can be analyzed',422,
                       'Remove queued, running, failed, or cancelled runs from the selection.')
-        return asdict(enqueue(s,body['project_id'],'analysis',body,body.get('request_id')))
+        return asdict(enqueue(s,project_id,'analysis',body,body.get('request_id')))
+# The raw-data browser filters and sorts the whole table, unlike file previews.
+_DATA_ROWS_MAX_BYTES = 8 * 1024 * 1024
+_DATA_ROWS_MAX_PARQUET_VALUES = 1_000_000
+
+
+def _data_rows_too_large():
+    error('TABLE_TOO_LARGE', 'This table is too large to filter or sort here. Open a file preview or use a smaller slice.',
+          413, 'Use the file preview, download the table, or create a smaller slice to filter and sort.')
+
+
 @router.get('/api/data/{ident}/rows')
 def data_rows(ident:str,path:str|None=None,offset:int=0,limit:int=100,filter:str='',sort:str='',descending:bool=False):
     import pandas as pd
@@ -312,9 +450,26 @@ def data_rows(ident:str,path:str|None=None,offset:int=0,limit:int=100,filter:str
         if not run and not rec: error('NOT_FOUND','Dataset or analysis missing',404)
         pid=run.project_id if run else rec.project_id
         rel=path or (run.output_path+'/predictions.csv' if run else rec.data.get('path',''))
-    p=safe_path(project_dir(pid),rel,True)
-    frame=pd.read_parquet(p) if p.suffix=='.parquet' else infer_csv_column_types(
-        pd.read_csv(p,dtype=str,keep_default_na=False,na_values=['']))
+    p = safe_path(project_dir(pid), rel, True)
+    if not p.is_file():
+        error('NOT_FILE', 'Select a CSV or Parquet table file', 400)
+    with p.open('rb') as source:
+        if os.fstat(source.fileno()).st_size > _DATA_ROWS_MAX_BYTES:
+            _data_rows_too_large()
+        if p.suffix.lower() == '.parquet':
+            from pyarrow.parquet import ParquetFile
+
+            with ParquetFile(source) as table:
+                uncompressed_bytes = value_count = 0
+                for index in range(table.metadata.num_row_groups):
+                    group = table.metadata.row_group(index)
+                    uncompressed_bytes += group.total_byte_size
+                    value_count += sum(group.column(column).num_values for column in range(group.num_columns))
+                    if uncompressed_bytes > _DATA_ROWS_MAX_BYTES or value_count > _DATA_ROWS_MAX_PARQUET_VALUES:
+                        _data_rows_too_large()
+                frame = table.read(use_pandas_metadata=True).to_pandas()
+        else:
+            frame = infer_csv_column_types(pd.read_csv(source, dtype=str, keep_default_na=False, na_values=['']))
     if filter:
         mask=frame.astype(str).apply(lambda col:col.str.contains(filter,case=False,regex=False)).any(axis=1); frame=frame[mask]
     if sort in frame.columns: frame=frame.sort_values(sort,ascending=not descending)
@@ -510,21 +665,41 @@ def install_resource_routes(name,model):
         _lock_project(s,project_id)
         return get(s,model,ident,for_update=True)
     def listing(project_id:str,limit:int=100,offset:int=0):
-        with Session() as s: get(s,Project,project_id); return [asdict(r) for r in s.scalars(select(model).where(model.project_id==project_id).order_by(model.updated_at.desc()).limit(min(limit,500)).offset(max(0,offset)))]
+        with Session() as s:
+            get(s,Project,project_id)
+            rows = list(s.scalars(select(model).where(model.project_id==project_id).order_by(model.updated_at.desc()).limit(min(limit,500)).offset(max(0,offset))))
+            if model is SourcePaper:
+                keys, _ = _library_citation_keys(_library_key_inputs(s, project_id))
+                return [_library_record(row, keys[row.id]) for row in rows if row.id in keys]
+            return [asdict(row) for row in rows]
     def create(body:ResourceCreate):
         with Session.begin() as s:
             from services.worker.scheduler import _lock_project
             _lock_project(s,body.project_id)
             from services.interventions.dependencies import validate_bindings
             validate_bindings(s,body.project_id,body.data)
-            r=model(**body.model_dump()); s.add(r); s.flush(); emit(s,r.project_id,'artifact_available',{'kind':name,'id':r.id}); return asdict(r)
+            values = body.model_dump()
+            if model is SourcePaper:
+                _, used = _library_citation_keys(_library_key_inputs(s, body.project_id))
+                values['data'] = _assign_library_citation(values['data'], values['title'], used)
+            r=model(**values); s.add(r); s.flush(); emit(s,r.project_id,'artifact_available',{'kind':name,'id':r.id}); return asdict(r)
     def read(ident:str):
-        with Session() as s: return asdict(get(s,model,ident))
+        with Session() as s:
+            row = get(s,model,ident)
+            if model is SourcePaper:
+                keys, _ = _library_citation_keys(_library_key_inputs(s, row.project_id))
+                if row.id not in keys:
+                    error('NOT_FOUND', 'Research object missing', 404)
+                return _library_record(row, keys[row.id])
+            return asdict(row)
     def edit(ident:str,body:dict=Body(...)):
         with Session.begin() as s:
             # Project -> resource -> dependent records -> event cursor.
             r=lock_record(s,ident)
             if body.get('expected_revision',r.revision)!=r.revision: error('REVISION_CONFLICT','This research object changed',409)
+            if model is SourcePaper:
+                inputs = _library_key_inputs(s, r.project_id)
+                keys, used = _library_citation_keys(inputs)
             invalidated_figure=False
             if 'title' in body: r.title=body['title']
             if 'data' in body:
@@ -542,6 +717,15 @@ def install_resource_routes(name,model):
                     updated['visual_review_status']='stale'
                     invalidated_figure=True
                 r.data=updated
+            if model is SourcePaper:
+                key = keys[r.id]
+                requested = body.get('data', {}).get('citation_key')
+                if isinstance(requested, str) and requested and requested != key:
+                    used.discard(key.casefold())
+                    key = unique_citation_key(requested, used)
+                r.data = _library_data(r.data, r.title, key)
+                updated_inputs = [(row_id, r.data if row_id == ident else data) for row_id, data in inputs]
+                _preserve_library_keys(s, r.project_id, keys, updated_inputs, ident)
             if 'status' in body: r.status=body['status']
             if invalidated_figure: r.status='needs_review'
             r.revision+=1; touch_dependents(s,r.project_id,r.id); return asdict(r)
@@ -550,6 +734,12 @@ def install_resource_routes(name,model):
             r=lock_record(s,ident)
             touch_dependents(s,r.project_id,ident)
             if model is SourcePaper:
+                # Preserve the keys exposed for legacy rows before their
+                # original export positions change.
+                inputs = _library_key_inputs(s, r.project_id)
+                keys, _ = _library_citation_keys(inputs)
+                remaining = [(row_id, data) for row_id, data in inputs if row_id != ident]
+                _preserve_library_keys(s, r.project_id, keys, remaining, ident)
                 passages=s.scalars(select(SourcePassage).where(
                     SourcePassage.project_id==r.project_id
                 ))
@@ -726,14 +916,27 @@ def run_selected(ident:str,body:dict=Body(...)):
 
 @router.post('/api/browser/read')
 def browser_read(body:dict=Body(...)):
+    screenshot=body.get('screenshot',False)
+    if type(screenshot) is not bool:
+        error('INVALID_SCREENSHOT','screenshot must be a boolean.',422)
     from research.literature.browser import read_page
-    with Session() as s: get(s,Project,body['project_id'])
-    root=project_dir(body['project_id']); folder=root/'library'/('page-'+uid())
-    result=read_page(body['url'],folder,body.get('screenshot',False))
+    project_id=body.get('project_id')
+    if not isinstance(project_id,str) or not project_id.strip():
+        error('INVALID_PROJECT_ID','project_id must be a nonempty string.',422)
+    url=body.get('url')
+    if not isinstance(url,str) or not url.strip():
+        error('INVALID_URL','url must be a nonempty string.',422)
+    with Session() as s: get(s,Project,project_id)
+    root=project_dir(project_id); folder=root/'library'/('page-'+uid())
+    result=read_page(url,folder,screenshot)
     for key in ('text_path','screenshot_path'):
         if result.get(key): result[key]=str(Path(result[key]).relative_to(root))
     with Session.begin() as s:
-        r=SourcePaper(project_id=body['project_id'],title=result['title'] or body['url'],data={**result,'source':'public_web_page'},status='available'); s.add(r); s.flush(); emit(s,r.project_id,'artifact_available',{'kind':'library','id':r.id}); saved=asdict(r)
+        _lock_project(s, project_id)
+        _, used = _library_citation_keys(_library_key_inputs(s, project_id))
+        title = result['title'] or url
+        data = _assign_library_citation({**result, 'source': 'public_web_page'}, title, used)
+        r=SourcePaper(project_id=project_id,title=title,data=data,status='available'); s.add(r); s.flush(); emit(s,r.project_id,'artifact_available',{'kind':'library','id':r.id}); saved=asdict(r)
         saved['data']={**saved['data'],'passages':saved['data'].get('passages',[])[:1],
                        'passage_count':len(saved['data'].get('passages',[]))}
         return saved

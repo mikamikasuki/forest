@@ -78,6 +78,22 @@ def add_node(client, project, **fields):
     return result["graph"]["nodes"][-1]
 
 
+def case_delete_reconnect_preserves_file_producer_in_run_to_here(client, app):
+    project = create(client)
+    config = {"kind": "command", "command": ["python", "-c", "print(1)"]}
+    producer = add_node(client, project, config=config)
+    middle = add_node(client, project, inputs=[{"node_id": producer["id"], "path": "sample.csv"}])
+    final = add_node(client, project, config=config)
+    ok(command(client, project, "add_dependency", source=middle["id"], target=final["id"]))
+
+    ok(command(client, project, "delete_node", [middle["id"]], strategy="reconnect"))
+    queued = ok(client.post(f"/api/nodes/{final['id']}/run",
+                            json={"request_id": "run-after-delete", "scope": "to_here"}))
+    runs = queued.get("runs", [queued])
+    assert [run["node_id"] for run in runs] == [producer["id"], final["id"]]
+    assert runs[1]["dependencies"] == [runs[0]["id"]]
+
+
 def case_bootstrap_and_persistence(client, app):
     health = ok(client.get("/api/health"))
     assert health["database"] == "sqlite"
@@ -99,6 +115,64 @@ def case_bootstrap_and_persistence(client, app):
     assert ok(client.get("/api/projects", params={"archived": True}))[0]["id"] == p["id"]
     ok(client.delete(f"/api/projects/{p['id']}"))
     assert client.get(f"/api/projects/{p['id']}").status_code == 404
+
+
+def case_project_request_id_replay_covers_non_configuration_edits(client, app):
+    project = create(client)
+    request_id = 'project-name-replay'
+    first = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'expected_revision': project['revision'], 'request_id': request_id,
+    }))
+    assert first['intervention']['kind'] == 'project_edit'
+    assert first['intervention']['impact']['changed_fields'] == ['name']
+    replay = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'expected_revision': first['revision'], 'request_id': request_id,
+    }))
+    assert replay['name'] == 'First name'
+    conflict = client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'Second name', 'expected_revision': first['revision'], 'request_id': request_id,
+    })
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+    assert ok(client.get(f"/api/projects/{project['id']}"))['name'] == 'First name'
+
+
+def case_project_configuration_receipt_excludes_transition_provenance(client, app):
+    project = create(client)
+    response = ok(client.patch(f"/api/projects/{project['id']}", json={
+        'goal': 'Estimate a revised target',
+        'reason': 'New evidence motivates a narrower target',
+        'evidence_run_ids': [],
+        'affected_branch_ids': [],
+        'request_id': 'goal-transition-metadata',
+    }))
+    assert response['intervention']['impact']['changed_fields'] == ['goal']
+    history = ok(client.get(f"/api/projects/{project['id']}/goal-contract"))
+    assert history['current']['reason'] == 'New evidence motivates a narrower target'
+    assert history['current']['evidence_run_ids'] == []
+    assert history['current']['affected_branch_ids'] == []
+
+
+def case_project_request_id_does_not_replay_other_intervention_kinds(client, app):
+    project = create(client)
+    from services.api.db import Session
+    from services.interventions.models import Intervention
+    with Session.begin() as session:
+        session.add(Intervention(project_id=project['id'], request_id='shared-request', actor='owner',
+                                 kind='graph', observed_revision=0, applied_revision=0,
+                                 intent={'name': 'First name'}, impact={}, accepted_at='test'))
+    conflict = client.patch(f"/api/projects/{project['id']}", json={
+        'name': 'First name', 'request_id': 'shared-request', 'expected_revision': project['revision'],
+    })
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+
+
+def case_project_metadata_edit_without_request_id_has_no_receipt(client, app):
+    project = create(client)
+    updated = ok(client.patch(f"/api/projects/{project['id']}", json={'name': 'No receipt'}))
+    assert 'intervention' not in updated
+    assert ok(client.get(f"/api/projects/{project['id']}/interventions")) == []
 
 
 def case_library_reindex_replaces_passage_rows(client, app):
@@ -284,6 +358,160 @@ def case_library_pdf_upload_invalidates_replaced_source(client, app):
     ]
     with Session() as session:
         assert session.get(SourcePaper, source["id"]).revision == current_revision
+
+
+def case_library_compare_validates_source_ids(client, app):
+    from services.api.db import Session, SourcePaper
+
+    endpoint = "/api/library/compare"
+    for body in ({}, {"ids": None}, {"ids": "source"}, {"ids": 5},
+                 {"ids": True}, {"ids": [1]}, {"ids": ["source", None]}):
+        detail = ok(client.post(endpoint, json=body), 422)["detail"]
+        assert detail["code"] == "INVALID_SOURCE_IDS"
+        assert detail["retryable"] is False
+
+    project_id = create(client)["id"]
+    other_project_id = create(client)["id"]
+    with Session.begin() as session:
+        papers = [
+            SourcePaper(project_id=project_id, title="First"),
+            SourcePaper(project_id=project_id, title="Second"),
+            SourcePaper(project_id=other_project_id, title="Other"),
+        ]
+        session.add_all(papers)
+        session.flush()
+        first, second, other = [paper.id for paper in papers]
+
+    assert ok(client.post(endpoint, json={"ids": []})) == {"papers": []}
+    selected = ok(client.post(endpoint, json={"ids": [second, first]}))["papers"]
+    assert [paper["id"] for paper in selected] == [second, first]
+    assert [paper["title"] for paper in selected] == ["Second", "First"]
+    assert ok(client.post(endpoint, json={"ids": ["missing"]}), 404)["detail"]["code"] == "NOT_FOUND"
+    assert ok(client.post(endpoint, json={"ids": [first, other]}), 400)["detail"]["code"] == "CROSS_PROJECT"
+
+
+def case_library_search_validates_parameters_before_provider_call(client, app):
+    from unittest.mock import patch
+
+    endpoint = "/api/library/search"
+    with patch("research.literature.sources.search", return_value=[]) as search:
+        for body, code in (
+            ({}, "INVALID_SEARCH_QUERY"),
+            ({"query": None}, "INVALID_SEARCH_QUERY"),
+            ({"query": "   "}, "INVALID_SEARCH_QUERY"),
+            ({"query": 123}, "INVALID_SEARCH_QUERY"),
+            ({"query": "test", "source": []}, "INVALID_SEARCH_SOURCE"),
+            ({"query": "test", "source": "unknown"}, "INVALID_SEARCH_SOURCE"),
+            ({"query": "test", "limit": "8"}, "INVALID_SEARCH_LIMIT"),
+            ({"query": "test", "limit": True}, "INVALID_SEARCH_LIMIT"),
+        ):
+            detail = ok(client.post(endpoint, json=body), 422)["detail"]
+            assert detail["code"] == code
+            assert detail["retryable"] is False
+        search.assert_not_called()
+
+        assert ok(client.post(endpoint, json={"query": "test"})) == {"results": []}
+        search.assert_called_once_with("test", "crossref", 8)
+        assert ok(client.post(endpoint, json={"query": "test", "source": "arxiv", "limit": 50})) == {"results": []}
+        search.assert_called_with("test", "arxiv", 30)
+
+        search.side_effect = RuntimeError("provider unavailable")
+        detail = ok(client.post(endpoint, json={"query": "test"}), 502)["detail"]
+        assert detail["code"] == "LITERATURE_SEARCH_FAILED"
+        assert detail["retryable"] is True
+
+
+def case_library_citation_keys_match_project_export(client, app):
+    from unittest.mock import patch
+
+    from pybtex.database import parse_string
+    from services.api.common import project_dir
+    from services.api.db import Session, SourcePaper
+
+    def entry_keys(text):
+        return list(parse_string(text, "bibtex").entries)
+
+    project_id = create(client)["id"]
+    pdf_path = project_dir(project_id) / "library" / "legacy.pdf"
+    pdf_path.parent.mkdir(exist_ok=True)
+    pdf_path.write_bytes(pdf_bytes("Legacy text"))
+    with Session.begin() as session:
+        legacy = SourcePaper(project_id=project_id, title="Legacy paper", status="available", data={
+            "authors": ["Jane Smith"], "year": 2024, "doi": "10.9999/legacy",
+            "bibtex": "@article{stale-key, title={Legacy paper}}",
+            "pdf_path": "library/legacy.pdf",
+        })
+        session.add(legacy)
+        session.flush()
+        legacy_id = legacy.id
+        remaining_legacy = SourcePaper(
+            project_id=project_id, title="Another legacy paper", status="available",
+            data={"authors": ["Jane Smith"], "year": 2024, "doi": "10.9999/another-legacy"},
+        )
+        session.add(remaining_legacy)
+        session.flush()
+        remaining_legacy_id = remaining_legacy.id
+
+    items = [
+        {"title": [title], "author": [{"given": "Jane", "family": "Smith"}],
+         "published": {"date-parts": [[2024]]}, "DOI": doi}
+        for title, doi in [("First paper", "10.9999/first"), ("Second paper", "10.9999/second")]
+    ]
+    with patch("research.literature.sources._get") as get:
+        get.return_value.json.return_value = {"message": {"items": items}}
+        results = ok(client.post("/api/library/search", json={"query": "paper"}))["results"]
+
+    def save(paper):
+        return ok(client.post("/api/library/import", json={"project_id": project_id, "paper": paper}))
+
+    first, second = [save(result) for result in results]
+    assert entry_keys(first["data"]["bibtex"]) != entry_keys(second["data"]["bibtex"])
+    assert save(results[1])["data"]["bibtex"] == second["data"]["bibtex"]
+    custom = save({"title": "Imported key", "citation_key": "custom"})
+    collision = save({"title": "Another imported key", "citation_key": "CUSTOM"})
+    assert entry_keys(custom["data"]["bibtex"]) == ["custom"]
+    assert entry_keys(collision["data"]["bibtex"])[0].casefold() != "custom"
+    exported = client.get("/api/library/export-bibtex", params={"project_id": project_id})
+    assert exported.status_code == 200
+    entries = parse_string(exported.text, "bibtex").entries
+    assert len(entries) == 6
+    listed = ok(client.get("/api/library", params={"project_id": project_id}))
+    assert len(listed) == 6
+    for record in listed:
+        [key] = entry_keys(record["data"]["bibtex"])
+        assert entries[key].fields["title"] == record["title"]
+    [paged] = ok(client.get("/api/library", params={"project_id": project_id, "limit": 1, "offset": 2}))
+    [paged_key] = entry_keys(paged["data"]["bibtex"])
+    assert entries[paged_key].fields["title"] == paged["title"]
+    assert entries["Smith20240"].fields["title"] == "Legacy paper"
+    reindexed = ok(client.post(f"/api/library/{legacy_id}/reindex"))
+    assert entry_keys(reindexed["data"]["bibtex"]) == ["Smith20240"]
+    remaining_legacy_key = next(key for key, entry in entries.items()
+                                if entry.fields["title"] == "Another legacy paper")
+
+    ok(client.delete(f"/api/library/{legacy_id}"))
+    current = ok(client.get(f"/api/library/{remaining_legacy_id}"))
+    assert entry_keys(current["data"]["bibtex"]) == [remaining_legacy_key]
+
+    with Session.begin() as session:
+        duplicate_ids = []
+        for title in ["Older explicit key", "Later explicit key"]:
+            row = SourcePaper(project_id=project_id, title=title, status="available",
+                              data={"citation_key": "duplicate"})
+            session.add(row)
+            session.flush()
+            duplicate_ids.append(row.id)
+    older_id, later_id = duplicate_ids
+    current = ok(client.get(f"/api/library/{later_id}"))
+    [duplicate_key] = entry_keys(current["data"]["bibtex"])
+    assert duplicate_key == "duplicate-2"
+    ok(client.patch(f"/api/library/{older_id}", json={"data": {"citation_key": "renamed"}}))
+    exported = client.get("/api/library/export-bibtex", params={"project_id": project_id})
+    assert parse_string(exported.text, "bibtex").entries[duplicate_key].fields["title"] == "Later explicit key"
+
+    for record in [first, second, custom, collision]:
+        current = ok(client.get(f"/api/library/{record['id']}"))
+        assert entry_keys(current["data"]["bibtex"]) == entry_keys(record["data"]["bibtex"])
 
 
 def case_library_stable_identifiers_preserve_distinct_sources(client, app):
@@ -876,6 +1104,97 @@ def case_export_import_reference_roundtrip(client, app):
     assert ok(client.get(f"/api/runs/{new_runs[0]['id']}/output"))["text"] == "actual saved output\n"
 
 
+def case_export_keeps_inputs_during_concurrent_rename(client, app):
+    import threading
+    from concurrent.futures import wait
+    from unittest.mock import patch
+
+    from services.api import files
+
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}"
+    inputs = {"a.csv", "b.csv"}
+    for name in inputs:
+        ok(client.put(f"{endpoint}/file", json={"path": name, "content": name}))
+    add_node(client, project, inputs=[{"path": name} for name in sorted(inputs)])
+
+    # Freeze the ZIP after its first input. Rename whichever file the filesystem
+    # enumerated second, while the manifest still references both original paths.
+    first_written = threading.Event()
+    resume_export = threading.Event()
+    rename_waiting = threading.Event()
+    write = zipfile.ZipFile.write
+    guard = files.file_publication_lock
+    remaining = inputs.copy()
+
+    def pause_zip(archive, path, *args, **kwargs):
+        write(archive, path, *args, **kwargs)
+        if Path(path).name in inputs and not first_written.is_set():
+            remaining.remove(Path(path).name)
+            first_written.set()
+            assert resume_export.wait(10)
+
+    def observe_guard(ident, relative):
+        if relative in remaining:
+            rename_waiting.set()
+        return guard(ident, relative)
+
+    with patch.object(zipfile.ZipFile, "write", pause_zip), patch.object(
+        files, "file_publication_lock", observe_guard
+    ), ThreadPoolExecutor(max_workers=2) as pool:
+        export = pool.submit(client.post, f"{endpoint}/export", json={})
+        try:
+            assert first_written.wait(5)
+            source, = remaining
+            rename = pool.submit(client.post, f"{endpoint}/file/rename",
+                                 json={"path": source, "new_path": "moved.csv"})
+            assert rename_waiting.wait(5)
+            # Let an unguarded rename finish before the archive walk resumes.
+            wait([rename], timeout=0.5)
+        finally:
+            resume_export.set()
+        response = export.result(timeout=10)
+        ok(rename.result(timeout=10))
+
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        manifest = json.loads(archive.read("forest-project.json"))
+        assert {ref["path"] for ref in manifest["graph"]["nodes"][0]["inputs"]} == inputs
+        for name in inputs:
+            assert archive.read(f"files/{name}") == name.encode()
+        assert "files/moved.csv" not in archive.namelist()
+
+    restored = ok(client.post("/api/projects/import", files={
+        "file": ("snapshot.zip", response.content, "application/zip"),
+    }))
+    for name in inputs:
+        assert ok(client.get(f"/api/projects/{restored['id']}/file", params={"path": name}))["content"] == name
+
+
+def case_project_export_validates_path_prefixes(client, app):
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}"
+    for name in ("keep.txt", "other.txt"):
+        ok(client.put(f"{endpoint}/file", json={"path": name, "content": name}))
+
+    for paths in (None, "keep.txt", {}, 1, [1], ["keep.txt", None]):
+        detail = ok(client.post(f"{endpoint}/export", json={"paths": paths}), 422)["detail"]
+        assert detail["code"] == "INVALID_EXPORT_PATHS"
+        assert detail["retryable"] is False
+
+    for body, included in (
+        ({}, {"files/keep.txt", "files/other.txt"}),
+        ({"paths": []}, {"files/keep.txt", "files/other.txt"}),
+        ({"paths": ["keep"]}, {"files/keep.txt"}),
+    ):
+        response = client.post(f"{endpoint}/export", json=body)
+        assert response.status_code == 200, response.text
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            assert set(archive.namelist()) & {"files/keep.txt", "files/other.txt"} == included
+            manifest = json.loads(archive.read("forest-project.json"))
+            assert manifest["project"]["id"] == project["id"]
+
+
 def case_export_rejects_oversized_files_and_keeps_boundary_roundtrip(client, app):
     p = create(client)
     root = Path(os.environ["FOREST_DATA_DIR"]) / "projects" / p["id"]
@@ -927,6 +1246,29 @@ def case_export_rejects_oversized_files_and_keeps_boundary_roundtrip(client, app
         restored_boundary.seek(-len(b"boundary-end"), os.SEEK_END)
         assert restored_boundary.read() == b"boundary-end"
     assert (restored_root / "keep.txt").read_text() == "retained export file\n"
+
+
+def case_provider_retirement_advances_project_revision_and_rejects_stale_restore(client, app):
+    provider = ok(client.post('/api/providers', json={
+        'name': 'Retired provider', 'kind': 'openai',
+        'base_url': 'http://127.0.0.1:1/v1', 'model': 'test-model',
+    }))
+    project = ok(client.post('/api/projects', json={
+        'name': 'Provider-bound project', 'config': {'provider_id': provider['id']},
+    }))
+    node = add_node(client, project, config={'provider_id': provider['id']})
+    before = ok(client.get(f"/api/projects/{project['id']}"))
+    ok(client.post(f"/api/providers/{provider['id']}/retire", json={}))
+    after = ok(client.get(f"/api/projects/{project['id']}"))
+    assert 'provider_id' not in after['config']
+    assert after['revision'] > before['revision']
+    refreshed = next(item for item in graph(client, project)['nodes'] if item['id'] == node['id'])
+    assert 'provider_id' not in refreshed['config']
+    assert refreshed['revision'] > node['revision']
+    stale = client.patch(f"/api/projects/{project['id']}", json={
+        'expected_revision': before['revision'], 'config': {'provider_id': provider['id']}})
+    assert stale.status_code == 409
+    assert 'provider_id' not in ok(client.get(f"/api/projects/{project['id']}"))['config']
 
 
 def case_project_provider_roundtrip_requires_explicit_resolution_when_missing(client, app):
@@ -1289,6 +1631,107 @@ def case_visitors_shares_and_origin_denial(client, app):
     assert client.get("/api/shares/" + share["token"]).status_code == 404
 
 
+def case_concurrent_provider_secrets(client, app):
+    from threading import Barrier, BrokenBarrierError
+    from unittest.mock import patch
+    from services.api.db import Provider, Session
+
+    path = Path(os.environ["FOREST_DATA_DIR"]).resolve() / "secrets.json"
+    original_read = Path.read_text
+
+    def overlap(first, second):
+        reads = Barrier(2)
+
+        def read_snapshot(file, *args, **kwargs):
+            text = original_read(file, *args, **kwargs)
+            if file == path:
+                # Unlocked writers both start with the same snapshot. With
+                # serialization the second reader waits for the first write.
+                try:
+                    reads.wait(timeout=0.5)
+                except BrokenBarrierError:
+                    pass
+            return text
+
+        with patch.object(Path, "read_text", read_snapshot), ThreadPoolExecutor(2) as pool:
+            a, b = pool.submit(first), pool.submit(second)
+            return ok(a.result()), ok(b.result())
+
+    def create_provider(name):
+        return client.post("/api/providers", json={
+            "name": name, "base_url": "http://127.0.0.1:1/v1", "model": "test",
+            "api_key": "dummy-" + name,
+        })
+
+    a, b = overlap(lambda: create_provider("a"), lambda: create_provider("b"))
+    with Session() as session:
+        ref_a = session.get(Provider, a["id"]).credential_ref
+        ref_b = session.get(Provider, b["id"]).credential_ref
+    assert ref_a and ref_b and ref_a != ref_b
+    assert json.loads(path.read_text()) == {ref_a: "dummy-a", ref_b: "dummy-b"}
+
+    # Simulate an interrupted write that still contains the key being retired.
+    stale = path.parent / "secrets" / "store.tmp"
+    stale.write_bytes(path.read_bytes())
+    overlap(
+        lambda: client.patch(f"/api/providers/{a['id']}", json={"api_key": "updated"}),
+        lambda: client.post(f"/api/providers/{b['id']}/retire", json={}),
+    )
+    with Session() as session:
+        assert session.get(Provider, a["id"]).credential_ref == ref_a
+        assert session.get(Provider, b["id"]).credential_ref is None
+    assert json.loads(path.read_text()) == {ref_a: "updated"}
+    assert not stale.exists()
+    assert path.stat().st_mode & 0o777 == 0o600
+
+    # Two first keys for the same provider must share one committed reference.
+    endpoint = f"/api/providers/{b['id']}"
+    ok(client.post(endpoint + "/restore"))
+    overlap(
+        lambda: client.patch(endpoint, json={"api_key": "first"}),
+        lambda: client.patch(endpoint, json={"api_key": "second"}),
+    )
+    with Session() as session:
+        restored_ref = session.get(Provider, b["id"]).credential_ref
+    saved = json.loads(path.read_text())
+    assert set(saved) == {ref_a, restored_ref}
+    assert saved[restored_ref] in {"first", "second"}
+
+
+def case_provider_retirement_during_first_key_edit(client, app):
+    from threading import Event
+    from unittest.mock import patch
+    from services.api import main
+    from services.api.db import Provider, Session
+
+    provider = ok(client.post("/api/providers", json={
+        "name": "no key", "base_url": "http://127.0.0.1:1/v1", "model": "test",
+    }))
+    endpoint = f"/api/providers/{provider['id']}"
+    loaded, edited = Event(), Event()
+    references = main.provider_references
+
+    def pause_after_lookup(session, ident):
+        # Without the writer lock, the edit can commit after retirement
+        # has already read a null credential reference.
+        loaded.set()
+        edited.wait(timeout=0.5)
+        return references(session, ident)
+
+    with patch.object(main, "provider_references", pause_after_lookup), ThreadPoolExecutor(1) as pool:
+        retirement = pool.submit(client.post, endpoint + "/retire", json={})
+        assert loaded.wait(timeout=5)
+        ok(client.patch(endpoint, json={"api_key": "dummy-new"}))
+        edited.set()
+        ok(retirement.result())
+
+    with Session() as session:
+        row = session.get(Provider, provider["id"])
+        assert (row.status == "retired") == (row.credential_ref is None)
+        expected = {row.credential_ref: "dummy-new"} if row.credential_ref else {}
+    assert json.loads((Path(os.environ["FOREST_DATA_DIR"]) / "secrets.json").read_text()) == expected
+
+
 def case_real_provider_failure_and_local_host(client, app):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -1308,6 +1751,66 @@ def case_real_provider_failure_and_local_host(client, app):
     assert system["model_connected"] is False and isinstance(system["gpu"], list)
     secrets_path = Path(os.environ["FOREST_DATA_DIR"]) / "secrets.json"
     assert secrets_path.stat().st_mode & 0o077 == 0
+
+
+def case_evaluation_feedback_follows_declared_scope(client, app):
+    from services.api.db import Session, TaskRun
+
+    project = create(client)
+    project_id = project["id"]
+    with Session.begin() as session:
+        run = TaskRun(project_id=project_id, request_id="selection-run", kind="experiment", status="completed")
+        session.add(run)
+        session.flush()
+        feedback_id = run.id
+
+    path = f"/api/projects/{project_id}/evaluation-protocols"
+    selection = {"dataset": "selection-data", "dataset_version": "v1", "split": "validation"}
+    confirmation = {"dataset": "fresh-confirmation-data", "dataset_version": "v2", "split": "held-out"}
+
+    def revise(definition, previous=None, **fields):
+        version = ({
+            "protocol_id": previous["protocol_id"],
+            "expected_protocol_revision": previous["revision"],
+        } if previous else {})
+        return ok(client.post(path, json={
+            **version, "definition": definition, "classification": "independent_confirmation", **fields,
+        }))
+
+    original = revise(selection, feedback_run_ids=[feedback_id])
+    assert original["classification"] == "adaptive"
+    same_scope = revise({**selection, "metric": "error"}, previous=original, feedback_run_ids=[])
+    assert same_scope["feedback_run_ids"] == [feedback_id]
+
+    distinct = revise(confirmation, previous=same_scope)
+    assert distinct["parent_version_id"] == same_scope["id"]
+    assert distinct["classification"] == "independent_confirmation"
+    assert distinct["feedback_run_ids"] == []
+
+    node = add_node(client, project, config={
+        "kind": "command", "command": [sys.executable, "-c", "print('fixture')"],
+        "evaluation_protocol_version_id": distinct["id"],
+    })
+    queued = ok(client.post(f"/api/nodes/{node['id']}/run", json={"scope": "single"}))
+    context = queued["config"]["evaluation_context"]
+    assert context["protocol_version_id"] == distinct["id"]
+    assert context["classification"] == "independent_confirmation"
+    assert context["feedback_run_ids"] == []
+
+    returned = revise(selection, previous=distinct)
+    assert returned["classification"] == "adaptive"
+    assert returned["feedback_run_ids"] == [feedback_id]
+    unknown_version = revise({"dataset": "selection-data", "split": "validation"})
+    assert unknown_version["feedback_run_ids"] == [feedback_id]
+    explicit = revise(confirmation, previous=returned, feedback_run_ids=[feedback_id])
+    assert explicit["classification"] == "adaptive"
+    assert explicit["feedback_run_ids"] == [feedback_id]
+    partial = revise({"dataset": "fresh-confirmation-data"}, previous=explicit)
+    assert partial["feedback_run_ids"] == [feedback_id]
+
+    historical = {row["id"]: row for row in ok(client.get(path))}
+    assert historical[original["id"]]["feedback_run_ids"] == [feedback_id]
+    assert historical[distinct["id"]]["feedback_run_ids"] == []
 
 
 def case_run_receipt_and_immutable_start_config(client, app):
@@ -1743,6 +2246,40 @@ def case_selected_dependency_runs_defer_time_reservation(client, app):
     assert second['resource']['time_budget']['effective_total_timeout_seconds'] is None
 
 
+def case_statistical_review_worker_rejects_unverified_rerun(client, app):
+    from unittest.mock import patch
+
+    from sqlalchemy import select
+
+    from research.validation.review import CHECKS
+    from services.api.common import project_dir
+    from services.api.db import Review, Session
+    from services.worker.execute import execute
+
+    project_id = create(client)["id"]
+    queued = ok(client.post(f"/api/projects/{project_id}/statistics/review", json={}))
+    review = {"checks": [
+        {"id": key, "status": "not_assessed", "finding": "No run supplied", "evidence": [], "resolution": question}
+        for key, question in CHECKS.items()
+    ], "reproducibility_status": "rerun_reviewed"}
+    output = project_dir(project_id) / queued["output_path"] / "statistical_review.json"
+    with patch("services.worker.execute.model_json", return_value=(review, None)) as model:
+        with pytest.raises(ValueError, match="source-bound rerun comparison"):
+            execute(queued["id"])
+    assert '"rerun_comparisons": []' in model.call_args.args[1]
+    assert not output.exists()
+    with Session() as session:
+        assert session.scalar(select(Review).where(Review.project_id == project_id)) is None
+
+    review["reproducibility_status"] = "not_rerun"
+    with patch("services.worker.execute.model_json", return_value=(review, None)):
+        assert execute(queued["id"])["reproducibility_status"] == "not_rerun"
+    assert json.loads(output.read_text())["reproducibility_status"] == "not_rerun"
+    with Session() as session:
+        saved = session.scalar(select(Review).where(Review.project_id == project_id))
+        assert saved.data["reproducibility_status"] == "not_rerun"
+
+
 def case_verifier_linked_to_active_producer_defers_when_budget_is_reserved(client, app):
     project = ok(client.post('/api/projects', json={
         'name': 'Verification dependency waits for reserved project time',
@@ -2037,6 +2574,59 @@ def case_regenerated_run_output_does_not_inherit_file_tombstone_origin(client, a
     path.write_text('measurement\n8\n')
     rows = ok(client.get(f"/api/data/{run['id']}/rows"))
     assert rows['origin'] == 'measured', rows
+
+
+def case_data_rows_enforces_table_read_limits(client, app):
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from services.api.common import project_dir
+    from services.api.db import Session, TaskRun
+
+    project = create(client)
+    with Session.begin() as session:
+        run = TaskRun(project_id=project["id"], request_id="row-preview-limits", kind="experiment",
+                      status="completed", output_path="runs/fixture")
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    root = project_dir(project["id"])
+    folder = root / "runs/fixture"
+    folder.mkdir(parents=True)
+    path = f"/api/data/{run_id}/rows"
+
+    with (folder / "predictions.csv").open("wb") as output:
+        output.write(b"name,value\n" + b"fixture,1234\n" * 700_000)
+    oversized = ok(client.get(path, params={"limit": 1}), 413)["detail"]
+    assert oversized["code"] == "TABLE_TOO_LARGE"
+    assert "smaller" in oversized["suggestion"]
+
+    parquet_path = folder / "predictions.parquet"
+    chunk = pa.table({"label": ["long value " * 137 + str(i) for i in range(3250)]})
+    with pq.ParquetWriter(parquet_path, chunk.schema, compression="gzip") as output:
+        output.write_table(chunk)
+        output.write_table(chunk)
+    assert parquet_path.stat().st_size < 8 * 1024 * 1024
+    with pq.ParquetFile(parquet_path) as reader:
+        group_sizes = [reader.metadata.row_group(i).total_byte_size
+                       for i in range(reader.metadata.num_row_groups)]
+    assert max(group_sizes) < 8 * 1024 * 1024 < sum(group_sizes)
+    response = ok(client.get(path, params={"path": "runs/fixture/predictions.parquet", "limit": 1}), 413)
+    assert response["detail"]["code"] == "TABLE_TOO_LARGE"
+
+    pq.write_table(pa.table({"score": np.zeros(1_000_001, dtype=np.int8)}), parquet_path)
+    with pq.ParquetFile(parquet_path) as reader:
+        assert sum(reader.metadata.row_group(i).total_byte_size
+                   for i in range(reader.metadata.num_row_groups)) < 8 * 1024 * 1024
+    response = ok(client.get(path, params={"path": "runs/fixture/predictions.parquet", "limit": 1}), 413)
+    assert response["detail"]["code"] == "TABLE_TOO_LARGE"
+
+    pq.write_table(pa.table({"label": ["Keep", "keep again", "discard"], "score": [1, 5, 10]}), parquet_path)
+    view = ok(client.get(path, params={"path": "runs/fixture/predictions.parquet", "filter": "keep",
+                                       "sort": "score", "descending": "true", "limit": 1}))
+    assert view == {"columns": ["label", "score"], "rows": [{"label": "keep again", "score": 5}],
+                    "total": 2, "origin": "measured"}
 
 
 def case_zero_padded_csv_identifiers_survive_data_rows(client, app):
@@ -2479,6 +3069,46 @@ def case_invalid_task_kind_does_not_write_graph_or_enqueue(client, app):
 
 
 
+def case_lineage_tracks_inherited_reference_freshness(client, app):
+    from services.api.common import project_dir
+    from services.api.db import Session, TaskRun
+
+    project = create(client)
+    project_id = project["id"]
+    branch_id = graph(client, project)["branches"][0]["id"]
+    root = project_dir(project_id)
+    source_path = "parent/data/train.csv"
+    destination = "data/train.csv"
+    source = root / source_path
+    source.parent.mkdir(parents=True)
+    source.write_text("sample,value\na,2\n")
+
+    with Session.begin() as session:
+        run = TaskRun(project_id=project_id, branch_id=branch_id,
+                      request_id="inherited-lineage", status="completed",
+                      config={"resolved_branch_references": [
+                          {"source_path": source_path, "destination": destination, "source": "data"},
+                      ]})
+        session.add(run)
+        session.flush()
+        run.output_path = f"runs/{run.id}"
+        run_id = run.id
+        saved = root / run.output_path / "workspace" / destination
+        saved.parent.mkdir(parents=True)
+        saved.write_bytes(source.read_bytes())
+
+    def freshness():
+        [item] = ok(client.get(f"/api/runs/{run_id}/lineage"))["runs"][0]["source_freshness"]
+        assert item["inherited_reference"] is True
+        return item["status"], item["current"]
+
+    assert freshness() == ("matches_working_file", True)
+    source.write_text("sample,value\na,123\n")
+    assert freshness() == ("working_file_changed", False)
+    source.unlink()
+    assert freshness() == ("missing_from_working_workspace", False)
+
+
 def cleanup_observed_run(client):
     import datetime as dt
     from services.api.common import project_dir
@@ -2551,6 +3181,162 @@ def case_cleanup_failed_removal_retains_retry_identity(client, app):
     with Session() as session:
         assert session.get(TaskRun, run_id) is None
         assert not list(session.scalars(select(ObservedFile).where(ObservedFile.scope_id.in_(scope_ids))))
+
+
+def case_duplicate_public_pdf_import_keeps_only_the_saved_file(client, app):
+    from threading import Barrier
+    from unittest.mock import patch
+
+    from services.api.common import project_dir
+
+    project_id = create(client)["id"]
+    folder = project_dir(project_id) / "library"
+    original = pdf_bytes("Original public source")
+    updated = pdf_bytes("Updated public source")
+    payloads = iter([original, updated, updated])
+
+    def download(url, target):
+        target.write_bytes(next(payloads))
+        return str(target)
+
+    body = {"project_id": project_id, "identifier": "https://example.org/source.pdf"}
+    with patch("research.literature.sources.download_pdf", side_effect=download) as downloader:
+        saved = ok(client.post("/api/library/import", json=body))
+        duplicate = ok(client.post("/api/library/import", json=body))
+        assert downloader.call_count == 2
+        assert duplicate == saved
+        pdf = Path(saved["data"]["pdf_path"])
+        assert pdf.parent == folder
+        assert pdf.read_bytes() == original
+        assert [p["text"] for p in saved["data"]["passages"]] == ["Original public source"]
+        assert list(folder.glob("source-*.pdf")) == [pdf]
+
+        # A failure before commit also must not leave an unreferenced PDF.
+        with patch("services.api.resources.emit", side_effect=RuntimeError("fixture rollback")):
+            with pytest.raises(RuntimeError, match="fixture rollback"):
+                client.post("/api/library/import", json={
+                    **body, "identifier": "https://example.org/another.pdf",
+                })
+        assert list(folder.glob("source-*.pdf")) == [pdf]
+
+    ready = Barrier(2)
+
+    def overlapping_download(url, target):
+        target.write_bytes(updated)
+        ready.wait(timeout=5)
+        return str(target)
+
+    def import_concurrently(_):
+        return ok(client.post("/api/library/import", json={
+            **body, "identifier": "https://example.org/overlapping.pdf",
+        }))
+
+    with patch("research.literature.sources.download_pdf", side_effect=overlapping_download):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(import_concurrently, range(2))
+    assert first == second
+    assert set(folder.glob("source-*.pdf")) == {pdf, Path(first["data"]["pdf_path"])}
+    assert not list(folder.glob(".import-*"))
+
+def case_concurrent_research_config_edits(client, app):
+    from threading import Barrier
+    from unittest.mock import patch
+
+    from services.api import research_runtime
+
+    for secondary, update in (
+        ("publication", {"datasets": 4}),
+        ("objective", {"metric": "f1", "direction": "max"}),
+    ):
+        project = create(client)
+        endpoint = f"/api/projects/{project['id']}"
+        reads = Barrier(2)
+        real_get = research_runtime.get
+
+        def read_without_lock(*args, **kwargs):
+            row = real_get(*args, **kwargs)
+            # A reader that bypasses the project writer lock must see the
+            # same snapshot as the other concurrent request.
+            reads.wait(timeout=5)
+            return row
+
+        with patch.object(research_runtime, "get", side_effect=read_without_lock):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(client.patch, f"{endpoint}/publication", json={"accepted_papers": 16})
+                second = pool.submit(client.patch, f"{endpoint}/{secondary}", json=update)
+                first_result, second_result = ok(first.result(timeout=10)), ok(second.result(timeout=10))
+
+        saved = ok(client.get(endpoint))
+        assert saved["revision"] == project["revision"] + 2
+        assert first_result["profile"]["accepted_papers"] == 16
+        assert saved["config"]["publication_profile"]["accepted_papers"] == 16
+        if secondary == "publication":
+            assert sorted([first_result["revision"], second_result["revision"]]) == [
+                project["revision"] + 1, project["revision"] + 2,
+            ]
+            assert saved["config"]["publication_profile"]["datasets"] == 4
+        else:
+            assert saved["config"]["objective"] == second_result
+            assert second_result["metric"] == "f1"
+            assert second_result["direction"] == "max"
+
+
+def case_cleanup_invalidates_deleted_graph_results(client, app):
+    import datetime as dt
+
+    from services.api.common import project_dir
+    from services.api.db import Node, Session, TaskRun
+
+    project = create(client)
+    producer = add_node(client, project)
+    consumer = add_node(client, project)
+    downstream = add_node(client, project)
+    unrelated = add_node(client, project)
+    ok(command(client, project, "add_dependency", source=producer["id"], target=consumer["id"]))
+    ok(command(client, project, "add_dependency", source=consumer["id"], target=downstream["id"]))
+    run_ids = []
+    with Session.begin() as session:
+        for info, finished, depends_on_previous in (
+            (producer, "2000-01-01T00:00:00+00:00", False),
+            (consumer, dt.datetime.now(dt.timezone.utc).isoformat(), True),
+            (downstream, dt.datetime.now(dt.timezone.utc).isoformat(), True),
+            (unrelated, dt.datetime.now(dt.timezone.utc).isoformat(), False),
+        ):
+            node = session.get(Node, info["id"])
+            run = TaskRun(project_id=project["id"], node_id=node.id, branch_id=node.branch_id,
+                          kind="command", status="completed", request_id=str(uuid4()),
+                          node_revision=node.revision, dependencies=run_ids[-1:] if depends_on_previous else [], finished_at=finished)
+            session.add(run)
+            session.flush()
+            run.output_path = f"runs/{run.id}"
+            output = project_dir(project["id"]) / run.output_path
+            output.mkdir(parents=True)
+            (output / "result.txt").write_text("completed")
+            node.execution_status = "completed"
+            node.outputs = [
+                {"kind": "run", "id": run.id, "path": f"{run.output_path}/result.json"},
+                {"kind": "file", "path": f"{run.output_path}/result.txt"},
+            ]
+            node.extra = {**node.extra, "latest_run_id": run.id, "last_run_id": run.id, "results_current": True}
+            run_ids.append(run.id)
+
+    before = {node["id"]: node for node in graph(client, project)["nodes"]}
+    assert before[producer["id"]]["results_current"] is True
+    assert before[consumer["id"]]["results_current"] is True
+    assert ok(client.post("/api/settings/cleanup", json={"project_id": project["id"], "days": 30})) == {"deleted_runs": 1}
+    assert client.get(f"/api/runs/{run_ids[0]}").status_code == 404
+    assert not (project_dir(project["id"]) / "runs" / run_ids[0]).exists()
+    assert ok(client.get(f"/api/runs/{run_ids[1]}"))["dependencies"] == [run_ids[0]]
+
+    after = {node["id"]: node for node in graph(client, project)["nodes"]}
+    assert after[producer["id"]]["results_current"] is False
+    assert after[consumer["id"]]["results_current"] is False
+    assert after[downstream["id"]]["results_current"] is False
+    assert after[unrelated["id"]] == before[unrelated["id"]]
+    assert after[producer["id"]].get("latest_run_id") != run_ids[0]
+    assert after[producer["id"]].get("last_run_id") != run_ids[0]
+    assert after[producer["id"]]["outputs"] == []
+    assert after[consumer["id"]]["outputs"] == before[consumer["id"]]["outputs"]
 
 
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]

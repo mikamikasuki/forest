@@ -1214,7 +1214,7 @@ finish requires {"tool":"finish","arguments":{"summary":"observed outcome","arti
             requested_output = recovery_state.get('next_output_tokens') if recovery_state.get('pending') else None
             stage = config.get('research_stage') or config.get('task_complexity') or config.get('kind') or 'research'
             client._discover_local_capabilities()
-            allocation = output_allocation(client.config, request_messages, stage=stage, requested=requested_output)
+            allocation = output_allocation(client.config, request_messages, stage=stage, requested=requested_output, tools=request_definitions)
             if allocation['tokens'] < 1:
                 exc = ProviderError('No output capacity remains in the declared model context window',
                                     code='context_window_exceeded')
@@ -1279,7 +1279,7 @@ finish requires {"tool":"finish","arguments":{"summary":"observed outcome","arti
                 save()  # Account for every received failure before considering another request.
                 recover = recover_context_rejection(state, exc) or prepare_output_recovery(
                     state, exc, config, tool.allowed, messages=request_messages,
-                    output_budget=allocation['tokens'])
+                    output_budget=allocation['tokens'], tools=request_definitions)
                 save()
                 if recover:
                     continue  # Recheck the same run's step/time/token/spending limits.

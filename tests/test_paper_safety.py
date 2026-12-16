@@ -105,6 +105,71 @@ def case_manual_edits_proposal_and_safe_apply(client):
     assert ok(client.get('/api/reviews/' + fresh['review_id']))['status'] == 'applied'
 
 
+def case_generated_bundle_preserves_manually_edited_asset(client):
+    from services.api.common import project_dir
+    pid = project(client)
+    assert publish(pid, enqueue_generation(pid), bundle(pid, 'initial', 'Initial.'))['publication'] == 'applied'
+    paper = ok(client.get('/api/papers/' + pid))
+    pending = enqueue_generation(pid)
+
+    api_file = '/api/projects/' + pid + '/file'
+    relative = 'paper/results_macros.tex'
+    revision = ok(client.get(api_file, params={'path': relative}))['revision']
+    owner_text = '% Owner-edited macro'
+    ok(client.put(api_file, json={'path': relative, 'content': owner_text, 'expected_revision': revision}))
+
+    edited = ok(client.get('/api/papers/' + pid))
+    assert edited['revision'] == paper['revision'] + 1
+    assert edited['data']['manually_edited'] is True
+    assert edited['data']['source'] == paper['data']['source']
+    assert edited['data']['bibtex'] == paper['data']['bibtex']
+    assert edited['status'] == 'needs_update'
+
+    for run, name in [(pending, 'pending'), (enqueue_generation(pid), 'fresh')]:
+        proposal = publish(pid, run, bundle(pid, name, 'Replacement.'))
+        assert proposal['publication'] == 'proposed'
+        assert (project_dir(pid) / relative).read_text() == owner_text
+
+
+def case_failed_second_file_restores_the_manuscript_pair(client):
+    from fastapi.testclient import TestClient
+    from services.api.common import project_dir
+    from services.api.main import app
+    pid = project(client)
+    publish(pid, enqueue_generation(pid), bundle(pid, 'initial', 'Initial text. '))
+    paper = ok(client.get('/api/papers/' + pid))
+    stable = project_dir(pid) / 'paper'
+    old_source = (stable / 'paper.tex').read_text()
+    old_bibtex = (stable / 'references.bib').read_text()
+    revisions = {name: ok(client.get('/api/projects/' + pid + '/file', params={'path': 'paper/' + name}))['revision']
+                 for name in ('paper.tex', 'references.bib')}
+    replace = Path.replace
+    staged = []
+
+    def failing_second_replace(self, target):
+        if self.name.endswith('.forest-tmp'):
+            staged.append(self.name)
+            if len(staged) == 2:
+                raise OSError('injected failure on the second file')
+        return replace(self, target)
+
+    Path.replace = failing_second_replace
+    try:
+        failed = TestClient(app, raise_server_exceptions=False).patch('/api/papers/' + pid, json={
+            'expected_revision': paper['revision'],
+            'data': {'source': document('New text. '), 'bibtex': '% New bibliography'}})
+    finally:
+        Path.replace = replace
+    assert failed.status_code == 500
+    assert len(staged) == 2
+    assert (stable / 'paper.tex').read_text() == old_source
+    assert (stable / 'references.bib').read_text() == old_bibtex
+    assert not list(stable.glob('*.forest-tmp'))
+    assert ok(client.get('/api/papers/' + pid))['revision'] == paper['revision']
+    for name, revision in revisions.items():
+        assert ok(client.get('/api/projects/' + pid + '/file', params={'path': 'paper/' + name}))['revision'] == revision
+
+
 def case_newer_generation_and_simultaneous_publication(client):
     pid = project(client)
     initial = publish(pid, enqueue_generation(pid), bundle(pid, 'initial', 'Initial. '))
@@ -302,6 +367,38 @@ def case_files_creates_protected_manuscript_before_studio(client):
     assert paper['revision'] == 1 and paper['data']['manually_edited']
     assert paper['data']['source'] == document('Imported authored source. ')
     assert publish(pid, enqueue_generation(pid), bundle(pid, 'new', 'Generated. '))['publication'] == 'proposed'
+
+
+def case_replacement_bundle_retires_only_unchanged_generated_assets(client):
+    from services.api.common import project_dir
+
+    pid = project(client)
+    root = project_dir(pid)
+    initial = bundle(pid, 'retired-bundle', 'Initial manuscript. ')
+    old_bundle = root / initial['source_dir']
+    (old_bundle / 'assets').mkdir()
+    (old_bundle / 'assets/retired.csv').write_text('obsolete generated data')
+    (old_bundle / 'assets/retained.csv').write_text('generated draft')
+    assert publish(pid, enqueue_generation(pid), initial)['publication'] == 'applied'
+
+    working = root / 'paper'
+    (working / 'assets/retained.csv').write_text('owner revision')
+    (working / 'assets/local.csv').write_text('owner-only data')
+    replacement = bundle(pid, 'replacement-bundle', 'Replacement manuscript. ')
+    new_bundle = root / replacement['source_dir']
+    (new_bundle / 'assets').mkdir()
+    (new_bundle / 'assets/current.csv').write_text('new generated data')
+    assert publish(pid, enqueue_generation(pid), replacement)['publication'] == 'applied'
+
+    assert not (working / 'assets/retired.csv').exists()
+    assert (old_bundle / 'assets/retired.csv').read_text() == 'obsolete generated data'
+    response = client.post('/api/papers/' + pid + '/export', json={'format': 'source'})
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert 'assets/retired.csv' not in archive.namelist()
+        assert archive.read('assets/retained.csv') == b'owner revision'
+        assert archive.read('assets/local.csv') == b'owner-only data'
+        assert archive.read('assets/current.csv') == b'new generated data'
 
 
 def case_standalone_source_zip_compiles(client):

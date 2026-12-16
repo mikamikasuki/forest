@@ -264,3 +264,79 @@ with Session() as session:
         cwd=ROOT, env=h.env, capture_output=True, text=True, timeout=20)
     assert inspected.returncode == 0, inspected.stdout+inspected.stderr
     assert json.loads(inspected.stdout) == {'node_count': 2, 'run_count': 3, 'resource_count': 10}
+
+
+@pytest.fixture
+def review_api(tmp_path):
+    harness = Harness(tmp_path)
+    try:
+        harness.start_api()
+        yield harness
+    finally:
+        harness.cleanup()
+
+
+@pytest.mark.parametrize('change', ['during', 'after', 'unrelated', 'none'])
+def test_review_material_version_is_checked_at_save_and_consumption(review_api, change):
+    h = review_api
+    project, _ = h.project_node(seconds=.1)
+    graph = h.request('GET', f"/api/projects/{project['id']}/graph")
+    relative = graph['branches'][0]['workspace'] + '/method.py'
+    h.request('PUT', f"/api/projects/{project['id']}/file", json={
+        'path': relative, 'content': 'captured source', 'expected_revision': 0})
+    checked = subprocess.run([sys.executable, '-c', r'''
+import json,sys
+from pathlib import Path
+import httpx
+from services.api.db import Session, Project, TaskRun
+from research.planning import model, route_review
+sys.path.insert(0, 'tests')
+from test_evidence_workflow import idea
+pid,base,path,change,output=sys.argv[1:]
+output=Path(output);output.mkdir()
+with Session.begin() as s:
+    run=TaskRun(project_id=pid,kind='research_route_review',status='running',config={},request_id='review:'+pid)
+    s.add(run);s.flush();rid=run.id
+
+def edit(path,content,revision):
+    response=httpx.put(base+f'/api/projects/{pid}/file',json={
+        'path':path,'content':content,'expected_revision':revision})
+    assert response.is_success,response.text
+
+def response(client,messages,workspace,**kwargs):
+    context=json.loads(messages[1]['content'])
+    assert any(m.get('content')=='captured source' for m in context['materials'])
+    if change=='during':edit(path,'modified source',1)
+    recommendation={**idea(),'research_question':'Does the method satisfy the stated goal?',
+                    'success_event':'The method satisfies the stated goal under the declared conditions.'}
+    return {'decision':'continue','summary':'Continue from inspected source.',
+            'coverage':context['coverage'],'findings':[],'stop_node_ids':[],
+            'recommendation':recommendation},{'model':'offline-fixture'}
+model.context_model_json=response
+result=route_review.execute_route_review(rid,{'provider_snapshot':{
+    'kind':'openai','base_url':'http://127.0.0.1:1','model':'offline','config':{'api':'responses'}}},output)
+print('saved current:',result['current'],flush=True)
+assert result['current'] is (change!='during'),result
+if change=='after':edit(path,'changed after save',1)
+if change=='unrelated':edit(path.rsplit('/',1)[0]+'/unread.bin','unrelated update',0)
+# Observe the actual controller's currentness decision before enqueueing work.
+with Session.begin() as s:
+    run=s.get(TaskRun,rid);run.status='completed';run.metrics=result
+    project=s.get(Project,pid)
+    project.config={**project.config,'controller':{'status':'running','autonomous':False,
+        'route_review':{'run_id':rid,'consumed':False}}}
+from services.worker import controller
+class Observed(Exception):pass
+def observe(control,report,current):
+    assert report['review_run_id']==rid
+    assert current is (change not in ('during','after'))
+    transition=route_review.route_review_transition({'replan_required':True},report,current)
+    assert (transition['phase']=='EXECUTE') is current
+    raise Observed()
+controller.route_review_transition=observe
+try:controller.advance_projects()
+except Observed:pass
+else:raise AssertionError('Controller did not consume the completed review')
+''', project['id'], h.base_url, relative, change, str(h.directory / ('version-' + project['id']))],
+        cwd=ROOT, env=h.env, capture_output=True, text=True, timeout=30)
+    assert checked.returncode == 0, checked.stdout + checked.stderr

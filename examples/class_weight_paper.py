@@ -84,23 +84,38 @@ def generate_example_paper(research_dir, output_dir, title=None, template="artic
     first_dataset = metrics["datasets"][0]
     render_figure(output / "figures" / "calibration", predictions[(predictions.dataset == first_dataset) & (predictions.seed == config["seeds"][0])].to_dict("records"), {"title": f"{first_dataset.title()}: held-out reliability, seed {config['seeds'][0]}"}, "calibration")
     bindings, macros = [], []
-    for index, row in enumerate(metrics["summary"]):
-        for metric in ["brier", "brier_std", "log_loss", "auc", "ece"]:
-            key = _macro_key(row["dataset"], row["method"], metric)
-            macros.append("\\newcommand{\\" + key + "}{" + f"{row[metric]:.5f}" + "}")
-            bindings.append({"macro": key, "file": "metrics.json", "pointer": f"/summary/{index}/{metric}", "value": row[metric], "display": f"{row[metric]:.5f}"})
-    for i, comparison in enumerate(metrics["comparisons"]):
-        for metric in ["difference", "ci_low", "ci_high", "p_holm"]:
-            key = _macro_key(comparison["dataset"], comparison["baseline"], metric)
-            macros.append("\\newcommand{\\" + key + "}{" + f"{comparison[metric]:.5f}" + "}")
-            bindings.append({"macro": key, "file": "metrics.json", "pointer": f"/comparisons/{i}/{metric}", "value": comparison[metric], "display": f"{comparison[metric]:.5f}"})
+
+    def bind(key, pointer, value):
+        display = "--" if value is None else f"{value:.5f}"
+        macros.append("\\newcommand{\\" + key + "}{" + display + "}")
+        if value is not None:
+            bindings.append({"macro": key, "file": "metrics.json", "pointer": pointer,
+                             "value": value, "display": display})
+
     def m(dataset, method, metric="brier"):
         return "\\" + _macro_key(dataset, method, metric) + "{}"
+
+    intervals = {}
+    for index, row in enumerate(metrics["summary"]):
+        for metric in ["brier", "brier_std", "log_loss", "auc", "ece"]:
+            bind(_macro_key(row["dataset"], row["method"], metric), f"/summary/{index}/{metric}", row[metric])
+    for index, row in enumerate(metrics["comparisons"]):
+        d, b = row["dataset"], row["baseline"]
+        bind(_macro_key(d, b, "difference"), f"/comparisons/{index}/difference", row["difference"])
+        if row.get("unique_test_objects") != 1 and all(row.get(field) is not None for field in ("ci_low", "ci_high", "confidence")):
+            for field in ("ci_low", "ci_high"):
+                bind(_macro_key(d, b, field), f"/comparisons/{index}/{field}", row[field])
+            intervals[d, b] = f"[{m(d, b, 'ci_low')}, {m(d, b, 'ci_high')}]"
     result_sentences = []
     recovery_sentences = []
     for dataset in metrics["datasets"]:
         row = next(r for r in metrics["comparisons"] if r["dataset"] == dataset and r["baseline"] == "balanced_raw")
-        result_sentences.append(f"On {dataset.title()}, Brier score changes from {m(dataset, 'balanced_raw')} to {m(dataset, 'prior_corrected')} (paired difference {m(dataset, 'balanced_raw', 'difference')}, conditional {100*row['confidence']:g}\\% CI [{m(dataset, 'balanced_raw', 'ci_low')}, {m(dataset, 'balanced_raw', 'ci_high')}]).")
+        interval = intervals.get((dataset, "balanced_raw"))
+        uncertainty = f", exploratory {100 * row['confidence']:g}\\% interval {interval}" if interval else ", interval unavailable"
+        result_sentences.append(
+            f"On {dataset.title()}, Brier score changes from {m(dataset, 'balanced_raw')} to "
+            f"{m(dataset, 'prior_corrected')} (paired difference {m(dataset, 'balanced_raw', 'difference')}{uncertainty})."
+        )
         recovery = next(r for r in metrics["mechanism_recovery"] if r["dataset"] == dataset)
         if recovery["fraction_of_sigmoid_gain"] is not None:
             recovery_sentences.append(f"{100*recovery['fraction_of_sigmoid_gain']:.1f}\\% on {dataset.title()}")
@@ -132,7 +147,7 @@ def generate_example_paper(research_dir, output_dir, title=None, template="artic
     paired_rows = []
     for row in metrics["comparisons"]:
         d, b = row["dataset"], row["baseline"]
-        paired_rows.append(f"{d.title()} & {tex(LABELS.get(b,b))} & {m(d,b,'difference')} & [{m(d,b,'ci_low')}, {m(d,b,'ci_high')}] & {m(d,b,'p_holm')} \\\\")
+        paired_rows.append(f"{d.title()} & {tex(LABELS.get(b,b))} & {m(d,b,'difference')} & {intervals.get((d, b), '--')} \\\\")
     scope_sentences = []
     for dataset in metrics["datasets"]:
         scope_sentences.append(f"For {dataset.title()}, unweighted logistic regression attains {m(dataset, 'unweighted_lr')} and gradient boosting attains {m(dataset, 'hgb')}, compared with {m(dataset, 'prior_corrected')} for correction.")
@@ -140,7 +155,7 @@ def generate_example_paper(research_dir, output_dir, title=None, template="artic
     if all(value >= 0 for value in unweighted_differences):
         alternative_result = "The unweighted logistic reference has no higher mean Brier score on every configured task. The correction's measured use case is repair of an already required weighted classifier."
     elif all(value <= 0 for value in unweighted_differences):
-        alternative_result = "Correction has no higher observed mean Brier score than the unweighted reference on every configured task; the paired intervals quantify the confidence and magnitude of that comparison."
+        alternative_result = "Correction has no higher observed mean Brier score than the unweighted reference on every configured task; the paired differences quantify the magnitude of that comparison."
     else:
         alternative_result = "The ordering of correction and unweighted logistic regression varies across the configured tasks; the paired comparisons retain that task-specific result."
     source = r"""\documentclass[11pt]{article}
@@ -201,10 +216,10 @@ Dataset & Rows & Features & Prevalence & Duplicates removed\\\midrule
 
 The nonlinear reference is histogram gradient boosting with @@HGB@@ iterations, learning rate 0.08, 31 leaves, and L2 regularization 1. This fixed reference measures the probability-quality headroom available from nonlinear modeling. The sigmoid baseline learns both slope and intercept on the calibration partition, whereas the intercept-only baseline learns one offset. The correction-strength ablation changes $\alpha$ while preserving fitted weights and test observations. Calibration-label subsets are stratified within the same calibration partition.
 
-\paragraph{Outcomes and uncertainty.} Brier score is the primary proper scoring rule; log loss and ROC AUC distinguish probability quality from ordering. Equal-width @@ECEBINS@@-bin expected calibration error is descriptive because binning choices affect it. Values are means across @@SEEDS@@ seeds, with descriptive seed standard deviations. Paired score differences resample unique test-object IDs as clusters, retaining repeated predictions of the same object together, using @@BOOTSTRAP@@ draws. The intervals condition on the fitted models; shared training sets are not independent model replications. All displayed paired tests receive Holm adjustment. A Brier change of @@MEANINGFUL@@ is the predefined practically meaningful threshold for this case study.
+\paragraph{Outcomes and uncertainty.} Brier score is the primary proper scoring rule; log loss and ROC AUC distinguish probability quality from ordering. Equal-width @@ECEBINS@@-bin expected calibration error is descriptive because binning choices affect it. Values are means across @@SEEDS@@ seeds, with descriptive seed standard deviations. Exploratory intervals use @@BOOTSTRAP@@ bootstrap draws of distinct test objects, with all predictions for each object resampled together. The intervals assume independent, representative test objects and condition on the fitted models. Comparisons with fewer than two test objects report the observed score difference alone. A Brier change of @@MEANINGFUL@@ is the predefined practically meaningful threshold for this case study.
 
 \section{Results}
-\paragraph{Measuring the contribution of known weights.} @@RESULTS@@ The recovery fractions are @@RECOVERY@@. These descriptive ratios test the stated 80\% criterion, while score-difference intervals quantify the paired prediction effect. The correction uses the already known class weights and adds no calibration fit.
+\paragraph{Measuring the contribution of known weights.} @@RESULTS@@ The recovery fractions are @@RECOVERY@@. The ratios show whether the observed recovery reaches the stated 80\% threshold. The correction uses the already known class weights and adds no calibration fit.
 
 \begin{table}[ht]
 \centering\small
@@ -256,10 +271,10 @@ The ablations have distinct argumentative duties. Half and one-and-a-half streng
 The execution used Python @@PYTHON@@ and scikit-learn @@SKLEARN@@, with @@THREADS@@ computational threads. Maximum logistic iterations were @@MAXITER@@. Seeds: @@SEEDLIST@@. The full configuration is supplied as \texttt{config.json}; individual convergence indicators and learned offsets/slopes are in \texttt{training.json}.
 \section{Recomputable statistical contract}
 \begin{table}[ht]\centering\scriptsize
-\begin{tabular}{llrrr}\toprule Dataset & Comparator & Difference & Conditional interval & Holm $p$\\\midrule
+\begin{tabular}{llrr}\toprule Dataset & Comparator & Difference & Exploratory interval\\\midrule
 @@PAIRED_ROWS@@
-\bottomrule\end{tabular}\caption{Analytic correction minus comparator Brier score. Negative values favor analytic correction. Intervals are percentile bootstrap intervals conditional on fitted models; the bootstrap $p$ values use centered, two-sided resampling.}\end{table}
-Each prediction row contains dataset, split seed, source-row identity, method, true binary outcome, and predicted probability. Pairing requires identical identities and labels; a missing method row or duplicated observation raises an error. The bootstrap resamples within-dataset object clusters and recomputes mean paired losses, keeping repeated evaluations together. Reported intervals condition on these fitted models; \texttt{comparisons.csv} reports seed ranges. Exact saved probabilities, excluding timings, define deterministic reproduction.
+\bottomrule\end{tabular}\caption{Analytic correction minus comparator Brier score. Negative values favor analytic correction. The table gives pointwise percentile bootstrap intervals where available. A dash indicates unavailable uncertainty.}\end{table}
+Each prediction row contains dataset, split seed, source-row identity, method, true binary outcome, and predicted probability. Pairing requires identical identities and labels; a missing method row or duplicated observation raises an error. The bootstrap resamples within-dataset object clusters and recomputes mean paired losses, keeping repeated evaluations together. The \texttt{comparisons.csv} artifact records descriptive seed ranges. Exact saved probabilities, excluding timings, define deterministic reproduction.
 \end{document}
 """
     replacements = {"TITLE": tex(title or "Repairing Class-Weighted Probabilities Without Calibration Labels"), "DATASETS": " and ".join(d.title() for d in metrics["datasets"]), "SEEDS": str(len(config["seeds"])), "RECOVERY": " and ".join(recovery_sentences), "RESULTS": " ".join(result_sentences), "DATASET_ROWS": "\n".join(dataset_rows), "TRAIN": f"{100*config['train_fraction']:g}", "CAL": f"{100*config['calibration_fraction']:g}", "CGRID": ",".join(str(c) for c in config["c_grid"]), "HGB": str(config["hgb_iterations"]), "BOOTSTRAP": str(config["bootstrap_samples"]), "MEANINGFUL": str(config["meaningful_brier_gain"]), "TABLE_ROWS": "\n".join(table_rows[:-1]), "SCOPE": " ".join(scope_sentences), "ABLATION_ROWS": "\n".join(ablation_rows), "RUNTIME_ROWS": "\n".join(runtime_rows), "PYTHON": tex(environment["python"]), "SKLEARN": tex(environment["scikit_learn"]), "THREADS": str(config["n_threads"]), "MAXITER": str(config["max_iter"]), "SEEDLIST": ", ".join(str(s) for s in config["seeds"])}

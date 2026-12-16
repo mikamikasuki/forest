@@ -1,8 +1,9 @@
 """Editable research session, evidence lineage and run recovery views."""
 import json
 import filecmp
+from pathlib import Path
 from fastapi import APIRouter, Body
-from sqlalchemy import select,func
+from sqlalchemy import func, literal, or_, select, union_all
 from .db import *
 from .common import get,project_dir,safe_path,emit,error
 router=APIRouter()
@@ -56,7 +57,8 @@ def publication_state(ident:str):
 def configure_publication(ident:str,body:dict=Body(...)):
     from research.publication import publication_profile
     with Session.begin() as s:
-        p=get(s,Project,ident)
+        from services.worker.scheduler import _lock_project
+        p=_lock_project(s,ident)
         current=p.config.get('publication_profile',{})
         if isinstance(current,str):current={'id':current}
         try:profile=publication_profile({'publication_profile':{**current,**body}})
@@ -139,12 +141,27 @@ def run_lineage(ident:str):
             branch=s.get(Branch,r.branch_id) if r.branch_id else None
             if branch:
                 working=safe_path(root,branch.workspace)
+                # Explicit inputs are staged after inherited branch references.
+                explicit_destinations = {Path(binding['destination']).as_posix()
+                                         for binding in cfg.get('resolved_inputs', [])}
+                inherited = {Path(binding['destination']).as_posix(): binding['source_path']
+                             for binding in cfg.get('resolved_branch_references', [])}
                 for saved in (folder/'workspace').rglob('*'):
                     if saved.is_file() and not saved.is_symlink() and not any(x.startswith('.') for x in saved.relative_to(folder/'workspace').parts):
-                        relative=saved.relative_to(folder/'workspace'); current=safe_path(working,str(relative))
+                        relative=saved.relative_to(folder/'workspace')
+                        destination = relative.as_posix()
+                        source = inherited.get(destination) if destination not in explicit_destinations else None
+                        current = safe_path(root, source) if source else safe_path(working, str(relative))
                         if current.is_file():
                             same=filecmp.cmp(saved,current,shallow=False)
-                            freshness.append({'path':str(relative),'current':same,'status':'matches_working_file' if same else 'working_file_changed'})
+                            status='matches_working_file' if same else 'working_file_changed'
+                        else:
+                            same=False
+                            status='missing_from_working_workspace'
+                        entry = {'path':str(relative),'current':same,'status':status}
+                        if source:
+                            entry['inherited_reference'] = True
+                        freshness.append(entry)
             rows.append({'source_freshness':freshness,'id':r.id,'node_id':r.node_id,'node_title':cfg.get('node_title'),'status':r.status,'node_revision':r.node_revision,'current_node_revision':n.revision if n else None,'current':bool(n and n.revision==r.node_revision and n.extra.get('results_current',True)),'dependencies':r.dependencies,'config':cfg,'metrics':r.metrics,'resource':r.resource,'files':files})
             pending.extend(r.dependencies)
         return {'run_id':ident,'project_id':original.project_id,'runs':rows}
@@ -242,8 +259,12 @@ def graph_page(ident:str,offset:int=0,limit:int=100,branch_id:str|None=None,quer
         if query: stmt=stmt.where(Node.title.ilike('%'+query+'%'))
         nodes=list(s.scalars(stmt.order_by(Node.created_at,Node.id).offset(max(offset,0)).limit(min(max(limit,1),500))))
         ids={n.id for n in nodes}
-        edges=list(s.scalars(select(Edge).where(Edge.project_id==ident)))
-        return {'revision':p.revision,'offset':offset,'nodes':[asdict(n) for n in nodes],'edges':[asdict(e) for e in edges if e.source in ids or e.target in ids],'next_offset':offset+len(nodes) if len(nodes)==min(max(limit,1),500) else None}
+        if ids:
+            page_ids=union_all(*(select(literal(node_id).label('id')) for node_id in ids)).cte('page_ids')
+            page_id_select=select(page_ids.c.id)
+            edges=list(s.scalars(select(Edge).where(Edge.project_id==ident,or_(Edge.source.in_(page_id_select),Edge.target.in_(page_id_select)))))
+        else: edges=[]
+        return {'revision':p.revision,'offset':offset,'nodes':[asdict(n) for n in nodes],'edges':[asdict(e) for e in edges],'next_offset':offset+len(nodes) if len(nodes)==min(max(limit,1),500) else None}
 
 @router.post('/api/projects/{ident}/protocol/validate')
 def validate_protocol(ident:str,body:dict=Body(...)):
@@ -294,7 +315,8 @@ def edit_objective(ident:str,body:dict=Body(...)):
     metric=str(body.get('metric','')).strip()
     if body.get('direction','min') not in ('min','max'):error('INVALID_OBJECTIVE','Choose min or max',422)
     with Session.begin() as s:
-        p=get(s,Project,ident)
+        from services.worker.scheduler import _lock_project
+        p=_lock_project(s,ident)
         p.config={**p.config,'objective':({'metric':metric,'direction':body.get('direction','min'),'comparison_fields':body.get('comparison_fields',['dataset','protocol_version'])} if metric else {})}
         p.revision+=1;emit(s,ident,'project_changed',{'revision':p.revision})
         return p.config['objective']

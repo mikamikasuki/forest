@@ -109,6 +109,20 @@ def validate_graph_evolution(session, project, graph):
             project.config={**project.config,'controller':control}
 
 
+def _evaluation_scope(definition):
+    dataset = definition.get('dataset')
+    split = definition.get('split')
+    if not all(isinstance(value, str) and value.strip() for value in (dataset, split)):
+        return None
+    version = definition.get('dataset_version')
+    version = str(version).strip().casefold() if isinstance(version, str) or type(version) is int else ''
+    return dataset.strip().casefold(), split.strip().casefold(), version or None
+
+
+def _scopes_overlap(left, right):
+    return left[:2] == right[:2] and (left[2] is None or right[2] is None or left[2] == right[2])
+
+
 def revise_protocol(session, project, body):
     protocol_id=body.get('protocol_id') or uid()
     previous=session.scalar(select(EvaluationProtocolVersion).where(
@@ -121,18 +135,19 @@ def revise_protocol(session, project, body):
     feedback=body.get('feedback_run_ids') or []
     _refs(session,project,feedback,[])
     feedback=list(dict.fromkeys(feedback))
-    # Prior feedback is never erased by a later empty field or revision.
-    feedback=list(dict.fromkeys([*(previous.feedback_run_ids if previous else []),*feedback]))
-    # Giving reused evaluation data a new protocol ID does not make it unseen.
-    # A distinct declared data/version/split can still be a fresh confirmation.
-    scope_keys=('dataset','dataset_version','split')
-    scope={key:definition[key] for key in scope_keys if key in definition}
-    if 'dataset' in scope and 'split' in scope:
+    scope = _evaluation_scope(definition)
+    if previous:
+        previous_scope = _evaluation_scope(previous.definition)
+        # An incomplete declaration cannot establish that the data changed.
+        if scope is None or previous_scope is None or _scopes_overlap(scope, previous_scope):
+            feedback = list(dict.fromkeys([*previous.feedback_run_ids, *feedback]))
+    if scope is not None:
+        # A new protocol ID or a return to an earlier scope cannot erase known feedback.
         for prior in session.scalars(select(EvaluationProtocolVersion).where(
-                EvaluationProtocolVersion.project_id==project.id)):
-            prior_scope={key:prior.definition[key] for key in scope_keys if key in prior.definition}
-            if prior_scope==scope:
-                feedback=list(dict.fromkeys([*feedback,*prior.feedback_run_ids]))
+                EvaluationProtocolVersion.project_id == project.id)):
+            prior_scope = _evaluation_scope(prior.definition)
+            if prior_scope is not None and _scopes_overlap(scope, prior_scope):
+                feedback = list(dict.fromkeys([*feedback, *prior.feedback_run_ids]))
     classification='adaptive' if feedback else body.get('classification','exploratory')
     if classification not in ('adaptive','exploratory','independent_confirmation'):
         error('INVALID_CLASSIFICATION','Use adaptive, exploratory or independent_confirmation',422)
