@@ -331,7 +331,7 @@ class BranchWorkspace:
                 return root
         return None
 
-    def _merge_entries(self, branch):
+    def _merge_references(self, branch):
         entries = {}
         for reference in branch.get("input_mapping", []):
             if not isinstance(reference, dict) or not reference.get("path"):
@@ -342,7 +342,11 @@ class BranchWorkspace:
             entries[Path(destination).as_posix()] = {
                 **reference, "branch_id": reference.get("branch_id") or branch["id"],
             }
+        return entries
+
+    def _merge_entries(self, branch, references):
         # A local file at the destination shadows the inherited reference.
+        entries = dict(references)
         entries.update(_files(self.resolver.branch_path(branch["id"])))
         return entries
 
@@ -368,20 +372,28 @@ class BranchWorkspace:
 
     def compare(self, left, right):
         left, right = self._branch(left), self._branch(right)
-        lf, rf = self._merge_entries(left), self._merge_entries(right)
+        left_refs, right_refs = self._merge_references(left), self._merge_references(right)
+        lf = self._merge_entries(left, left_refs)
+        rf = self._merge_entries(right, right_refs)
         base = self._base(left, right)
+        siblings = left.get("parent_branch_id") and left["parent_branch_id"] == right.get("parent_branch_id")
         bf = _files(base) if base else {}
         rows = []
         for rel in sorted(set(lf) | set(rf) | set(bf)):
             l, r, b = lf.get(rel), rf.get(rel), bf.get(rel)
+            # Sibling forks store shared reference bindings, not copies of their bytes.
+            # If exactly one local file shadows the shared binding, the other side
+            # still inherits the common entry. Never compare against mutable source bytes.
+            reference = left_refs.get(rel)
+            shared_reference = base and siblings and b is None and reference is not None and reference == right_refs.get(rel)
             if self._same_entry(l, r, left["id"], right["id"]):
                 # A reference and a local file that resolve to the same file
                 # are one entry; keep the reference so the merge preserves it.
                 choice = "right" if isinstance(r, dict) and not isinstance(l, dict) else "left"
                 status = "identical"
-            elif base and _same(l, b):
+            elif base and (_same(l, b) or (shared_reference and l == reference and isinstance(r, Path))):
                 status, choice = "right_changed", "right"
-            elif base and _same(r, b):
+            elif base and (_same(r, b) or (shared_reference and r == reference and isinstance(l, Path))):
                 status, choice = "left_changed", "left"
             else:
                 status, choice = "conflict", None
