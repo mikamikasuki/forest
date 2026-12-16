@@ -460,7 +460,8 @@ def delete_file(ident:str,path:str):
             else:
                 revision.revision+=1
                 revision.origin=DELETED_FILE_REVISION_ORIGIN
-        touch_dependents(s,ident,relative)
+        for removed_path in sorted(removed_paths | {relative}):
+            touch_dependents(s,ident,removed_path)
         managed_change(s,ident,relative,'owner_editor')
     return {'deleted':path}
 @router.post('/api/projects/{ident}/file/rename')
