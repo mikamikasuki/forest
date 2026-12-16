@@ -351,6 +351,39 @@ def test_wait_http_timeout_reports_observation_timeout(monkeypatch, capsys):
     assert len(scenario.calls) == 1
 
 
+@pytest.mark.parametrize("timeout_during_request", [False, True])
+@pytest.mark.parametrize(
+    ("first_status", "outcome", "exit_code"),
+    [("failed", "needs_attention", 5), ("completed", "wait_timeout", 6)],
+)
+def test_multi_wait_keeps_observed_state_at_deadline(
+    monkeypatch, timeout_during_request, first_status, outcome, exit_code,
+):
+    clock = iter([0.0, 0.1, 0.2, 0.5] if timeout_during_request else [0.0, 0.1, 0.5])
+    monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(cli.time, "sleep", lambda _: pytest.fail("Deadline must stop polling"))
+
+    def status(call):
+        assert call["method"] == "GET"
+        run_id = call["path"].rsplit("/", 1)[-1]
+        if len(scenario.calls) == 1:
+            return {"id": run_id, "status": first_status}
+        assert timeout_during_request and len(scenario.calls) == 2
+        raise httpx.ReadTimeout("Observation deadline reached")
+
+    scenario = HTTPScenario(status)
+    with scenario.factory("http://localhost:8000") as client:
+        result, actual_exit = cli.wait_runs(client, ["r1", "r2"], timeout=.5)
+    assert actual_exit == exit_code
+    first_id = scenario.calls[0]["path"].rsplit("/", 1)[-1]
+    assert result == {
+        "outcome": outcome,
+        "runs": [{"id": first_id, "status": first_status}],
+        "pending_run_ids": sorted({"r1", "r2"} - {first_id}),
+    }
+    assert len(scenario.calls) == (2 if timeout_during_request else 1)
+
+
 @pytest.mark.parametrize("status", ["paused", "waiting_input", "budget_exhausted", "interrupted", "failed", "cancelled", "lost"])
 def test_wait_returns_needs_attention_without_controlling_stopped_run(status, capsys):
     scenario = HTTPScenario(lambda call: {"id": "r1", "status": status}
