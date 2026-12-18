@@ -19,6 +19,58 @@ def test_long_request_history_is_aggregated_without_loading_models(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_retired_provider_rejects_new_requests_but_settles_existing_ones(tmp_path):
+    env = {**os.environ, 'FOREST_DATABASE_URL': 'sqlite:///' + str(tmp_path / 'retired.db'),
+           'FOREST_DATA_DIR': str(tmp_path / 'data'), 'PYTHONPATH': str(ROOT)}
+    result = subprocess.run([sys.executable, __file__, 'retired'], cwd=ROOT, env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def check_retired_provider():
+    import pytest
+    from services.api.db import ModelRequest, Project, Provider, Session, TaskRun, asdict, migrate, uid
+    from research.agents.budget import BudgetExceeded, make_request_guard, usage_summary
+
+    migrate()
+    pricing = {'input_per_million': 1, 'output_per_million': 1}
+    with Session.begin() as session:
+        project = Project(name='Retirement accounting test', budget={'allow_paid': True, 'cost_usd': 1})
+        provider = Provider(name='Provider to retire', kind='openai', base_url='https://example.invalid/v1',
+                            model='test-model', status='connected', allow_paid=True,
+                            config={'budget_usd': 1, 'pricing': pricing})
+        session.add_all([project, provider])
+        session.flush()
+        run = TaskRun(project_id=project.id, request_id=uid(), kind='agent', status='running')
+        session.add(run)
+        session.flush()
+        snapshot = {**asdict(provider, True), '_usage_context': {'project_id': project.id, 'run_id': run.id}}
+
+    guard = make_request_guard(snapshot)
+    before = {'phase': 'before', 'model': snapshot['model'], 'pricing': pricing,
+              'max_output_tokens': 1, 'input_bytes': 0}
+    delivered = guard(before)
+    failed = guard(before)
+
+    # The retirement endpoint marks this row retired, while the running task
+    # still holds the active provider snapshot and its existing reservations.
+    with Session.begin() as session:
+        session.get(Provider, snapshot['id']).status = 'retired'
+
+    with pytest.raises(BudgetExceeded, match='retired'):
+        guard(before)
+    assert usage_summary(snapshot['id'])['request_count'] == 2
+
+    guard({'phase': 'after', 'reservation': delivered,
+           'usage': {'input_tokens': 2, 'output_tokens': 1}})
+    guard({'phase': 'error', 'reservation': failed, 'ambiguous': False})
+    with Session() as session:
+        assert session.get(ModelRequest, delivered).status == 'settled'
+        assert session.get(ModelRequest, delivered).estimated_microusd == 3
+        assert session.get(ModelRequest, failed).status == 'rejected'
+    assert usage_summary(snapshot['id'])['reserved_usd'] == 0
+
+
 def check_long_request_history():
     import pytest
     from sqlalchemy import event
@@ -80,6 +132,9 @@ def check_long_request_history():
 
 
 if __name__=='__main__':
+    if sys.argv[1] == 'retired':
+        check_retired_provider()
+        sys.exit(0)
     if sys.argv[1] == 'history':
         check_long_request_history()
         sys.exit(0)
