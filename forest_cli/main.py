@@ -324,25 +324,28 @@ def wait_runs(client, ids, *, interval=1.0, timeout=None):
     states = {}
     pending = set(ids)
     while pending:
+        deadline_reached = False
         for rid in list(pending):
             remaining = timeout - (time.monotonic() - started) if timeout is not None else None
             if remaining is not None and remaining <= 0:
-                return {"runs": list(states.values()), "pending_run_ids": sorted(pending), "outcome": "wait_timeout"}, 6
+                deadline_reached = True
+                break
             try:
                 options = {"timeout": remaining} if remaining is not None else {}
                 run = client.request("GET", f"/api/runs/{identifier(rid)}", **options)
             except CliError as exc:
                 if timeout is not None and exc.code == "CONNECTION_ERROR" and time.monotonic() - started >= timeout:
-                    return {"runs": list(states.values()), "pending_run_ids": sorted(pending), "outcome": "wait_timeout"}, 6
+                    deadline_reached = True
+                    break
                 raise
             states[rid] = run
             status = run.get("status")
             if status in SUCCESS or status in STOPPED: pending.remove(rid)
-        # Avoid waiting forever for queued descendants of a failed ancestor.
+        # An observed failure is conclusive even if polling another run reached the deadline.
         if any(r.get("status") in STOPPED for r in states.values()):
             return {"runs": list(states.values()), "pending_run_ids": sorted(pending), "outcome": "needs_attention"}, 5
         if not pending: return {"runs": list(states.values()), "outcome": "completed"}, 0
-        if timeout is not None and time.monotonic() - started >= timeout:
+        if deadline_reached or (timeout is not None and time.monotonic() - started >= timeout):
             return {"runs": list(states.values()), "pending_run_ids": sorted(pending), "outcome": "wait_timeout"}, 6
         remaining = timeout - (time.monotonic() - started) if timeout is not None else interval
         time.sleep(max(0, min(interval, remaining)))
