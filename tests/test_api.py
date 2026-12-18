@@ -3339,6 +3339,26 @@ def case_cleanup_invalidates_deleted_graph_results(client, app):
     assert after[consumer["id"]]["outputs"] == before[consumer["id"]]["outputs"]
 
 
+def case_library_pdf_rename_invalidates_passages(client, app):
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}"
+    for name, text in [("source.pdf", "OLD MEASUREMENT 7"), ("corrected.pdf", "NEW MEASUREMENT 99")]:
+        ok(client.post(endpoint + "/upload", params={"directory": "library"},
+                       files={"file": (name, pdf_bytes(text))}))
+    source = ok(client.post("/api/library/import", json={"project_id": project["id"],
+                    "paper": {"title": "Rename", "pdf_path": "library/source.pdf"}}))
+    library = f"/api/library/{source['id']}"
+    ok(client.post(library + "/reindex"))
+    assert "OLD MEASUREMENT 7" in str(ok(client.get(library + "/passages")))
+    ok(client.post(endpoint + "/file/rename", json={"path": "library/source.pdf", "new_path": "library/archived.pdf"}))
+    assert ok(client.get(library + "/passages")) == []
+    ok(client.post(endpoint + "/file/rename", json={"path": "library/corrected.pdf", "new_path": "library/source.pdf"}))
+    assert ok(client.get(library + "/passages")) == []
+    ok(client.post(library + "/reindex"))
+    passages = str(ok(client.get(library + "/passages")))
+    assert "NEW MEASUREMENT 99" in passages and "OLD MEASUREMENT 7" not in passages
+
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 

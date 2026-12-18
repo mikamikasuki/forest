@@ -517,6 +517,8 @@ def rename_file(ident:str,body:dict=Body(...)):
             else:
                 source_revision.revision=source_generation+1
                 source_revision.origin=RENAMED_FILE_REVISION_ORIGIN
+            _invalidate_library_sources_for_file(s,ident,root/previous)
+            _invalidate_library_sources_for_file(s,ident,root/new_path)
             touch_dependents(s,ident,previous)
         for previous in moved_revision_paths-moved_paths:
             revision=revisions_by_path[previous]
