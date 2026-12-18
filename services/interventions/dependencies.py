@@ -3,6 +3,8 @@
 Canonical legacy bindings remain supported. Prose mentioning an identifier is
 not a dependency, and an unrelated edit does not invalidate every manuscript.
 """
+import os
+
 from sqlalchemy import select
 from services.api.db import TaskRun, Node, Figure, PaperDocument, ResearchClaim, SourcePaper, Analysis, now
 
@@ -47,17 +49,27 @@ def record_bindings(data):
     return bindings
 
 
-def invalidate_dependents(session, project_id, origin):
+def invalidate_dependents(session, project_id, origin, *, removed_file_tree=None):
     # Callers serialize scientific record edits with the project writer lock.
     aliases={origin}
     aliases.update(session.scalars(select(TaskRun.id).where(TaskRun.project_id==project_id,TaskRun.node_id==origin)))
     records=[obj for cls in (Figure,PaperDocument,ResearchClaim,Analysis)
              for obj in session.scalars(select(cls).where(cls.project_id==project_id))]
+    def matches(binding):
+        source_id = binding['source_id']
+        if source_id in aliases:
+            return True
+        if removed_file_tree is None or binding['source_kind'] != 'file':
+            return False
+        # Match the directory even when cleanup is retrying after disk removal.
+        path = os.path.normpath(source_id)
+        return path == removed_file_tree or path.startswith(removed_file_tree + os.sep)
+
     impacts=[]; changed=set()
     while True:
         discovered=False
         for record in records:
-            bindings=[binding for binding in record_bindings(record.data) if binding['source_id'] in aliases]
+            bindings=[binding for binding in record_bindings(record.data) if matches(binding)]
             if not bindings or record.id in changed: continue
             changed.add(record.id);aliases.add(record.id);discovered=True
             recorded=[{**binding,'changed_origin':origin,'observed_at':now()} for binding in bindings]

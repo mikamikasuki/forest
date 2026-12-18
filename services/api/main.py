@@ -590,9 +590,11 @@ def cleanup(body:dict=Body(...)):
                         continue
                     from services.interventions.controls import close_unconsumed
                     # Keep the run and cached observations retryable until disk removal succeeds.
+                    removed_file_tree = None
                     if run.output_path:
-                        output=safe_path(project_dir(project_id),run.output_path)
-                        if output==project_dir(project_id).resolve():
+                        root = project_dir(project_id).resolve()
+                        output=safe_path(root,run.output_path)
+                        if output==root:
                             error('CLEANUP_FAILED','Refusing to remove the project directory',500)
                         try:
                             shutil.rmtree(output)
@@ -602,6 +604,7 @@ def cleanup(body:dict=Body(...)):
                                 error('CLEANUP_FAILED',f'Could not remove output for run {run.id}',500,retryable=True)
                         except OSError:
                             error('CLEANUP_FAILED',f'Could not remove output for run {run.id}',500,retryable=True)
+                        removed_file_tree = str(output.relative_to(root))
                     # Observation writers acquire this same project lock before updating scopes.
                     # Deleting their parent rows cascades to cached ObservedFile bytes.
                     from services.observation.models import ObservationScope
@@ -610,7 +613,7 @@ def cleanup(body:dict=Body(...)):
                         ObservationScope.kind.in_(('run_output','run_workspace','remote_workspace'))))
                     close_unconsumed(s,run)
                     removed_paths[run.id] = run.output_path.rstrip('/')
-                    touch_dependents(s,project_id,run.id); s.delete(run); removed+=1
+                    touch_dependents(s,project_id,run.id,removed_file_tree=removed_file_tree); s.delete(run); removed+=1
                 if removed_paths:
                     _invalidate_cleaned_run_results(s, project, removed_paths)
             if body.get('clear_edit_history'):
