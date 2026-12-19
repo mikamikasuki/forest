@@ -1,6 +1,7 @@
 """CLI contracts against HTTP responses, without importing the server runtime."""
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -52,6 +53,21 @@ class HTTPScenario:
 
 def unexpected(call):
     raise AssertionError(f"Unexpected API request: {call}")
+
+
+@pytest.mark.parametrize(("arguments", "field"), [
+    (["run", "show", "r1"], "title"),
+    (["run", "logs", "r1"], "text"),
+])
+def test_json_output_preserves_unicode_with_ascii_stdout(monkeypatch, arguments, field):
+    value = "Experiment: 測定"
+    scenario = HTTPScenario(lambda call: {field: value})
+    output = io.BytesIO()
+    with io.TextIOWrapper(output, encoding="ascii", write_through=True) as stdout:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", stdout)
+            assert scenario.execute(["--json", *arguments]) == 0
+        assert json.loads(output.getvalue()) == {field: value}
 
 
 def test_graph_request_replays_original_revision_after_lost_response(tmp_path):
