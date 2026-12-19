@@ -800,3 +800,16 @@ def test_compound_steps_keep_kernel_effects_and_leave_original_graph_unchanged(t
     assert original == saved
     with pytest.raises(ValueError, match='History operations'):
         service.apply_compound_step(command(service.graph, 'undo'))
+
+
+@pytest.mark.parametrize("mapping,resolved", [({}, False), ({"unrelated": "other"}, False), ({"a": "other"}, True)])
+def test_reparent_explicit_confirmation_clears_prior_review(tmp_path, mapping, resolved):
+    g = graph()
+    get(g, "b")["inputs"] = [{"node_id": "a"}]
+    moved = apply(g, tmp_path, "reparent_subtree", ["b"], parent_id="other")
+    fixed = apply(moved["graph"], tmp_path, "reparent_subtree", ["b"],
+                  parent_id="other", input_map=mapping)
+    ref = get(fixed["graph"], "b")["inputs"][0]
+    assert bool(ref.get("needs_rebinding")) is not resolved
+    assert bool(fixed["impact"]["input_bindings_required"]) is not resolved
+    assert ref["node_id"] == ("other" if resolved else "a")

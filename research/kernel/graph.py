@@ -615,6 +615,7 @@ class GraphCommandService:
                             if "branch_id" in ref:
                                 ref["branch_id"] = replacement["branch_id"]
                             ref.pop("missing", None)
+                            ref.pop("needs_rebinding", None)
                         else:
                             ref["needs_rebinding"] = True
                             missing.append({"node_id": nid, "reference": deepcopy(ref), "suggested_node_id": parent["id"]})
