@@ -409,6 +409,24 @@ def test_wait_returns_needs_attention_without_controlling_stopped_run(status, ca
     assert [call["method"] for call in scenario.calls] == ["GET"]
 
 
+@pytest.mark.parametrize(("name", "contents"), [
+    ("project.toml", "[experiment]\nstart = 2026-12-19\n"),
+    ("project.toml", "[experiment]\nthreshold = inf\n"),
+    ("project.json", '{"experiment": {"threshold": NaN}}'),
+])
+def test_project_config_rejects_values_the_api_cannot_encode(tmp_path, name, contents):
+    configuration = tmp_path / name
+    configuration.write_text(contents, encoding="utf-8")
+    scenario = HTTPScenario(unexpected)
+
+    with pytest.raises(CliError) as failure:
+        scenario.execute(["project", "create", "--name", "Measurements", "--config-file", str(configuration)])
+
+    assert failure.value.code == "INVALID_INPUT"
+    assert failure.value.exit_code == 2
+    assert scenario.calls == []
+
+
 def test_toml_project_config_is_transmitted_as_object(tmp_path):
     configuration = tmp_path / "project.toml"
     configuration.write_text('[publication_profile]\nid = "operational"\n')
