@@ -472,7 +472,7 @@ def _logs(client, args):
         if args.json_output:
             # Following emits one JSON object per line, rather than one invalid
             # document containing repeated pretty-printed JSON objects.
-            print(json.dumps(redact(value), ensure_ascii=False, separators=(",", ":")), flush=True)
+            print(json.dumps(redact(value), separators=(",", ":")), flush=True)
         else:
             print(value.get("text", ""), end="", flush=True)
         if not args.follow: return 0
@@ -564,7 +564,7 @@ def execute(args, *, client_factory=ForestClient):
             while True:
                 value = project_status(client, pid)
                 if args.json_output and (args.command == "watch" or args.watch):
-                    print(json.dumps(redact(value), ensure_ascii=False, separators=(",", ":")), flush=True)
+                    print(json.dumps(redact(value), separators=(",", ":")), flush=True)
                 else: emit_status(value, json_output=args.json_output)
                 if args.command == "status" and not args.watch: return 0
                 time.sleep(args.interval)

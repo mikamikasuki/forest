@@ -64,7 +64,7 @@ def _table(rows: list[dict[str, Any]]) -> None:
 def emit(value: Any, *, json_output: bool = False) -> None:
     value = redact(value)
     if json_output:
-        print(json.dumps(value, ensure_ascii=False, sort_keys=True))
+        print(json.dumps(value, sort_keys=True))
     elif isinstance(value, list):
         if value and all(isinstance(row, dict) and row for row in value):
             _table(value)
@@ -86,7 +86,7 @@ def emit(value: Any, *, json_output: bool = False) -> None:
 
 def report_error(error: CliError, *, json_output: bool = False) -> None:
     if json_output:
-        print(json.dumps({"error": redact(error.to_dict())}, ensure_ascii=False, sort_keys=True), file=sys.stderr)
+        print(json.dumps({"error": redact(error.to_dict())}, sort_keys=True), file=sys.stderr)
     else:
         print(error.code + ": " + error.message, file=sys.stderr)
         if error.suggestion:
