@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=positive, default=1.0)
     p = _command(group, "wait", "Wait for a run; return 5 when work needs attention", wait=True)
     p.add_argument("id")
-    p.add_argument("--timeout", dest="wait_timeout", type=positive, help="Maximum local wait in seconds")
+    p.add_argument("--timeout", dest="wait_timeout", type=positive, help="Status observation window in seconds")
     p.add_argument("--interval", type=positive, default=1.0)
 
     p = _command(commands, "research", "Control the project's research controller")
@@ -338,6 +338,9 @@ def wait_runs(client, ids, *, interval=1.0, timeout=None):
                     deadline_reached = True
                     break
                 raise
+            if timeout is not None and time.monotonic() - started >= timeout:
+                deadline_reached = True
+                break
             states[rid] = run
             status = run.get("status")
             if status in SUCCESS or status in STOPPED: pending.remove(rid)
