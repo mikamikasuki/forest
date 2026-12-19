@@ -263,6 +263,14 @@ def read_object(path) -> dict:
         raise CliError(f"Invalid JSON/TOML object file: {path}", code="INVALID_INPUT", exit_code=2) from exc
     if not isinstance(result, dict):
         raise CliError(f"Expected an object in {path}", code="INVALID_INPUT", exit_code=2)
+    try:
+        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise CliError(
+            f"Input file contains values that cannot be sent as UTF-8 JSON: {path}. "
+            "Quote TOML dates and times and use finite numbers.",
+            code="INVALID_INPUT", exit_code=2,
+        ) from exc
     return result
 
 
