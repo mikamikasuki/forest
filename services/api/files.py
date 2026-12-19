@@ -135,8 +135,8 @@ def _restore_file_publication(path, backup, existed):
     if existed: backup.replace(path)
     else: path.unlink(missing_ok=True)
 
-def _invalidate_library_sources_for_file(s, project_id, path):
-    """Invalidate extracted library text when its backing PDF is replaced."""
+def _invalidate_library_sources_for_file(s, project_id, path, *, include_descendants=False):
+    """Invalidate extracted text when a backing PDF changes or disappears."""
     root=project_dir(project_id).resolve()
     published=path.resolve()
 
@@ -148,7 +148,8 @@ def _invalidate_library_sources_for_file(s, project_id, path):
             candidate=candidate.resolve()
         except (OSError,RuntimeError,ValueError):
             return False
-        return candidate.is_relative_to(root) and candidate==published
+        if not candidate.is_relative_to(root): return False
+        return candidate==published or (include_descendants and candidate.is_relative_to(published))
 
     for source in s.scalars(select(SourcePaper).where(SourcePaper.project_id==project_id)):
         data=source.data if isinstance(source.data,dict) else {}
@@ -436,11 +437,13 @@ def delete_file(ident:str,path:str):
         # On POSIX a backslash is a valid filename character, so translating it
         # to '/' aliases a filename with a distinct nested path.
         relative=str(p.relative_to(root.resolve()))
-        if p.is_dir():
+        is_directory=p.is_dir()
+        if is_directory:
             removed_paths={str(item.relative_to(root.resolve())) for item in p.rglob('*') if item.is_file()}
         else:
             removed_paths={relative}
-        if p.is_dir(): shutil.rmtree(p)
+        _invalidate_library_sources_for_file(s,ident,p,include_descendants=is_directory)
+        if is_directory: shutil.rmtree(p)
         else: p.unlink()
         prefix=relative.rstrip(os.sep)+os.sep
         revisions={rev.path:rev for rev in s.scalars(

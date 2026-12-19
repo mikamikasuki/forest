@@ -3359,6 +3359,37 @@ def case_library_pdf_rename_invalidates_passages(client, app):
     assert "NEW MEASUREMENT 99" in passages and "OLD MEASUREMENT 7" not in passages
 
 
+def case_library_pdf_delete_invalidates_passages(client, app):
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}"
+    sources = {}
+    for folder in ("library/direct", "library/nested", "library/nested-sibling"):
+        ok(client.post(endpoint + "/upload", params={"directory": folder},
+                       files={"file": ("source.pdf", pdf_bytes("SYNTHETIC PDF TEXT"))}))
+        source = ok(client.post("/api/library/import", json={"project_id": project["id"],
+                    "paper": {"title": folder, "pdf_path": f"{folder}/source.pdf"}}))
+        sources[folder] = source["id"]
+        library = f"/api/library/{source['id']}"
+        ok(client.post(library + "/reindex"))
+        assert "SYNTHETIC PDF TEXT" in str(ok(client.get(library + "/passages")))
+
+    for target in ("library/direct/source.pdf", "library/nested"):
+        ok(client.delete(endpoint + "/file", params={"path": target}))
+
+    for folder in ("library/direct", "library/nested"):
+        assert client.get(endpoint + "/download", params={"path": f"{folder}/source.pdf"}).status_code == 404
+        assert ok(client.get(f"/api/library/{sources[folder]}/passages")) == []
+
+    comparison = ok(client.post("/api/library/compare", json={"ids": list(sources.values())}))
+    assert {paper["title"]: paper["reading_scope"] for paper in comparison["papers"]} == {
+        "library/direct": "metadata/abstract",
+        "library/nested": "metadata/abstract",
+        "library/nested-sibling": "fulltext",
+    }
+    sibling = sources["library/nested-sibling"]
+    assert "SYNTHETIC PDF TEXT" in str(ok(client.get(f"/api/library/{sibling}/passages")))
+
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 
