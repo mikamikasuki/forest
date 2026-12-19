@@ -342,8 +342,27 @@ def test_wait_timeout_does_not_cancel_backend_work(monkeypatch, capsys):
     assert scenario.calls[0]["timeout"]["read"] == pytest.approx(.4)
 
 
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_wait_ignores_terminal_status_received_after_deadline(monkeypatch, capsys, status):
+    now = 0.0
+    monkeypatch.setattr(cli.time, "monotonic", lambda: now)
+
+    def late_response(call):
+        nonlocal now
+        assert call["method"] == "GET"
+        now = 0.6
+        return {"id": "r1", "status": status}
+
+    scenario = HTTPScenario(late_response)
+    assert scenario.execute(["--json", "run", "wait", "r1", "--timeout", ".5"]) == 6
+    assert json.loads(capsys.readouterr().out) == {
+        "outcome": "wait_timeout", "pending_run_ids": ["r1"], "runs": [],
+    }
+    assert len(scenario.calls) == 1
+
+
 def test_wait_checks_deadline_before_querying_next_run(monkeypatch):
-    clock = iter([0.0, 0.1, 1.0])
+    clock = iter([0.0, 0.1, 0.2, 1.0])
     monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock))
     scenario = HTTPScenario(lambda call: {"id": call["path"].rsplit("/", 1)[-1], "status": "running"})
     with scenario.factory("http://localhost:8000") as client:
@@ -367,15 +386,15 @@ def test_wait_http_timeout_reports_observation_timeout(monkeypatch, capsys):
     assert len(scenario.calls) == 1
 
 
-@pytest.mark.parametrize("timeout_during_request", [False, True])
+@pytest.mark.parametrize("deadline", ["before_request", "read_timeout", "late_response"])
 @pytest.mark.parametrize(
     ("first_status", "outcome", "exit_code"),
     [("failed", "needs_attention", 5), ("completed", "wait_timeout", 6)],
 )
 def test_multi_wait_keeps_observed_state_at_deadline(
-    monkeypatch, timeout_during_request, first_status, outcome, exit_code,
+    monkeypatch, deadline, first_status, outcome, exit_code,
 ):
-    clock = iter([0.0, 0.1, 0.2, 0.5] if timeout_during_request else [0.0, 0.1, 0.5])
+    clock = iter([0.0, 0.1, 0.2, 0.5] if deadline == "before_request" else [0.0, 0.1, 0.2, 0.3, 0.5])
     monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(cli.time, "sleep", lambda _: pytest.fail("Deadline must stop polling"))
 
@@ -384,7 +403,9 @@ def test_multi_wait_keeps_observed_state_at_deadline(
         run_id = call["path"].rsplit("/", 1)[-1]
         if len(scenario.calls) == 1:
             return {"id": run_id, "status": first_status}
-        assert timeout_during_request and len(scenario.calls) == 2
+        assert deadline != "before_request" and len(scenario.calls) == 2
+        if deadline == "late_response":
+            return {"id": run_id, "status": "completed"}
         raise httpx.ReadTimeout("Observation deadline reached")
 
     scenario = HTTPScenario(status)
@@ -397,7 +418,7 @@ def test_multi_wait_keeps_observed_state_at_deadline(
         "runs": [{"id": first_id, "status": first_status}],
         "pending_run_ids": sorted({"r1", "r2"} - {first_id}),
     }
-    assert len(scenario.calls) == (2 if timeout_during_request else 1)
+    assert len(scenario.calls) == (1 if deadline == "before_request" else 2)
 
 
 @pytest.mark.parametrize("status", ["paused", "waiting_input", "budget_exhausted", "interrupted", "failed", "cancelled", "lost"])
