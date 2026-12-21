@@ -193,3 +193,27 @@ def test_destination_collisions_are_rejected_before_project_creation(api, collis
     assert rejected.json()['detail']['code'] == 'INVALID_ARCHIVE'
     assert _project_ids() == before_ids
     assert {path.name for path in projects_root.iterdir() if path.is_dir()} == before_dirs
+
+
+def test_export_refuses_zip_over_import_size_limit_and_keeps_smaller_selection(api, monkeypatch):
+    import random
+    from services.api.config import settings
+
+    monkeypatch.setattr(settings, 'max_upload_mb', 1)
+    project = api.post('/api/projects', json={'name': 'Project backup size limit'}).json()
+    base = f"/api/projects/{project['id']}"
+    rng = random.Random(619)
+    for name in ('first.bin', 'second.bin'):
+        # Each upload fits; their incompressible contents together do not.
+        response = api.post(f'{base}/upload', files={'file': (name, rng.randbytes(600_000))})
+        assert response.status_code == 200, response.text
+
+    rejected = api.post(f'{base}/export', json={})
+    assert rejected.status_code == 413
+    assert rejected.json()['detail']['code'] == 'EXPORT_ARCHIVE_TOO_LARGE'
+    assert 'content-disposition' not in rejected.headers
+
+    selected = api.post(f'{base}/export', json={'paths': ['uploads/first.bin']})
+    assert selected.status_code == 200, selected.text
+    restored = api.post('/api/projects/import', files={'file': ('selected.zip', selected.content)})
+    assert restored.status_code == 200, restored.text
