@@ -36,7 +36,7 @@ def redact(value: Any) -> Any:
 
 def _marker(preferred: str, fallback: str) -> str:
     try:
-        preferred.encode(sys.stdout.encoding or "utf-8")
+        preferred.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
     except UnicodeEncodeError:
         return fallback
     return preferred
