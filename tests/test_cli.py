@@ -507,3 +507,24 @@ raise SystemExit(main(sys.argv[1:]))
                             env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "FOREST" in result.stdout or "usage: forest" in result.stdout
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "utf-8"])
+@pytest.mark.parametrize("value", [{"error": None}, [{"id": "demo", "name": "a" * 80}, {"id": "other"}]])
+def test_human_generated_markers_respect_stdout_encoding(monkeypatch, encoding, value):
+    from forest_cli.output import emit
+
+    output = io.BytesIO()
+    with io.TextIOWrapper(output, encoding=encoding, write_through=True) as stdout:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", stdout)
+            emit(value)
+        text = output.getvalue().decode(encoding)
+    if isinstance(value, dict):
+        assert text == "error: " + ("—" if encoding == "utf-8" else "-") + "\n"
+    else:
+        rows = text.splitlines()
+        assert len(rows) == 4
+        assert rows[2].endswith("…" if encoding == "utf-8" else "...")
+        assert len(rows[2]) <= len(rows[0])
+        assert rows[3].endswith("—" if encoding == "utf-8" else "-")
