@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=positive, default=1.0)
     p = _command(group, "wait", "Wait for a run; return 5 when work needs attention", wait=True)
     p.add_argument("id")
-    p.add_argument("--timeout", dest="wait_timeout", type=positive, help="Maximum local wait in seconds")
+    p.add_argument("--timeout", dest="wait_timeout", type=positive, help="Status observation window in seconds")
     p.add_argument("--interval", type=positive, default=1.0)
 
     p = _command(commands, "research", "Control the project's research controller")
@@ -263,6 +263,14 @@ def read_object(path) -> dict:
         raise CliError(f"Invalid JSON/TOML object file: {path}", code="INVALID_INPUT", exit_code=2) from exc
     if not isinstance(result, dict):
         raise CliError(f"Expected an object in {path}", code="INVALID_INPUT", exit_code=2)
+    try:
+        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise CliError(
+            f"Input file contains values that cannot be sent as UTF-8 JSON: {path}. "
+            "Quote TOML dates and times and use finite numbers.",
+            code="INVALID_INPUT", exit_code=2,
+        ) from exc
     return result
 
 
@@ -324,25 +332,31 @@ def wait_runs(client, ids, *, interval=1.0, timeout=None):
     states = {}
     pending = set(ids)
     while pending:
+        deadline_reached = False
         for rid in list(pending):
             remaining = timeout - (time.monotonic() - started) if timeout is not None else None
             if remaining is not None and remaining <= 0:
-                return {"runs": list(states.values()), "pending_run_ids": sorted(pending), "outcome": "wait_timeout"}, 6
+                deadline_reached = True
+                break
             try:
                 options = {"timeout": remaining} if remaining is not None else {}
                 run = client.request("GET", f"/api/runs/{identifier(rid)}", **options)
             except CliError as exc:
                 if timeout is not None and exc.code == "CONNECTION_ERROR" and time.monotonic() - started >= timeout:
-                    return {"runs": list(states.values()), "pending_run_ids": sorted(pending), "outcome": "wait_timeout"}, 6
+                    deadline_reached = True
+                    break
                 raise
+            if timeout is not None and time.monotonic() - started >= timeout:
+                deadline_reached = True
+                break
             states[rid] = run
             status = run.get("status")
             if status in SUCCESS or status in STOPPED: pending.remove(rid)
-        # Avoid waiting forever for queued descendants of a failed ancestor.
+        # An observed failure is conclusive even if polling another run reached the deadline.
         if any(r.get("status") in STOPPED for r in states.values()):
             return {"runs": list(states.values()), "pending_run_ids": sorted(pending), "outcome": "needs_attention"}, 5
         if not pending: return {"runs": list(states.values()), "outcome": "completed"}, 0
-        if timeout is not None and time.monotonic() - started >= timeout:
+        if deadline_reached or (timeout is not None and time.monotonic() - started >= timeout):
             return {"runs": list(states.values()), "pending_run_ids": sorted(pending), "outcome": "wait_timeout"}, 6
         remaining = timeout - (time.monotonic() - started) if timeout is not None else interval
         time.sleep(max(0, min(interval, remaining)))
@@ -469,7 +483,7 @@ def _logs(client, args):
         if args.json_output:
             # Following emits one JSON object per line, rather than one invalid
             # document containing repeated pretty-printed JSON objects.
-            print(json.dumps(redact(value), ensure_ascii=False, separators=(",", ":")), flush=True)
+            print(json.dumps(redact(value), separators=(",", ":")), flush=True)
         else:
             print(value.get("text", ""), end="", flush=True)
         if not args.follow: return 0
@@ -561,7 +575,7 @@ def execute(args, *, client_factory=ForestClient):
             while True:
                 value = project_status(client, pid)
                 if args.json_output and (args.command == "watch" or args.watch):
-                    print(json.dumps(redact(value), ensure_ascii=False, separators=(",", ":")), flush=True)
+                    print(json.dumps(redact(value), separators=(",", ":")), flush=True)
                 else: emit_status(value, json_output=args.json_output)
                 if args.command == "status" and not args.watch: return 0
                 time.sleep(args.interval)

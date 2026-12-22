@@ -2,8 +2,11 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import time
+from contextlib import suppress
 from unittest.mock import patch
 
 import pytest
@@ -114,6 +117,64 @@ def test_remote_environment_handoff(tmp_path, case):
     result = subprocess.run([sys.executable, str(Path(__file__).resolve()), case, str(tmp_path)],
                             cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Remote supervision uses POSIX process groups')
+@pytest.mark.parametrize('receipt', ['matching', 'legacy', 'mismatched'])
+def test_remote_stop_after_supervisor_is_lost(tmp_path, receipt):
+    from runners.remote import RemoteRunner
+
+    class LocalTransport(RemoteRunner):
+        def command(self, argv, timeout=30):
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+            if result.returncode:
+                raise RuntimeError(result.stderr)
+            return result.stdout
+
+    runner = LocalTransport({'hostname': 'example.invalid', 'username': 'test'})
+    code = (
+        "import pathlib, subprocess, sys, time; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']); "
+        "pathlib.Path('child.pid').write_text(str(child.pid)); time.sleep(20)"
+    )
+    job = runner.start([sys.executable, '-c', code], str(tmp_path))
+    try:
+        deadline = time.monotonic() + 5
+        child_path = tmp_path / 'child.pid'
+        state_path = Path(job['folder']) / 'state.json'
+        while time.monotonic() < deadline:
+            state = json.loads(state_path.read_text())
+            child_text = child_path.read_text() if child_path.exists() else ''
+            if state.get('command_pid') and child_text:
+                break
+            time.sleep(.05)
+        else:
+            pytest.fail('The test command and its child did not start')
+        child = int(child_text)
+        assert os.getpgid(child) == job['pid']
+        if receipt == 'legacy':
+            state.pop('command_created', None)
+        elif receipt == 'mismatched':
+            state['command_created'] = 'Different process start time'
+        if receipt != 'matching':
+            state_path.write_text(json.dumps(state))
+        os.kill(job['pid'], signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while runner.status(job)['status'] != 'lost' and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert runner.status(job)['status'] == 'lost'
+
+        if receipt != 'matching':
+            with pytest.raises(RuntimeError, match='Remote process group stop remains unconfirmed'):
+                runner.stop(job)
+            assert os.getpgid(child) == job['pid']
+        else:
+            stopped = runner.stop(job)
+            assert stopped['status'] == 'cancelled'
+            assert stopped['stop_confirmed'] is True
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(job['pid'], signal.SIGKILL)
 
 
 @pytest.mark.parametrize('kind', ['command', 'experiment'])

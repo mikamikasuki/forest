@@ -287,6 +287,40 @@ def test_three_way_merge_preserves_independent_changes_and_reports_conflicts(tmp
     assert final["requires_revalidation"] is True
 
 
+def test_sibling_reference_forks_merge_a_one_sided_local_override(tmp_path):
+    relative = Path("data/train.csv")
+    origin = tmp_path / relative
+    origin.parent.mkdir()
+    origin.write_text("value\n1\n")
+    g = apply(graph(), tmp_path, "fork_branch", ["a"],
+              name="Left", copy_policy={"data": "reference"})["graph"]
+    left = g["branches"][-1]
+    g = apply(g, tmp_path, "fork_branch", ["a"],
+              name="Right", copy_policy={"data": "reference"})["graph"]
+    right = g["branches"][-1]
+    override = tmp_path / right["workspace"] / relative
+    override.parent.mkdir()
+    override.write_text("value\n2\n")
+
+    workspace = BranchWorkspace(tmp_path, g)
+    forward = workspace.compare(left["id"], right["id"])
+    reverse = workspace.compare(right["id"], left["id"])
+    assert forward["mode"] == reverse["mode"] == "three_way"
+    forward_row, = forward["files"]
+    reverse_row, = reverse["files"]
+    assert (forward_row["status"], forward_row["choice"]) == ("right_changed", "right")
+    assert (reverse_row["status"], reverse_row["choice"]) == ("left_changed", "left")
+    merged = workspace.merge(left["id"], right["id"])
+    assert (tmp_path / merged["workspace"] / relative).read_text() == "value\n2\n"
+    assert origin.read_text() == "value\n1\n"
+
+    second_override = tmp_path / left["workspace"] / relative
+    second_override.parent.mkdir()
+    second_override.write_text("value\n3\n")
+    row, = workspace.compare(left["id"], right["id"])["files"]
+    assert row["status"] == "conflict" and row["choice"] is None
+
+
 def test_merge_without_base_requires_choice_even_one_sided(tmp_path):
     g = graph()
     g["branches"].append({"id": "other_branch", "name": "Independent", "workspace": "branches/other", "config": {}})

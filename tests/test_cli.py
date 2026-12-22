@@ -1,6 +1,7 @@
 """CLI contracts against HTTP responses, without importing the server runtime."""
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -52,6 +53,21 @@ class HTTPScenario:
 
 def unexpected(call):
     raise AssertionError(f"Unexpected API request: {call}")
+
+
+@pytest.mark.parametrize(("arguments", "field"), [
+    (["run", "show", "r1"], "title"),
+    (["run", "logs", "r1"], "text"),
+])
+def test_json_output_preserves_unicode_with_ascii_stdout(monkeypatch, arguments, field):
+    value = "Experiment: 測定"
+    scenario = HTTPScenario(lambda call: {field: value})
+    output = io.BytesIO()
+    with io.TextIOWrapper(output, encoding="ascii", write_through=True) as stdout:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", stdout)
+            assert scenario.execute(["--json", *arguments]) == 0
+        assert json.loads(output.getvalue()) == {field: value}
 
 
 def test_graph_request_replays_original_revision_after_lost_response(tmp_path):
@@ -326,8 +342,27 @@ def test_wait_timeout_does_not_cancel_backend_work(monkeypatch, capsys):
     assert scenario.calls[0]["timeout"]["read"] == pytest.approx(.4)
 
 
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_wait_ignores_terminal_status_received_after_deadline(monkeypatch, capsys, status):
+    now = 0.0
+    monkeypatch.setattr(cli.time, "monotonic", lambda: now)
+
+    def late_response(call):
+        nonlocal now
+        assert call["method"] == "GET"
+        now = 0.6
+        return {"id": "r1", "status": status}
+
+    scenario = HTTPScenario(late_response)
+    assert scenario.execute(["--json", "run", "wait", "r1", "--timeout", ".5"]) == 6
+    assert json.loads(capsys.readouterr().out) == {
+        "outcome": "wait_timeout", "pending_run_ids": ["r1"], "runs": [],
+    }
+    assert len(scenario.calls) == 1
+
+
 def test_wait_checks_deadline_before_querying_next_run(monkeypatch):
-    clock = iter([0.0, 0.1, 1.0])
+    clock = iter([0.0, 0.1, 0.2, 1.0])
     monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock))
     scenario = HTTPScenario(lambda call: {"id": call["path"].rsplit("/", 1)[-1], "status": "running"})
     with scenario.factory("http://localhost:8000") as client:
@@ -351,6 +386,41 @@ def test_wait_http_timeout_reports_observation_timeout(monkeypatch, capsys):
     assert len(scenario.calls) == 1
 
 
+@pytest.mark.parametrize("deadline", ["before_request", "read_timeout", "late_response"])
+@pytest.mark.parametrize(
+    ("first_status", "outcome", "exit_code"),
+    [("failed", "needs_attention", 5), ("completed", "wait_timeout", 6)],
+)
+def test_multi_wait_keeps_observed_state_at_deadline(
+    monkeypatch, deadline, first_status, outcome, exit_code,
+):
+    clock = iter([0.0, 0.1, 0.2, 0.5] if deadline == "before_request" else [0.0, 0.1, 0.2, 0.3, 0.5])
+    monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(cli.time, "sleep", lambda _: pytest.fail("Deadline must stop polling"))
+
+    def status(call):
+        assert call["method"] == "GET"
+        run_id = call["path"].rsplit("/", 1)[-1]
+        if len(scenario.calls) == 1:
+            return {"id": run_id, "status": first_status}
+        assert deadline != "before_request" and len(scenario.calls) == 2
+        if deadline == "late_response":
+            return {"id": run_id, "status": "completed"}
+        raise httpx.ReadTimeout("Observation deadline reached")
+
+    scenario = HTTPScenario(status)
+    with scenario.factory("http://localhost:8000") as client:
+        result, actual_exit = cli.wait_runs(client, ["r1", "r2"], timeout=.5)
+    assert actual_exit == exit_code
+    first_id = scenario.calls[0]["path"].rsplit("/", 1)[-1]
+    assert result == {
+        "outcome": outcome,
+        "runs": [{"id": first_id, "status": first_status}],
+        "pending_run_ids": sorted({"r1", "r2"} - {first_id}),
+    }
+    assert len(scenario.calls) == (1 if deadline == "before_request" else 2)
+
+
 @pytest.mark.parametrize("status", ["paused", "waiting_input", "budget_exhausted", "interrupted", "failed", "cancelled", "lost"])
 def test_wait_returns_needs_attention_without_controlling_stopped_run(status, capsys):
     scenario = HTTPScenario(lambda call: {"id": "r1", "status": status}
@@ -358,6 +428,24 @@ def test_wait_returns_needs_attention_without_controlling_stopped_run(status, ca
     assert scenario.execute(["--json", "run", "wait", "r1"]) == 5
     assert json.loads(capsys.readouterr().out)["outcome"] == "needs_attention"
     assert [call["method"] for call in scenario.calls] == ["GET"]
+
+
+@pytest.mark.parametrize(("name", "contents"), [
+    ("project.toml", "[experiment]\nstart = 2026-12-19\n"),
+    ("project.toml", "[experiment]\nthreshold = inf\n"),
+    ("project.json", '{"experiment": {"threshold": NaN}}'),
+])
+def test_project_config_rejects_values_the_api_cannot_encode(tmp_path, name, contents):
+    configuration = tmp_path / name
+    configuration.write_text(contents, encoding="utf-8")
+    scenario = HTTPScenario(unexpected)
+
+    with pytest.raises(CliError) as failure:
+        scenario.execute(["project", "create", "--name", "Measurements", "--config-file", str(configuration)])
+
+    assert failure.value.code == "INVALID_INPUT"
+    assert failure.value.exit_code == 2
+    assert scenario.calls == []
 
 
 def test_toml_project_config_is_transmitted_as_object(tmp_path):

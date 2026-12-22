@@ -270,7 +270,7 @@ def make_project(s,name,goal='',description='',**kwargs):
     s.add(Branch(id=bid,project_id=p.id,name='Main',workspace=workspace,is_main=True))
     return p
 
-def touch_dependents(s,project_id,origin):
+def touch_dependents(s,project_id,origin, *, removed_file_tree=None):
     from services.interventions.dependencies import invalidate_dependents
-    impacts=invalidate_dependents(s,project_id,origin)
+    impacts=invalidate_dependents(s,project_id,origin,removed_file_tree=removed_file_tree)
     emit(s,project_id,'artifact_changed',{'source':origin,'dependencies':impacts})

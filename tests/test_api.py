@@ -3339,6 +3339,100 @@ def case_cleanup_invalidates_deleted_graph_results(client, app):
     assert after[consumer["id"]]["outputs"] == before[consumer["id"]]["outputs"]
 
 
+def case_library_pdf_rename_invalidates_passages(client, app):
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}"
+    for name, text in [("source.pdf", "OLD MEASUREMENT 7"), ("corrected.pdf", "NEW MEASUREMENT 99")]:
+        ok(client.post(endpoint + "/upload", params={"directory": "library"},
+                       files={"file": (name, pdf_bytes(text))}))
+    source = ok(client.post("/api/library/import", json={"project_id": project["id"],
+                    "paper": {"title": "Rename", "pdf_path": "library/source.pdf"}}))
+    library = f"/api/library/{source['id']}"
+    ok(client.post(library + "/reindex"))
+    assert "OLD MEASUREMENT 7" in str(ok(client.get(library + "/passages")))
+    ok(client.post(endpoint + "/file/rename", json={"path": "library/source.pdf", "new_path": "library/archived.pdf"}))
+    assert ok(client.get(library + "/passages")) == []
+    ok(client.post(endpoint + "/file/rename", json={"path": "library/corrected.pdf", "new_path": "library/source.pdf"}))
+    assert ok(client.get(library + "/passages")) == []
+    ok(client.post(library + "/reindex"))
+    passages = str(ok(client.get(library + "/passages")))
+    assert "NEW MEASUREMENT 99" in passages and "OLD MEASUREMENT 7" not in passages
+def case_cleanup_invalidates_file_bound_manuscripts(client, app):
+    from services.api.common import project_dir
+    from services.api.db import PaperDocument, Session, TaskRun
+
+    project_id = create(client)["id"]
+    with Session.begin() as session:
+        paths = {}
+        for output_present in (True, False):
+            run = TaskRun(project_id=project_id, kind="command", status="completed",
+                          request_id=str(uuid4()), finished_at="2000-01-01T00:00:00+00:00")
+            session.add(run)
+            session.flush()
+            run.output_path = f"runs/{run.id}"
+            artifact = f"{run.output_path}/workspace/metrics.csv"
+            paths[artifact] = True
+            if output_present:
+                paths[f"./{artifact}"] = True
+                source = project_dir(project_id) / artifact
+                source.parent.mkdir(parents=True)
+                source.write_text("metric,value\naccuracy,0.9\n")
+                sibling = f"{run.output_path}-retained/workspace/metrics.csv"
+                paths[sibling] = False
+                sibling_file = project_dir(project_id) / sibling
+                sibling_file.parent.mkdir(parents=True)
+                sibling_file.write_text("metric,value\naccuracy,0.8\n")
+        papers = {}
+        for path in paths:
+            paper = PaperDocument(project_id=project_id, title="Cleanup fixture", status="compiled",
+                                  data={"dependency_bindings": [{"source_kind": "file", "source_id": path,
+                                                      "target_path": "/sections/results"}]})
+            session.add(paper)
+            session.flush()
+            papers[path] = paper.id
+
+    assert ok(client.post("/api/settings/cleanup", json={"project_id": project_id, "days": 30})) == {"deleted_runs": 2}
+    for path, removed in paths.items():
+        paper = ok(client.get(f"/api/papers/{papers[path]}"))
+        assert (project_dir(project_id) / path).exists() is not removed
+        assert paper["status"] == ("needs_update" if removed else "compiled")
+        stale = paper["data"].get("stale_dependencies", [])
+        assert [(entry["source_id"], entry["target_path"]) for entry in stale] == (
+            [(path, "/sections/results")] if removed else []
+        )
+
+
+def case_library_pdf_delete_invalidates_passages(client, app):
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}"
+    sources = {}
+    for folder in ("library/direct", "library/nested", "library/nested-sibling"):
+        ok(client.post(endpoint + "/upload", params={"directory": folder},
+                       files={"file": ("source.pdf", pdf_bytes("SYNTHETIC PDF TEXT"))}))
+        source = ok(client.post("/api/library/import", json={"project_id": project["id"],
+                    "paper": {"title": folder, "pdf_path": f"{folder}/source.pdf"}}))
+        sources[folder] = source["id"]
+        library = f"/api/library/{source['id']}"
+        ok(client.post(library + "/reindex"))
+        assert "SYNTHETIC PDF TEXT" in str(ok(client.get(library + "/passages")))
+
+    for target in ("library/direct/source.pdf", "library/nested"):
+        ok(client.delete(endpoint + "/file", params={"path": target}))
+
+    for folder in ("library/direct", "library/nested"):
+        assert client.get(endpoint + "/download", params={"path": f"{folder}/source.pdf"}).status_code == 404
+        assert ok(client.get(f"/api/library/{sources[folder]}/passages")) == []
+
+    comparison = ok(client.post("/api/library/compare", json={"ids": list(sources.values())}))
+    assert {paper["title"]: paper["reading_scope"] for paper in comparison["papers"]} == {
+        "library/direct": "metadata/abstract",
+        "library/nested": "metadata/abstract",
+        "library/nested-sibling": "fulltext",
+    }
+    sibling = sources["library/nested-sibling"]
+    assert "SYNTHETIC PDF TEXT" in str(ok(client.get(f"/api/library/{sibling}/passages")))
+
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 

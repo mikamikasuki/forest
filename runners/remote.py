@@ -25,7 +25,8 @@ with (folder/'stdout.txt').open('ab',buffering=0) as stream:
                 state['status']='paused'; save()
             else:
                 process=subprocess.Popen(spec['argv'],cwd=spec['workdir'],env={**os.environ,**spec.get('env',{})},stdout=stream,stderr=subprocess.STDOUT)
-                state.update(command_pid=process.pid,status='running'); save(); break
+                command_created=subprocess.run(['ps','-p',str(process.pid),'-o','lstart='],capture_output=True,text=True).stdout.strip()
+                state.update(command_pid=process.pid,command_created=command_created,status='running'); save(); break
         time.sleep(.05)
     try:
         code=process.wait(timeout=spec.get('timeout'))
@@ -168,17 +169,26 @@ if not state.exists():
 else:
  s=json.loads(state.read_text())
  if s.get('task_id')!=TASK: raise ValueError('Remote task identity mismatch')
- actual=subprocess.run(['ps','-p',str(s['pid']),'-o','lstart='],capture_output=True,text=True).stdout.strip()
- if actual==s.get('process_created'):
+ def live_group():
+  rows=subprocess.run(['ps','-eo','pid=,pgid=,stat=,lstart='],capture_output=True,text=True,check=True).stdout.splitlines()
+  members={}
+  for line in rows:
+   fields=line.split(maxsplit=3)
+   if len(fields)==4 and fields[1]==str(s['pid']) and not fields[2].startswith('Z'):
+    members[int(fields[0])]=fields[3].strip()
+  return members
+ members=live_group()
+ def matches(pid,created):
+  return bool(created) and members.get(pid)==created
+ if matches(s['pid'],s.get('process_created')) or matches(s.get('command_pid'),s.get('command_created')):
   try:
    os.killpg(s['pid'],signal.SIGTERM); os.killpg(s['pid'],signal.SIGCONT)
   except ProcessLookupError: pass
   time.sleep(.2)
-  try: os.killpg(s['pid'],signal.SIGKILL)
-  except ProcessLookupError: pass
- def live_group():
-  rows=subprocess.run(['ps','-eo','pid=,pgid=,stat='],capture_output=True,text=True,check=True).stdout.splitlines()
-  return [line for line in rows if len(line.split())>=3 and line.split()[1]==str(s['pid']) and not line.split()[2].startswith('Z')]
+  # Recheck a member from the verified group before escalating.
+  if any(matches(pid,created) for pid,created in live_group().items()):
+   try: os.killpg(s['pid'],signal.SIGKILL)
+   except ProcessLookupError: pass
  for _ in range(60):
   if not live_group(): break
   time.sleep(.05)
