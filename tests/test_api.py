@@ -421,6 +421,40 @@ def case_library_search_validates_parameters_before_provider_call(client, app):
         assert detail["retryable"] is True
 
 
+def case_library_import_validates_project_id_before_side_effects(client, app):
+    from unittest.mock import patch
+
+    route = "/api/library/import"
+    project_id = create(client)["id"]
+    single = ok(client.post(route, json={"project_id": project_id, "paper": {"title": "Single paper"}}))
+    batch = ok(client.post(route, json={"project_id": project_id, "paper": [
+        {"title": "First batch paper"}, {"title": "Second batch paper"},
+    ]}))["records"]
+    saved = [single, *batch]
+    assert [paper["title"] for paper in saved] == ["Single paper", "First batch paper", "Second batch paper"]
+    assert all(paper["project_id"] == project_id for paper in saved)
+
+    with (
+        patch("services.api.resources.project_dir") as project_dir,
+        patch("services.api.resources.Session") as session,
+        patch("research.literature.sources.import_identifier") as import_identifier,
+    ):
+        cases = [{}]
+        cases.extend({"project_id": value} for value in (None, "", " \t\n", 7, True, [], {}))
+        for fields in cases:
+            response = client.post(route, json={"paper": {"title": "Rejected paper"}, **fields})
+            detail = ok(response, 422)["detail"]
+            assert detail["code"] == "INVALID_PROJECT_ID"
+            assert "project_id" in detail["message"]
+            assert detail["retryable"] is False
+        project_dir.assert_not_called()
+        session.assert_not_called()
+        import_identifier.assert_not_called()
+
+    current = ok(client.get("/api/library", params={"project_id": project_id}))
+    assert {paper["id"]: paper for paper in current} == {paper["id"]: paper for paper in saved}
+
+
 def case_library_citation_keys_match_project_export(client, app):
     from unittest.mock import patch
 
