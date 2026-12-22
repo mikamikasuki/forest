@@ -181,10 +181,16 @@ def float_barriers(source):
     """Keep each visual in its argumentative section and after its declaration."""
     source = source.replace('% FOREST_RESULTS_BOUNDARY\n\\clearpage\n\\twocolumn\n', '')
     source = source.replace('% FOREST_RESULTS_BOUNDARY\n\\clearpage\n', '')
-    if 'placeins' not in source:
-        source = source.replace('\\begin{document}', '\\usepackage{placeins}\n\\begin{document}', 1)
-    if not re.search(r'\\usepackage(?:\[[^]]*\])?\{[^}]*\bflafter\b', source):
-        source = source.replace('\\begin{document}', '\\usepackage{flafter}\n\\begin{document}', 1)
+    # Let LaTeX resolve already-loaded packages (including options and grouped
+    # imports). A name or example in a comment or in the paper is not a load.
+    packages = '% FOREST float packages\n\\usepackage{placeins}\n\\usepackage{flafter}\n'
+    for token in re.finditer(r'%[^\n]*|\\begin\{document\}|\\.', source):
+        if token[0] == r'\begin{document}':
+            preamble = source[:token.start()]
+            if packages not in preamble:
+                newline = '' if not preamble or preamble.endswith('\n') else '\n'
+                source = preamble + newline + packages + source[token.start():]
+            break
     # Generic article floats can share a page with their argument. LaTeX's
     # default 70% top / 50% float-page thresholds isolate medium-sized figures
     # on mostly empty pages. Official venue styles keep their own thresholds.
