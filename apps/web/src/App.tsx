@@ -1712,6 +1712,10 @@ function ProjectShare({ projectId }: { projectId: string }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [description, setDescription] = useState(false);
   const [share, setShare] = useState<Json | null>(null);
+  const sharesPath = `/projects/${projectId}/shares`;
+  const shares = useLoad<
+    { id: string; created_at: string; enabled: boolean }[]
+  >(open ? sharesPath : null, []);
   const [revoke, setRevoke] = useState("");
   return (
     <>
@@ -1760,14 +1764,15 @@ function ProjectShare({ projectId }: { projectId: string }) {
             className="primary"
             disabled={!selected.length}
             onClick={() =>
-              action(async () =>
+              action(async () => {
                 setShare(
                   await api(`/projects/${projectId}/share`, "POST", {
                     node_ids: selected,
                     description,
                   }),
-                ),
-              )
+                );
+                await shares.reload();
+              })
             }
           >
             {t("创建只读链接", "Create read-only link")}
@@ -1808,6 +1813,7 @@ function ProjectShare({ projectId }: { projectId: string }) {
                     async () => {
                       await api(`/shares/${share.token}`, "DELETE");
                       setShare(null);
+                      await shares.reload();
                     },
                     t("展示链接已撤销", "Share revoked"),
                   )
@@ -1817,6 +1823,41 @@ function ProjectShare({ projectId }: { projectId: string }) {
               </Button>
             </div>
           )}
+          <h3>{t("已有分享", "Existing shares")}</h3>
+          {shares.error && <p role="alert">{shares.error}</p>}
+          <ul className="share-node-list">
+            {shares.data.map((item) => (
+              <li key={item.id}>
+                <time dateTime={item.created_at}>
+                  {new Date(item.created_at).toLocaleString()}
+                </time>{" "}
+                <code>{item.id.slice(0, 8)}</code>{" "}
+                {item.enabled ? (
+                  <>
+                    <span>{t("有效", "Active")}</span>{" "}
+                    <Button
+                      onClick={() =>
+                        action(
+                          async () => {
+                            await api(`${sharesPath}/${item.id}`, "DELETE");
+                            setShare((current) =>
+                              current?.id === item.id ? null : current,
+                            );
+                            await shares.reload();
+                          },
+                          t("展示链接已撤销", "Share revoked"),
+                        )
+                      }
+                    >
+                      {t("撤销分享", "Revoke share")}
+                    </Button>
+                  </>
+                ) : (
+                  <span>{t("已撤销", "Revoked")}</span>
+                )}
+              </li>
+            ))}
+          </ul>
           <details>
             <summary>
               {t("撤销已有展示链接", "Revoke an existing share")}
@@ -1836,7 +1877,10 @@ function ProjectShare({ projectId }: { projectId: string }) {
                       `/shares/${revoke.trim().split("/").pop()}`,
                       "DELETE",
                     );
+                    if (share?.token === revoke.trim().split("/").pop())
+                      setShare(null);
                     setRevoke("");
+                    await shares.reload();
                   },
                   t("链接已撤销", "Share revoked"),
                 )
