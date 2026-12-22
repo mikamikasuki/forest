@@ -610,6 +610,13 @@ operation("post", "/api/hosts/{ident}/test", "Configuration", "Test an execution
     "Local success is {connected:true,platform}; remote success is the RemoteRunner test result. Persist connected or failed. No experiment is launched.", obj({"connected": B, "platform": S}), errors={404: "NOT_FOUND", 502: "HOST_CONNECTION_FAILED"})
 operation("post", "/api/projects/{ident}/share", "Sharing", "Create a selected read-only share",
     "Store the body as share selection and return id, relative /share/<token> URL and token. node_ids determines visible nodes; description opts into the project description. Default selection exposes no nodes.", ref("ShareCreated"), body="ShareRequest", errors={404: "NOT_FOUND"})
+operation("get", "/api/projects/{ident}/shares", "Sharing", "List project shares",
+    "Owner only. List active and revoked shares newest first without tokens, URLs or selection data.",
+    array(obj({"id": S, "created_at": S, "enabled": B}, ("id", "created_at", "enabled"))),
+    errors={401: "UNAUTHORIZED", 403: "ORIGIN_DENIED", 404: "NOT_FOUND"}, owner_only=True)
+operation("delete", "/api/projects/{ident}/shares/{share_id}", "Sharing", "Revoke a project share by ID",
+    "Owner only. Disable the project's share by its management ID. Repeating a revocation succeeds.",
+    obj({"revoked": B}, ("revoked",)), errors={401: "UNAUTHORIZED", 403: "ORIGIN_DENIED", 404: "NOT_FOUND"}, owner_only=True)
 operation("get", "/api/shares/{token}", "Sharing", "Read a selected share snapshot",
     "Public token URL. Return only selected node display/status fields and project name/optional description. It does not expose node instructions, files, graph edges, runs or credentials.", ref("ShareSnapshot"), errors={404: "NOT_FOUND"}, public=True)
 operation("delete", "/api/shares/{token}", "Sharing", "Revoke a share token",

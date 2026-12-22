@@ -813,6 +813,35 @@ def agent_edit(ident:str,body:dict=Body(...)):
 def share(ident:str,body:dict=Body(default={})):
     with Session.begin() as s:
         get(s,Project,ident); item=Share(project_id=ident,token=secrets.token_urlsafe(32),selection=body); s.add(item); s.flush(); return {'id':item.id,'url':'/share/'+item.token,'token':item.token}
+
+
+@app.get('/api/projects/{ident}/shares')
+def list_project_shares(ident: str, request: Request):
+    if not authorized(request):
+        error('UNAUTHORIZED', 'Owner authentication required', 401)
+    with Session() as s:
+        get(s, Project, ident)
+        rows = s.execute(
+            select(Share.id, Share.created_at, Share.enabled)
+            .where(Share.project_id == ident)
+            .order_by(Share.created_at.desc(), Share.id)
+        )
+        return [dict(row) for row in rows.mappings()]
+
+
+@app.delete('/api/projects/{ident}/shares/{share_id}')
+def revoke_project_share(ident: str, share_id: str, request: Request):
+    if not authorized(request):
+        error('UNAUTHORIZED', 'Owner authentication required', 401)
+    with Session.begin() as s:
+        get(s, Project, ident)
+        item = s.scalar(select(Share).where(Share.project_id == ident, Share.id == share_id))
+        if item is None:
+            error('NOT_FOUND', 'Share missing', 404)
+        item.enabled = False
+    return {'revoked': True}
+
+
 @app.delete('/api/shares/{token}')
 def revoke_share(token:str,request:Request):
     if not authorized(request): error('UNAUTHORIZED','Owner authentication required',401)
