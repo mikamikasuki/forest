@@ -236,6 +236,18 @@ def _write_manifest(path: Path, manifest: dict) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+def _read_manifest(path: Path) -> dict:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+        raise ValueError
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _checkout_identity(path: Path) -> list[int]:
+    info = path.stat(follow_symlinks=False)
+    return [info.st_dev, info.st_ino]
+
+
 def prepare_repository(spec: dict, workspace: Path, output: Path) -> dict:
     """Clone a new source or retain edits to an already pinned same-run source."""
     spec = normalize_repository(spec)
@@ -244,14 +256,23 @@ def prepare_repository(spec: dict, workspace: Path, output: Path) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     target = _target(workspace, spec["directory"])
     manifest_path = output / "repository.json"
+    pending_path = output / ".repository-pending.json"
     if manifest_path.is_symlink():
         raise RepositoryError("Repository source receipts must be regular files, not symlinks.", "REPOSITORY_SOURCE_MISMATCH")
     expected = {"url": spec["url"], "requested_ref": spec["ref"], "directory": spec["directory"], "transport": spec["transport"]}
     if target.exists():
+        # A completed receipt remains authoritative. A pending receipt only
+        # applies to the specific staged directory that was renamed into place.
+        recovering = not manifest_path.exists()
         try:
-            if manifest_path.stat().st_size > 8192:
-                raise ValueError
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if recovering:
+                pending = _read_manifest(pending_path)
+                if (not isinstance(pending, dict) or set(pending) != {"manifest", "checkout"}
+                        or pending["checkout"] != _checkout_identity(target)):
+                    raise ValueError
+                manifest = pending["manifest"]
+            else:
+                manifest = _read_manifest(manifest_path)
         except (OSError, UnicodeError, ValueError):
             raise RepositoryError("Repository directory is occupied without a matching source receipt; existing files were preserved.", "REPOSITORY_DIRECTORY_OCCUPIED") from None
         if (not isinstance(manifest, dict) or set(manifest) != {*expected, "commit"} or
@@ -263,6 +284,9 @@ def prepare_repository(spec: dict, workspace: Path, output: Path) -> dict:
             commit = _git(["rev-parse", "--verify", "HEAD^{commit}"], target, _git_environment(Path(auth), None))
         if commit != manifest["commit"]:
             raise RepositoryError("Repository HEAD differs from the pinned source receipt; existing files were preserved.", "REPOSITORY_SOURCE_MISMATCH")
+        if recovering:
+            _write_manifest(manifest_path, manifest)
+            pending_path.unlink(missing_ok=True)
         return manifest
     if manifest_path.exists():
         raise RepositoryError("The recorded repository checkout is missing; use a new run instead of replacing its source.", "REPOSITORY_SOURCE_MISMATCH")
@@ -293,14 +317,21 @@ def prepare_repository(spec: dict, workspace: Path, output: Path) -> dict:
             target.mkdir()
         except FileExistsError:
             raise RepositoryError("Repository directory became occupied; existing files were preserved.", "REPOSITORY_DIRECTORY_OCCUPIED") from None
+        manifest = {**expected, "commit": commit}
         try:
-            staged.rename(target)
-        except OSError:
+            # Persist the actual resolved commit before publishing its checkout.
+            _write_manifest(pending_path, {"manifest": manifest, "checkout": _checkout_identity(staged)})
+            try:
+                staged.rename(target)
+            except OSError:
+                pending_path.unlink(missing_ok=True)
+                raise RepositoryError("Unable to publish the prepared checkout; existing files were preserved.", "REPOSITORY_DIRECTORY_OCCUPIED") from None
+        except (OSError, RepositoryError):
             try:
                 target.rmdir()
             except OSError:
                 pass
-            raise RepositoryError("Unable to publish the prepared checkout; existing files were preserved.", "REPOSITORY_DIRECTORY_OCCUPIED") from None
-    manifest = {**expected, "commit": commit}
+            raise
     _write_manifest(manifest_path, manifest)
+    pending_path.unlink(missing_ok=True)
     return manifest

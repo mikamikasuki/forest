@@ -189,6 +189,51 @@ def test_statistical_catalog_coverage_is_not_a_fabricated_pass():
     result = validate_statistical_review(review)
     assert result['catalog_coverage'] == 11
     assert result['assessed_count'] == 0
+    with pytest.raises(ValueError, match='source-bound rerun comparison'):
+        validate_statistical_review({**review, 'reproducibility_status': 'rerun_reviewed'})
     review['checks'][0]['status'] = 'supported'
     with pytest.raises(ValueError, match='requires supplied evidence'):
         validate_statistical_review(review)
+
+
+def test_statistical_rerun_review_requires_a_completed_bound_comparison():
+    from research.validation.review import source_bound_rerun_comparisons, statistical_review_prompt
+
+    comparison = {"producer_run_id": "producer", "verifier_run_id": "verifier", "check_id": "compare"}
+    accepted = {"producer_run_id": "producer", "verification_run_id": "verifier",
+                "verification_status": "accepted", "checks": [
+                    {"id": "compare", "kind": "numeric_compare", "status": "accepted"},
+                    {"id": "coverage", "kind": "csv_coverage", "status": "accepted"},
+                ]}
+    context = {"runs": [
+        {"id": "producer", "kind": "experiment", "status": "completed", "verification": {"verifications": [
+            accepted,
+            {**accepted, "producer_run_id": "another-producer"},
+            {**accepted, "verification_run_id": "pending-verifier"},
+            {**accepted, "verification_status": "inconclusive"},
+        ]}},
+        {"id": "verifier", "kind": "verification", "status": "completed"},
+        {"id": "pending-verifier", "kind": "verification", "status": "running"},
+    ]}
+    comparisons = source_bound_rerun_comparisons(context)
+    assert comparisons == [comparison]
+    assert json.dumps(comparisons) in statistical_review_prompt(context, rerun_comparisons=comparisons)
+
+    review = {"checks": [
+        {"id": key, "status": "not_assessed", "finding": "No assessment", "evidence": [], "resolution": question}
+        for key, question in CHECKS.items()
+    ], "reproducibility_status": "rerun_reviewed", "rerun_evidence": comparison}
+    with pytest.raises(ValueError, match="requires an assessed check"):
+        validate_statistical_review(review, rerun_comparisons=comparisons)
+
+    review["checks"][0].update(status="supported", finding="Compared the source and repeat",
+                               evidence=["compare"])
+    validated = validate_statistical_review(review, rerun_comparisons=comparisons)
+    assert validated["rerun_evidence"] == comparison
+    assert validated["reproducibility_status"] == "rerun_reviewed"
+    forged = {**review, "rerun_evidence": {**comparison, "check_id": "invented"}}
+    with pytest.raises(ValueError, match="source-bound rerun comparison"):
+        validate_statistical_review(forged, rerun_comparisons=comparisons)
+
+    unrelated = validate_statistical_review({**review, "reproducibility_status": "numeric_comparison_only"})
+    assert "rerun_evidence" not in unrelated

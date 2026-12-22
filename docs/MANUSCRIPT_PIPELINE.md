@@ -66,7 +66,7 @@ The full-submission controller uses the delivery audit in addition to task compl
 
 ## Insert a Studio figure into current manuscript prose
 
-In **Paper → Insert a reviewed figure in the manuscript**, select a `ready_for_review` Figure Studio asset and paste a unique existing paragraph from the current source. Pending source edits are saved first. The image and numbered reference are inserted immediately after the anchor; the current source remains editable. Compile again to inspect the actual position.
+In **Paper → Insert a reviewed figure in the manuscript**, select a `ready_for_review` Figure Studio asset and paste a unique existing paragraph from the current LaTeX source. Include the paragraph's final source line and any inline formatting. Choose body prose outside headings, comments, equations, and LaTeX environments. Pending source edits are saved first. The image and numbered reference are inserted after the paragraph. Compile again to inspect the actual position.
 
 The equivalent operation is `POST /api/papers/{project_id}/figures`:
 
@@ -79,7 +79,7 @@ The equivalent operation is `POST /api/papers/{project_id}/figures`:
 }
 ```
 
-Use the actual current paper revision. `span` accepts `column` or `page`; an optional `caption` overrides the Studio caption. The API admits a rendered same-project `ready_for_review` or existing `available` asset, copies its PDF/PNG/JPEG and available companions under `paper/figures/{figure_id}/`, and records the figure revision, source runs, label and anchor. Revision conflicts return `409`; absent, ambiguous or non-body anchors, duplicate labels and cross-project selections are rejected. Insertion advances the paper revision and clears previous layout checks, so saved checks from the preceding source cannot establish the new PDF's placement.
+Use the actual current paper revision. `span` accepts `column` or `page`, and an optional `caption` overrides the Studio caption. The API admits a rendered same-project `ready_for_review` or existing `available` asset, copies its PDF/PNG/JPEG and available companions under `paper/figures/{figure_id}/`, and records the figure revision, source runs, label and anchor. Revision conflicts return `409`. Absent, ambiguous or non-prose anchors and duplicate labels return `422 INVALID_FIGURE_ANCHOR` before assets are copied or the revision advances. Cross-project selections are rejected. Insertion advances the paper revision and clears previous layout checks, so saved checks from the preceding source cannot establish the new PDF's placement.
 
 ## Compile an Agent-authored workspace manuscript
 
@@ -101,7 +101,7 @@ If a real generation saved a usable response before a renderer or compilation fa
 
 This path reloads the saved JSON response, recollects current evidence, revalidates manuscript type and all evidence bindings, renders and actually compiles the new manuscript, and publishes it using ordinary revision protection. It does not construct a model client or submit a new model request. `draft_reuse.json`, the run result and PaperDocument metadata retain the original run/path/model/usage and explicitly record zero new model calls and zero new model cost. The original failed attempt remains unchanged.
 
-New model generations save `input_evidence.json` before requesting a response. Reuse checks that recorded metric values and row identities still match. Older responses without this artifact remain usable with the identical ordered run selection and fresh evidence validation; the reuse report explicitly identifies that missing historical context. Semantic review still checks that the saved prose describes the currently bound evidence correctly.
+New model generations save `input_evidence.json` before requesting a response. Reuse checks that recorded metric values, row identities, and cited source evidence still match. Request a fresh draft if a cited source in that snapshot changes. You can reuse older responses with the identical ordered run selection and fresh evidence validation. The reuse report records when the original evidence snapshot is unavailable. Semantic review still checks that the saved prose describes the currently bound evidence correctly.
 
 To apply a scientific revision, keep the original response and supply a separate project-relative JSON file through `draft_revision_path`. Its payload is `{"draft": <complete revised draft object>, "editor": "reviewer identity", "reason": "specific revision rationale"}`. This option requires explicit saved-response reuse; it never initiates a provider request. A recorded revision can repair draft validation errors in the original response. The revised draft must validate against the current evidence and requested manuscript type. The output retains the supplied revision in `draft_revision.json`, computed before/after JSON field changes in `draft_revision_changes.json`, and attribution in `draft_reuse.json`. Revised prose is attributed to the recorded editor, not to a new or original model response. The compiled source, published PaperDocument and exported paper all use the revised draft.
 

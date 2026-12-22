@@ -93,6 +93,9 @@ def case_schema_registry(client, app):
     from starlette.routing import Match
 
     document = app.openapi()
+    compare_422 = document["paths"]["/api/library/compare"]["post"]["responses"]["422"]
+    assert "Request validation" in compare_422["description"]
+    assert "INVALID_SOURCE_IDS" in compare_422["description"]
     # Newer FastAPI versions retain include_router containers. Use its native
     # traversal for effective paths and matching rather than counting only
     # routes registered directly on the root application.
@@ -184,6 +187,8 @@ def case_documented_transports(client, app):
 
 
 def case_crud_compatibility(client, app):
+    from pybtex.database import parse_string
+
     document = app.openapi()
     p = project(client, document)
     pid = p["id"]
@@ -205,7 +210,19 @@ def case_crud_compatibility(client, app):
         response(client, document, "get", f"/api/{name}/{{ident}}", f"/api/{name}/{item['id']}")
         edited = response(client, document, "patch", f"/api/{name}/{{ident}}", f"/api/{name}/{item['id']}",
                           json={"title": "Editable", "status": "custom_status", "data": {"custom": True}})
-        assert edited["data"] == {"future_extension": {"nested": [1, "two", None]}, "custom": True}
+        expected_data = {"future_extension": {"nested": [1, "two", None]}, "custom": True}
+        if name == "library":
+            key = item["data"]["citation_key"]
+            assert key
+            assert edited["data"]["citation_key"] == key
+            bibtex = edited["data"]["bibtex"]
+            citations = parse_string(bibtex, "bibtex").entries
+            assert list(citations) == [key]
+            assert citations[key].fields["title"] == "Editable"
+            expected_data.update(citation_key=key, bibtex=bibtex)
+            readback = response(client, document, "get", "/api/library/{ident}", f"/api/library/{item['id']}")
+            assert readback["data"] == expected_data
+        assert edited["data"] == expected_data, name
         assert edited["status"] == "custom_status"
         response(client, document, "delete", f"/api/{name}/{{ident}}", f"/api/{name}/{item['id']}")
     paper = response(client, document, "get", "/api/papers/{ident}", f"/api/papers/{pid}")

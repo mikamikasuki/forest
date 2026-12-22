@@ -19,6 +19,9 @@ test split is shared across all repetitions and never enters fitting. Each addit
 one more pair of dataset fits; actual costs are always measured in `training.json`.
 
 Stages are independently callable: `prepare`, `train`, `evaluate`, and `collect`.
+`prepare` records a SHA-256 checksum for each dataset CSV. Training checks the
+bytes against those checksums before it updates any training artifacts. Run
+`prepare` again if a CSV changed or a prior preparation has no checksum.
 `--stage evaluate` rebuilds the prediction CSV and statistics from saved `.npz`
 probabilities without training. `research.analysis.statistics.analyze` recomputes
 statistics directly from a prediction CSV; its `confidence`, `ece_bins`,
@@ -35,10 +38,15 @@ are exclusive to learned calibrators. Analytic correction needs training labels
 for the base classifier but no additional calibration labels. Every logistic
 method's timing includes the shared internal regularization-selection cost.
 
-Object-cluster bootstrap intervals account for source rows that reappear across
-test splits. They condition on the fitted models and do not treat overlapping
-training sets as independent repetitions. Seed ranges/standard deviations are
-descriptive, and all requested comparison tests receive Holm adjustment.
+Paired Brier differences and seed ranges describe the observed test predictions.
+With at least two distinct test objects, exploratory percentile intervals
+resample whole objects, keeping their repeated predictions together. The
+intervals are pointwise and assume independent, representative test objects.
+They condition on the fitted models. Seed standard deviations are descriptive.
+With one object, `ci_low`, `ci_high`, and `confidence` are null and
+`bootstrap_samples` is zero. The legacy `p_bootstrap` and `p_holm` fields are
+null in JSON and blank in CSV because the bootstrap tails are uncalibrated.
+Reanalysis from saved predictions produces the updated comparison artifacts.
 
 Artifacts include source metadata, split indices, actual configuration, package
 versions, fitting times, convergence diagnostics, per-observation probabilities,

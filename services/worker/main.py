@@ -127,6 +127,32 @@ def _lock_waiting_snapshot(session, value):
     return run
 
 
+def _resolve_run_input(resolver, reference, branch_id, prerequisites):
+    """Prefer the declared prerequisite's saved file for node-relative inputs."""
+    from research.kernel.artifacts import safe_path as artifact_path
+    from research.kernel.errors import GraphError
+
+    resolved = resolver.resolve(reference, branch_id)
+    if not reference.get('path') or not reference.get('node_id') or reference.get('project_scope'):
+        return resolved
+    if not resolved.get('available') and resolved.get('error') != 'missing_file':
+        return resolved
+
+    producer = next((run for run in prerequisites if run.node_id == reference['node_id']), None)
+    if producer is None:
+        return resolved
+
+    root = resolver.project_dir
+    try:
+        output = artifact_path(root, producer.output_path)
+        candidate = artifact_path(artifact_path(output, 'workspace'), reference['path'])
+    except GraphError as exc:
+        return {'available': False, 'error': exc.code}
+    if candidate.is_file():
+        return {'available': True, 'path': str(candidate), 'relative_path': str(candidate.relative_to(root))}
+    return {'available': False, 'error': 'missing_file'}
+
+
 def resume_live_process_for_dispatch(config, workspace, resource):
     """Continue a yielded local child only after its run passes admission."""
     if (config.get('execution_backend') != 'container' and
@@ -632,42 +658,61 @@ class WorkerLoop:
                 if any(d is None or d.status in ('failed','cancelled','interrupted','skipped') for d in deps):
                     r.status='waiting_input'; r.resource={**r.resource,'blocked_reason':'dependency_failed'}; r.error='An execution dependency has no successful output. Retry it or rebind the input.'; emit(s,r.project_id,'run_changed',{'run_id':r.id,'status':r.status}); continue
                 if any(d.status!='completed' for d in deps): continue
-                # Check the exact queued inputs after prerequisite runs finish.
-                from services.api.common import graph_from_db
-                from research.kernel.artifacts import ArtifactResolver, resolve_branch_references
-                graph=graph_from_db(s,p)
-                resolver=ArtifactResolver(project_dir(r.project_id),graph); bound=[]; branch_bound=[]; missing=[]
-                for reference in r.config.get('input_references',[]):
-                    ref={'path':reference} if isinstance(reference,str) else dict(reference)
-                    if not ref.get('path') and not ref.get('node_id'): continue
-                    actual=resolver.resolve(ref,r.branch_id)
-                    if not actual.get('available') and ref.get('path') and ref.get('node_id'):
-                        producer=next((d for d in deps if d.node_id==ref['node_id']),None)
-                        if producer:
-                            candidate=safe_path(project_dir(r.project_id),producer.output_path+'/workspace/'+ref['path'])
-                            if candidate.is_file(): actual={'available':True,'path':str(candidate),'relative_path':str(candidate.relative_to(project_dir(r.project_id)))}
-                    if not actual.get('available'): missing.append(ref)
-                    elif actual.get('path'): bound.append({'source_path':actual['relative_path'],
-                        'destination':ref.get('destination') or Path(ref['path']).name,
-                        'source_node_id':ref.get('node_id'), 'reference_path':ref.get('path')})
-                reference_branch_id = r.branch_id or next(
-                    (item['id'] for item in graph.get('branches',[]) if item.get('is_main')),
-                    None)
-                if reference_branch_id:
-                    branch_bound,branch_missing=resolve_branch_references(
-                        project_dir(r.project_id),graph,reference_branch_id)
-                else:
-                    branch_bound,branch_missing=[],[]
-                missing.extend(branch_missing)
+                from services.worker.execute import conflicting_input_destinations,read_workspace_preparation
+                root=project_dir(r.project_id)
+                missing_message='Required input files are missing or unavailable: '
                 if r.config.get('execution_attempt') and 'resolved_inputs' in r.config:
-                    # Continuation is the same task with the same copied input
-                    # binding, even if a producer has since been edited/retried.
+                    # A completed preparation owns the input copies for this run.
+                    # An interrupted preparation still needs its original sources.
                     bound=r.config['resolved_inputs']
                     branch_bound=r.config.get('resolved_branch_references',[])
+                    output=safe_path(root,r.output_path)
+                    try:
+                        preparation=read_workspace_preparation(output) if bound or branch_bound else None
+                    except (OSError,ValueError):
+                        # Leave malformed receipt handling to workspace preparation.
+                        preparation=None
+                    prepared=isinstance(preparation,dict) and preparation.get('status')=='completed'
+                    input_root=output/'workspace' if prepared else root
+                    input_key='destination' if prepared else 'source_path'
+                    if prepared:
+                        missing_message='Required run input snapshots are missing or unavailable: '
                     missing=[binding for binding in [*bound,*branch_bound]
-                        if not safe_path(project_dir(r.project_id),binding['source_path']).is_file()]
+                        if not safe_path(input_root,binding[input_key]).is_file()]
+                else:
+                    # Check the exact queued inputs after prerequisite runs finish.
+                    from services.api.common import graph_from_db
+                    from research.kernel.artifacts import ArtifactResolver, resolve_branch_references
+                    graph=graph_from_db(s,p)
+                    resolver=ArtifactResolver(root,graph); bound=[]; branch_bound=[]; missing=[]
+                    for reference in r.config.get('input_references',[]):
+                        ref={'path':reference} if isinstance(reference,str) else dict(reference)
+                        if not ref.get('path') and not ref.get('node_id'): continue
+                        actual = _resolve_run_input(resolver, ref, r.branch_id, deps)
+                        if not actual.get('available'): missing.append(ref)
+                        elif actual.get('path'): bound.append({'source_path':actual['relative_path'],
+                            'destination':ref.get('destination') or Path(ref['path']).name,
+                            'source_node_id':ref.get('node_id'), 'reference_path':ref.get('path')})
+                    reference_branch_id = r.branch_id or next(
+                        (item['id'] for item in graph.get('branches',[]) if item.get('is_main')),
+                        None)
+                    if reference_branch_id:
+                        branch_bound,branch_missing=resolve_branch_references(
+                            root,graph,reference_branch_id)
+                    else:
+                        branch_bound,branch_missing=[],[]
+                    missing.extend(branch_missing)
                 if missing:
-                    r.status='waiting_input'; r.resource={**r.resource,'blocked_reason':'input_missing'}; r.error='Required input files are missing or unavailable: '+json.dumps(missing,ensure_ascii=False); emit(s,r.project_id,'run_changed',{'run_id':r.id,'status':r.status}); continue
+                    r.status='waiting_input'; r.resource={**r.resource,'blocked_reason':'input_missing'}; r.error=missing_message+json.dumps(missing,ensure_ascii=False); emit(s,r.project_id,'run_changed',{'run_id':r.id,'status':r.status}); continue
+                conflicts = conflicting_input_destinations(bound)
+                if conflicts:
+                    r.status = 'waiting_input'
+                    r.resource = {**r.resource, 'blocked_reason': 'input_destination_conflict'}
+                    r.error = ('Explicit inputs use the same destination. Assign distinct destinations: '
+                               + ', '.join(conflicts))
+                    emit(s, r.project_id, 'run_changed', {'run_id': r.id, 'status': r.status,
+                         'blocked_reason': 'input_destination_conflict', 'error': r.error})
+                    continue
                 r.config={**r.config,'resolved_inputs':bound,'resolved_branch_references':branch_bound,
                     '_workspace_source_snapshot':r.config.get('_workspace_source_snapshot',branch.workspace if branch else '.')}
                 from services.api.verification import dispatch_verification

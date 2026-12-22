@@ -8,14 +8,23 @@ import os
 from pathlib import Path
 import re
 import socket
+import threading
 import time
+from contextlib import contextmanager
 from urllib.parse import quote, urlencode, urlparse, urlsplit
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 import httpx
 
-_ARXIV_LAST = 0.0
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - exercised by native Windows runtimes.
+    fcntl = None
+    import msvcrt
+
+_ARXIV_INTERVAL = 3.05
+_ARXIV_THREAD_LOCK = threading.Lock()
 MAX_DOWNLOAD = 35 * 1024 * 1024
 
 
@@ -80,6 +89,25 @@ def _author_names(value):
     return names
 
 
+def default_citation_key(record: dict, index: int = 0) -> str:
+    authors = _author_names(record.get("authors"))
+    first_author = authors[0] if authors else "source"
+    surname = first_author.split(",", 1)[0].split()
+    stem = re.sub(r"[^a-zA-Z0-9]", "", surname[-1] if surname else "") or "source"
+    year = re.sub(r"[^a-zA-Z0-9]", "", str(record.get("year") or "")) or "nd"
+    return f"{stem}{year}{index}"
+
+
+def unique_citation_key(preferred: str, used: set[str]) -> str:
+    key = preferred
+    suffix = 2
+    while key.casefold() in used:
+        key = f"{preferred}-{suffix}"
+        suffix += 1
+    used.add(key.casefold())
+    return key
+
+
 def bibtex(records: list[dict]) -> str:
     entries = []
     for i, record in enumerate(records):
@@ -93,9 +121,7 @@ def bibtex(records: list[dict]) -> str:
             entry_type = "book"
         else:
             entry_type = "article"
-        first_author = authors[0] if authors else "source"
-        surname = first_author.split(",", 1)[0].split()[-1]
-        key = record.get("citation_key") or re.sub(r"[^a-zA-Z0-9]", "", surname) + str(record.get("year") or "nd") + str(i)
+        key = record.get("citation_key") or default_citation_key(record, i)
         fields = {"title": record.get("title"), "author": " and ".join(authors), "year": record.get("year"), "doi": record.get("doi"), "url": record.get("url"), "journal": record.get("journal"), "volume": record.get("volume"), "number": record.get("number"), "pages": record.get("pages")}
         if entry_type == "inproceedings":
             fields.pop("journal", None)
@@ -121,12 +147,70 @@ def _crossref(item):
     return record
 
 
+def _lock_gate_file(handle):
+    if fcntl:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        return
+    # msvcrt locks a byte range from the current position. LK_LOCK gives up
+    # after about ten seconds, while a holder may wait out a slow request.
+    while True:
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError:
+            time.sleep(0.05)
+
+
+def _unlock_gate_file(handle):
+    if fcntl:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    else:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def _arxiv_gate():
+    """Serialize arXiv API requests across threads and FOREST processes.
+
+    arXiv allows one request every three seconds over a single connection.
+    The API and each worker task process are separate interpreters, so the
+    gate is a lock file in the shared data directory. It stores the wall-clock
+    time the previous request finished, and a waiting caller sleeps until the
+    interval has passed. A clock that moves backwards waits at most one
+    interval.
+    """
+    from services.api.config import settings
+
+    path = settings.data_dir / ".forest-arxiv-request.lock"
+    with _ARXIV_THREAD_LOCK, path.open("a+b") as handle:
+        _lock_gate_file(handle)
+        try:
+            handle.seek(0)
+            try:
+                last = float(handle.read().decode("ascii").strip("\0 \n") or 0)
+            except ValueError:
+                last = 0.0
+            wait = _ARXIV_INTERVAL - (time.time() - last)
+            time.sleep(min(_ARXIV_INTERVAL, max(0.0, wait)))
+            try:
+                yield
+            finally:
+                # Record the finish time even when the request failed: the
+                # connection attempt still counts against the limit.
+                handle.seek(0)
+                handle.truncate()
+                handle.write(f"{time.time():.6f}".encode("ascii"))
+                handle.flush()
+        finally:
+            _unlock_gate_file(handle)
+
+
 def _arxiv(params):
-    global _ARXIV_LAST
-    time.sleep(max(0, 3.05 - (time.monotonic() - _ARXIV_LAST)))
     # Use RFC3986 spaces rather than form '+' encoding for Atom query syntax.
-    response = _get("https://export.arxiv.org/api/query?" + urlencode(params, quote_via=quote, safe=":"), accept="application/atom+xml")
-    _ARXIV_LAST = time.monotonic()
+    with _arxiv_gate():
+        response = _get("https://export.arxiv.org/api/query?" + urlencode(params, quote_via=quote, safe=":"), accept="application/atom+xml")
     root = ET.fromstring(response.text)
     ns = {"a": "http://www.w3.org/2005/Atom", "x": "http://arxiv.org/schemas/atom"}
     records = []
@@ -233,7 +317,8 @@ def download_pdf(url, target):
     raise ValueError("Too many redirects")
 
 
-def import_identifier(identifier: str, output_dir: str | Path | None = None) -> dict:
+def import_identifier(identifier: str, output_dir: str | Path | None = None, *,
+                      pdf_staging_dir: Path | None = None) -> dict:
     value = identifier.strip()
     doi_input = urlsplit(value).path if value.startswith(("https://", "http://")) else value
     local = Path(value)
@@ -253,12 +338,14 @@ def import_identifier(identifier: str, output_dir: str | Path | None = None) -> 
             raise ValueError("An output directory is needed for PDF import")
         # Allocate per import, not per URL/basename: even a refreshed URL must
         # never replace the bytes referenced by an existing Library record.
-        path = download_pdf(value, Path(output_dir) / f"source-{uuid4().hex}.pdf")
+        download_dir = pdf_staging_dir if pdf_staging_dir is not None else Path(output_dir)
+        path = download_pdf(value, download_dir / f"source-{uuid4().hex}.pdf")
         record = {"title": Path(urlparse(value).path).stem, "authors": [], "year": None, "source": "public_pdf", "url": value, "pdf_path": path, "passages": extract_pdf(path), "read_scope": "full_text", "trusted_instructions": False}
     else:
         raise ValueError("Use a DOI, arXiv identifier/URL, public PDF URL, or local PDF path")
     record["bibtex"] = bibtex([record])
-    if output_dir:
+    # A staged PDF has no permanent path until the API accepts its Library record.
+    if output_dir and not (pdf_staging_dir is not None and record.get("source") == "public_pdf"):
         output = Path(output_dir)
         output.mkdir(parents=True, exist_ok=True)
         (output / "metadata.json").write_text(json.dumps(record, indent=2, ensure_ascii=False))

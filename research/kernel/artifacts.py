@@ -148,6 +148,8 @@ def _files(root: Path):
 
 
 def _same(left, right):
+    if isinstance(left, dict) or isinstance(right, dict):
+        return left == right
     if left is None or right is None:
         return left is right
     if left.stat().st_size != right.stat().st_size:
@@ -164,6 +166,8 @@ def _same(left, right):
 def _text(path):
     if path is None:
         return ""
+    if isinstance(path, dict):
+        return None
     if path.stat().st_size > 128_000:
         return None
     try:
@@ -327,26 +331,79 @@ class BranchWorkspace:
                 return root
         return None
 
+    def _merge_references(self, branch):
+        entries = {}
+        for reference in branch.get("input_mapping", []):
+            if not isinstance(reference, dict) or not reference.get("path"):
+                continue
+            destination = reference.get("destination") or reference["path"]
+            if not isinstance(destination, str):
+                continue
+            entries[Path(destination).as_posix()] = {
+                **reference, "branch_id": reference.get("branch_id") or branch["id"],
+            }
+        return entries
+
+    def _merge_entries(self, branch, references):
+        # A local file at the destination shadows the inherited reference.
+        entries = dict(references)
+        entries.update(_files(self.resolver.branch_path(branch["id"])))
+        return entries
+
+    def _reference_path(self, reference, branch_id):
+        try:
+            resolved = self.resolver.resolve(reference, branch_id)
+        except GraphError:
+            return None
+        if not resolved.get("available") or not resolved.get("path"):
+            return None
+        return Path(resolved["path"])
+
+    def _same_entry(self, left, right, left_branch, right_branch):
+        if isinstance(left, dict) and isinstance(right, dict):
+            return left == right
+        if isinstance(left, dict):
+            path = self._reference_path(left, left_branch)
+            return path is not None and not isinstance(right, dict) and path == right
+        if isinstance(right, dict):
+            path = self._reference_path(right, right_branch)
+            return path is not None and path == left
+        return _same(left, right)
+
     def compare(self, left, right):
         left, right = self._branch(left), self._branch(right)
-        lf = _files(self.resolver.branch_path(left["id"]))
-        rf = _files(self.resolver.branch_path(right["id"]))
+        left_refs, right_refs = self._merge_references(left), self._merge_references(right)
+        lf = self._merge_entries(left, left_refs)
+        rf = self._merge_entries(right, right_refs)
         base = self._base(left, right)
+        siblings = left.get("parent_branch_id") and left["parent_branch_id"] == right.get("parent_branch_id")
         bf = _files(base) if base else {}
         rows = []
         for rel in sorted(set(lf) | set(rf) | set(bf)):
             l, r, b = lf.get(rel), rf.get(rel), bf.get(rel)
-            if _same(l, r):
-                status, choice = "identical", "left"
-            elif base and _same(l, b):
+            # Sibling forks store shared reference bindings, not copies of their bytes.
+            # If exactly one local file shadows the shared binding, the other side
+            # still inherits the common entry. Never compare against mutable source bytes.
+            reference = left_refs.get(rel)
+            shared_reference = base and siblings and b is None and reference is not None and reference == right_refs.get(rel)
+            if self._same_entry(l, r, left["id"], right["id"]):
+                # A reference and a local file that resolve to the same file
+                # are one entry; keep the reference so the merge preserves it.
+                choice = "right" if isinstance(r, dict) and not isinstance(l, dict) else "left"
+                status = "identical"
+            elif base and (_same(l, b) or (shared_reference and l == reference and isinstance(r, Path))):
                 status, choice = "right_changed", "right"
-            elif base and _same(r, b):
+            elif base and (_same(r, b) or (shared_reference and r == reference and isinstance(l, Path))):
                 status, choice = "left_changed", "left"
             else:
                 status, choice = "conflict", None
             lt, rt = _text(l), _text(r)
             row = {"path": rel, "status": status, "choice": choice, "left_exists": l is not None,
                    "right_exists": r is not None, "base_exists": b is not None}
+            if isinstance(l, dict):
+                row["left_reference"] = l
+            if isinstance(r, dict):
+                row["right_reference"] = r
             if lt is not None and rt is not None:
                 row["diff"] = "".join(difflib.unified_diff(lt.splitlines(True), rt.splitlines(True), fromfile="left/" + rel, tofile="right/" + rel))[:16000]
             rows.append(row)
@@ -361,7 +418,8 @@ class BranchWorkspace:
         resolution = resolution or {}
         comparison = self.compare(left, right)
         choices = resolution.get("files", resolution)
-        conflicts, selected = [], {}
+        conflicts, selected, references = [], {}, []
+        reference_paths = set()
         roots = {"left": self.resolver.branch_path(left["id"]), "right": self.resolver.branch_path(right["id"])}
         if comparison["base_workspace"]:
             roots["base"] = safe_path(self.project_dir, comparison["base_workspace"])
@@ -375,10 +433,29 @@ class BranchWorkspace:
             elif choice == "delete":
                 selected[rel] = ("delete", None)
             elif isinstance(choice, str) and choice in roots:
-                path = safe_path(roots[choice], rel)
-                selected[rel] = ("copy", path) if path.is_file() else ("delete", None)
+                if reference := item.get(f"{choice}_reference"):
+                    references.append(reference)
+                    reference_paths.add(rel)
+                else:
+                    path = safe_path(roots[choice], rel)
+                    selected[rel] = ("copy", path) if path.is_file() else ("delete", None)
             else:
                 raise GraphError("invalid_resolution", f"Choose left, right, base, delete, or content for {rel}.")
+        # A selected file cannot also be the directory of another selected file.
+        occupied = {Path(rel): rel for rel in reference_paths}
+        occupied.update({Path(rel): rel for rel, (kind, _) in selected.items() if kind != "delete"})
+        overlaps = {}
+        for path, rel in occupied.items():
+            for parent in path.parents:
+                if parent in occupied:
+                    ancestor = occupied[parent]
+                    overlaps.setdefault(rel, set()).add(ancestor)
+                    overlaps.setdefault(ancestor, set()).add(rel)
+        for item in comparison["files"]:
+            if item["path"] in overlaps:
+                conflicts.append({**item, "status": "conflict", "choice": None,
+                                  "reason": "file_directory_overlap",
+                                  "overlapping_paths": sorted(overlaps[item["path"]])})
         lcfg, rcfg = left.get("config", {}), right.get("config", {})
         config = resolution.get("config")
         if config is None:
@@ -421,7 +498,7 @@ class BranchWorkspace:
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
         return {**comparison, "branch_id": branch_id, "workspace": str(dest.relative_to(self.project_dir)),
-                "config": config or {}, "conflicts": conflicts, "requires_revalidation": True,
+                "config": config or {}, "conflicts": conflicts, "input_mapping": references, "requires_revalidation": True,
                 "reevaluate_inputs": [n["id"] for n in self.graph["nodes"] if n["branch_id"] in (left["id"], right["id"])],
                 **({'_materialization': {rel: {'kind': kind, **({'source': str(value.relative_to(self.project_dir))}
                     if kind == 'copy' else {'content': value} if kind == 'content' else {})}

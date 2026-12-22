@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import math
 import time
 import uuid
 from pathlib import Path
@@ -187,6 +188,53 @@ class ReconciliationRequired(ValueError):
     """Persisted side effects cannot safely be replayed from this checkpoint."""
 
 
+def _is_finite_nonnegative_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError):
+        return False
+
+
+def _validate_accounting_ledger(ledger, *, context='Supervisory usage ledger'):
+    """Reject readable but unsafe accounting before restoring it into a run."""
+    if not isinstance(ledger, dict) or not isinstance(ledger.get('totals'), dict):
+        raise ReconciliationRequired(f'{context} is invalid; reconcile accounting before resuming')
+
+    totals = ledger['totals']
+    required_totals = {'input_tokens', 'output_tokens', 'cost'}
+    missing_totals = sorted(required_totals - totals.keys())
+    if missing_totals:
+        fields = ', '.join(missing_totals)
+        raise ReconciliationRequired(
+            f'{context} is missing required totals ({fields}); reconcile accounting before resuming')
+
+    integer_fields = {'input_tokens', 'output_tokens', 'cached_input_tokens', 'reasoning_tokens'}
+    integer_fields.update(key for key in totals if key.endswith('_tokens'))
+    for key in integer_fields:
+        if key in totals and (isinstance(totals[key], bool) or not isinstance(totals[key], int) or totals[key] < 0):
+            raise ReconciliationRequired(f'{context} has invalid {key}; reconcile accounting before resuming')
+
+    if 'cost' in totals and totals['cost'] is not None and not _is_finite_nonnegative_number(totals['cost']):
+        raise ReconciliationRequired(f'{context} has invalid cost; reconcile accounting before resuming')
+    if 'known_cost' in totals and not _is_finite_nonnegative_number(totals['known_cost']):
+        raise ReconciliationRequired(f'{context} has invalid known_cost; reconcile accounting before resuming')
+
+    active_seconds = ledger.get('active_seconds')
+    if 'active_seconds' in ledger and not _is_finite_nonnegative_number(active_seconds):
+        raise ReconciliationRequired(f'{context} has invalid active_seconds; reconcile accounting before resuming')
+
+    if 'accounted_transcript_steps' in ledger:
+        steps = ledger['accounted_transcript_steps']
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
+            raise ReconciliationRequired(f'{context} has invalid accounted_transcript_steps; reconcile accounting before resuming')
+
+    for key in ('cost_complete', 'usage_complete'):
+        if key in ledger and not isinstance(ledger[key], bool):
+            raise ReconciliationRequired(f'{context} has invalid {key}; reconcile accounting before resuming')
+
+
 def load_accounting(state, workspace):
     """Migrate old sessions into the separate supervisory ledger, never reset it."""
     from .processes import read_json
@@ -198,15 +246,20 @@ def load_accounting(state, workspace):
             ledger = read_json(path)
         except (ValueError, OSError, UnicodeError) as exc:
             raise ReconciliationRequired('External usage ledger cannot be read; reconcile the original supervisor accounting') from exc
-        if not isinstance(ledger, dict) or ledger.get('run_id') != state['run_id'] or not isinstance(ledger.get('totals'), dict):
+        if not isinstance(ledger, dict) or ledger.get('run_id') != state['run_id']:
             raise ReconciliationRequired('Supervisory usage ledger is invalid; reconcile accounting before resuming')
+        _validate_accounting_ledger(ledger)
         binding = state.get('execution_snapshot', {}).get('external_ledger_id')
         if binding and ledger.get('external_ledger_id') and binding != ledger['external_ledger_id']:
             raise ReconciliationRequired('Checkpoint and external ledger bind different supervisors; reconnect the original ledger')
         if ledger.get('accounted_transcript_steps', 0) > len(state.get('transcript', [])):
             raise ReconciliationRequired('Supervisory ledger advanced beyond the scientific checkpoint; reconcile ModelRequest receipts before another model call')
         state.update({key: ledger[key] for key in ACCOUNTING_FIELDS if key in ledger})
-    elif 'totals' not in state and state.get('transcript'):
+    elif 'totals' in state:
+        # Before agent_usage.json was introduced, accounting lived in the
+        # scientific checkpoint. Validate it before the next save migrates it.
+        _validate_accounting_ledger(state, context='Legacy checkpoint accounting')
+    elif state.get('transcript'):
         raise ReconciliationRequired('Existing scientific checkpoint has no external usage ledger; reconnect the original supervisor rather than initialize new accounting')
     state.setdefault('totals', {'input_tokens': 0, 'output_tokens': 0, 'cost': None})
     state.setdefault('active_seconds', 0)

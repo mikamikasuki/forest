@@ -21,6 +21,19 @@ describe("paper layout controls", () => {
       }),
     ).toBe("article");
   });
+  it.each([
+    [
+      String.raw`\documentclass{article} % \usepackage{iclr2027_conference}`,
+      "double",
+    ],
+    [String.raw`\usepackage{local-iclr2027_conference}`, "double"],
+    [String.raw`\usepackage [final] {times, iclr2027_conference}`, "single"],
+    [String.raw`100\% \usepackage{iclr2027_conference}`, "single"],
+  ])("sets the right column mode when importing %s", (source, columns) => {
+    expect(
+      paperLayoutDefaults({ source, layout: { columns: "double" } }).columns,
+    ).toBe(columns);
+  });
   it("keeps an ICLR template in one column even when an old config asks for two", () => {
     const layout = paperLayoutDefaults({
       template: "iclr2027",

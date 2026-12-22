@@ -20,7 +20,12 @@ EXECUTION = {"depends_on", "consumes"}
 PROPAGATION = EXECUTION | {"derived_from", "evidence", "cites"}
 VISUAL_FIELDS = {"position", "color", "collapsed", "selected", "width", "height", "group_id"}
 DISPLAY_FIELDS = {"title", "comments", "description"}
-RUNTIME_FIELDS = {"execution_status", "research_status", "last_run_id", "last_run_revision", "outputs", "last_result", "run_ids", "rerun_generation"}
+RUNTIME_FIELDS = {
+    "execution_status", "research_status", "deliverable_status", "latest_run_id",
+    "last_run_id", "last_run_revision", "result_revision", "outputs", "last_result", "run_ids",
+    "verification_status", "latest_verification_run_id", "rerun_generation",
+    "edited_during_run", "context_stale", "needs_rerun", "results_current",
+}
 OPERATIONS = {"add_node", "edit_node", "delete_node", "add_dependency", "remove_dependency", "fork_branch", "clone_subtree",
               "insert_before", "insert_after", "reparent_subtree", "merge_branches", "split_node", "group_nodes", "prune_branch",
               "restore_branch", "reopen_branch", "revise_goal", "set_main_branch", "apply_instruction_patch", "undo", "redo"}
@@ -353,8 +358,10 @@ class GraphCommandService:
         def edge(source, target, relation="depends_on", **extra):
             require(source)
             require(target)
-            if not any(e["source"] == source and e["target"] == target and e.get("relation") == relation for e in graph["edges"]):
-                graph["edges"].append({"id": identifier(), "source": source, "target": target, "relation": relation, **extra})
+            if any(e["source"] == source and e["target"] == target and e.get("relation") == relation for e in graph["edges"]):
+                return False
+            graph["edges"].append({"id": identifier(), "source": source, "target": target, "relation": relation, **extra})
+            return True
 
         def remap_inputs(value, mapping):
             if isinstance(value, list):
@@ -486,19 +493,24 @@ class GraphCommandService:
                 if strategy == "subtree":
                     selected |= descendants
                 if strategy == "reconnect":
-                    # Preserve reachability through a chain of multiple selected nodes.
+                    # Snapshot the same DAG used by scheduling, including implicit
+                    # file and verification bindings, before adding bypass edges.
+                    successors = {}
+                    for dependency in execution_edges(graph):
+                        successors.setdefault(dependency["source"], []).append(dependency["target"])
                     for outside in set(nodes) - selected:
                         reachable = {outside}
                         frontier = [outside]
                         while frontier:
                             current = frontier.pop()
-                            for e in graph["edges"]:
-                                if e["source"] == current and e.get("relation") in EXECUTION and e["target"] not in reachable:
-                                    reachable.add(e["target"])
-                                    if e["target"] in selected:
-                                        frontier.append(e["target"])
-                                    elif current in selected:
-                                        edge(outside, e["target"])
+                            for target in successors.get(current, ()):
+                                if target in reachable:
+                                    continue
+                                reachable.add(target)
+                                if target in selected:
+                                    frontier.append(target)
+                                elif current in selected:
+                                    edge(outside, target)
                 for nid in selected:
                     changed(nid, "semantic", "Deleted material; file and run side effects are retained")
                 for n in graph["nodes"]:
@@ -521,11 +533,13 @@ class GraphCommandService:
             relation = params.get("relation", "depends_on")
             require(source)
             require(target)
+            category = "semantic" if relation in PROPAGATION else "layout"
             if operation == "add_dependency":
-                edge(source, target, relation, input_mapping=params.get("input_mapping", {}))
+                if edge(source, target, relation, input_mapping=params.get("input_mapping", {})):
+                    changed(target, category)
             else:
                 graph["edges"] = [e for e in graph["edges"] if not (e["source"] == source and e["target"] == target and e.get("relation") == relation)]
-            changed(target, "semantic" if relation in PROPAGATION else "layout")
+                changed(target, category)
         elif operation in {"fork_branch", "clone_subtree"}:
             origin = require()
             ids = _closure(graph, [origin["id"]]) if operation == "clone_subtree" or params.get("include_descendants") else {origin["id"]}
@@ -553,14 +567,25 @@ class GraphCommandService:
                 nodes[new]["forked_from"] = old
         elif operation in {"insert_before", "insert_after"}:
             pivot = require()
+            before_insert = operation == "insert_before"
+            pivot_end, neighbor_end = ("target", "source") if before_insert else ("source", "target")
+            implicit_neighbors = [
+                e[neighbor_end] for e in execution_edges(graph)
+                if e.get("implicit") and e[pivot_end] == pivot["id"]
+            ]
             inserted_fields = params.get("node") or {k: v for k, v in params.items() if k in {"type", "title", "instructions", "config", "inputs", "position"}}
             inserted_fields.setdefault("title", "Inserted step")
             fresh = add(inserted_fields, pivot["branch_id"])
-            before_insert = operation == "insert_before"
-            rewired = [e for e in graph["edges"] if e.get("relation") in EXECUTION and e["target" if before_insert else "source"] == pivot["id"]]
+            rewired = [e for e in graph["edges"] if e.get("relation") in EXECUTION and e[pivot_end] == pivot["id"]]
             graph["edges"] = [e for e in graph["edges"] if e not in rewired]
             for old in rewired:
                 edge(old["source"] if before_insert else fresh["id"], fresh["id"] if before_insert else old["target"], old.get("relation", "depends_on"), input_mapping=old.get("input_mapping", {}))
+            # Order the new step relative to implicit dependencies without changing their bindings.
+            for neighbor in implicit_neighbors:
+                if before_insert:
+                    edge(neighbor, fresh["id"])
+                else:
+                    edge(fresh["id"], neighbor)
             edge(fresh["id"], pivot["id"]) if before_insert else edge(pivot["id"], fresh["id"])
             changed(pivot)
         elif operation == "reparent_subtree":
@@ -570,6 +595,10 @@ class GraphCommandService:
             if parent["id"] in subtree:
                 raise GraphError("dependency_cycle", "A subtree cannot be moved beneath one of its descendants.")
             previous = {e["source"] for e in graph["edges"] if e["target"] == pivot["id"] and e.get("relation") in EXECUTION}
+            # A node input is an execution dependency even without a stored edge.
+            previous.update(ref["node_id"] for ref in pivot.get("inputs", [])
+                            if isinstance(ref, dict) and isinstance(ref.get("node_id"), str)
+                            and ref["node_id"] in nodes)
             graph["edges"] = [e for e in graph["edges"] if not (e["target"] == pivot["id"] and e.get("relation") in EXECUTION)]
             edge(parent["id"], pivot["id"])
             input_map = params.get("input_map", {})
@@ -602,6 +631,8 @@ class GraphCommandService:
             if not conflicts:
                 b = {"id": bid, "name": params.get("name", f"{left['name']} + {right['name']}"), "status": "active", "workspace": merge["workspace"],
                      "is_main": False, "config": merge["config"], "merged_from": [left["id"], right["id"]], "requires_revalidation": True}
+                if merge["input_mapping"]:
+                    b["input_mapping"] = merge["input_mapping"]
                 graph["branches"].append(b)
                 ids = {n["id"] for n in graph["nodes"] if n["branch_id"] in {left["id"], right["id"]}}
                 mapping = clone(ids, bid, "reference")
@@ -618,6 +649,10 @@ class GraphCommandService:
                 raise GraphError("invalid_split", "Supply at least two editable steps.")
             previous = [e for e in graph["edges"] if e["target"] == original["id"] and e.get("relation") in EXECUTION]
             following = [e for e in graph["edges"] if e["source"] == original["id"] and e.get("relation") in EXECUTION]
+            # File bindings can define dependencies without a stored edge.
+            bindings = [(consumer, ref) for consumer in nodes.values() if consumer is not original
+                        for ref in consumer.get("inputs", [])
+                        if isinstance(ref, dict) and ref.get("node_id") == original["id"]]
             graph["edges"] = [e for e in graph["edges"] if e not in previous + following]
             fresh = [add(part, original["branch_id"]) for part in parts]
             fresh[0]["inputs"] = deepcopy(original.get("inputs", []))
@@ -627,13 +662,11 @@ class GraphCommandService:
                 edge(a["id"], b["id"])
             for old in following:
                 edge(fresh[-1]["id"], old["target"])
-                consumer = require(old["target"])
-                for ref in consumer.get("inputs", []):
-                    if isinstance(ref, dict) and ref.get("node_id") == original["id"]:
-                        ref["previous_node_id"] = original["id"]
-                        ref["node_id"] = fresh[-1]["id"]
-                        ref["needs_rebinding"] = True
-                        missing.append({"node_id": consumer["id"], "reference": deepcopy(ref), "reason": "Confirm the final split step's output binding"})
+            for consumer, ref in bindings:
+                ref["previous_node_id"] = original["id"]
+                ref["node_id"] = fresh[-1]["id"]
+                ref["needs_rebinding"] = True
+                missing.append({"node_id": consumer["id"], "reference": deepcopy(ref), "reason": "Confirm the final split step's output binding"})
             original["archived"] = True
             original["split_into"] = [n["id"] for n in fresh]
             for node in fresh:
@@ -724,7 +757,7 @@ class GraphCommandService:
                     if restored.get('status') == 'materializing' and live.get('status') != 'materializing':
                         restored['status'] = live.get('status', 'active')
             changes = []
-            ignored = RUNTIME_FIELDS | {"revision", "created_at", "updated_at", "edited_during_run", "context_stale", "needs_rerun", "results_current", "deliverable_status"}
+            ignored = RUNTIME_FIELDS | {"revision", "created_at", "updated_at"}
             for n in graph["nodes"]:
                 if n["id"] in current_nodes:
                     current = current_nodes[n["id"]]
@@ -735,6 +768,8 @@ class GraphCommandService:
                     for field in RUNTIME_FIELDS:
                         if field in current:
                             n[field] = deepcopy(current[field])
+                        else:
+                            n.pop(field, None)
                     n["revision"] = current.get("revision", 0) if category in {"layout", "display", "archive"} else max(n.get("revision", 0), current.get("revision", 0)) + 1
             for nid in set(_index(graph)) ^ set(current_nodes):
                 changes.append({"id": nid, "category": "semantic", "reason": "Restored graph structure; files and run records are retained"})

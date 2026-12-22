@@ -25,7 +25,8 @@ with (folder/'stdout.txt').open('ab',buffering=0) as stream:
                 state['status']='paused'; save()
             else:
                 process=subprocess.Popen(spec['argv'],cwd=spec['workdir'],env={**os.environ,**spec.get('env',{})},stdout=stream,stderr=subprocess.STDOUT)
-                state.update(command_pid=process.pid,status='running'); save(); break
+                command_created=subprocess.run(['ps','-p',str(process.pid),'-o','lstart='],capture_output=True,text=True).stdout.strip()
+                state.update(command_pid=process.pid,command_created=command_created,status='running'); save(); break
         time.sleep(.05)
     try:
         code=process.wait(timeout=spec.get('timeout'))
@@ -130,7 +131,10 @@ root=pathlib.Path(ROOT).resolve(); page=[]; more=False; budget=0
 excluded={'node_modules','__pycache__','agent_session.json','secrets.json','credentials.json','model_context','planning_sessions','model_responses','venv'}
 # Sorted depth-first order and a cursor in that order; no full-tree materialization.
 found=not CURSOR
-for directory,dirs,files in os.walk(root,followlinks=False):
+# A failed traversal is not evidence that the previously observed paths were deleted.
+def fail_walk(error):
+ raise error
+for directory,dirs,files in os.walk(root,followlinks=False,onerror=fail_walk):
  dirs[:]=sorted(v for v in dirs if not v.startswith('.') and v.lower() not in excluded and not (pathlib.Path(directory)/v).is_symlink())
  for name in sorted(files):
   p=pathlib.Path(directory)/name; relative=p.relative_to(root).as_posix()
@@ -165,17 +169,26 @@ if not state.exists():
 else:
  s=json.loads(state.read_text())
  if s.get('task_id')!=TASK: raise ValueError('Remote task identity mismatch')
- actual=subprocess.run(['ps','-p',str(s['pid']),'-o','lstart='],capture_output=True,text=True).stdout.strip()
- if actual==s.get('process_created'):
+ def live_group():
+  rows=subprocess.run(['ps','-eo','pid=,pgid=,stat=,lstart='],capture_output=True,text=True,check=True).stdout.splitlines()
+  members={}
+  for line in rows:
+   fields=line.split(maxsplit=3)
+   if len(fields)==4 and fields[1]==str(s['pid']) and not fields[2].startswith('Z'):
+    members[int(fields[0])]=fields[3].strip()
+  return members
+ members=live_group()
+ def matches(pid,created):
+  return bool(created) and members.get(pid)==created
+ if matches(s['pid'],s.get('process_created')) or matches(s.get('command_pid'),s.get('command_created')):
   try:
    os.killpg(s['pid'],signal.SIGTERM); os.killpg(s['pid'],signal.SIGCONT)
   except ProcessLookupError: pass
   time.sleep(.2)
-  try: os.killpg(s['pid'],signal.SIGKILL)
-  except ProcessLookupError: pass
- def live_group():
-  rows=subprocess.run(['ps','-eo','pid=,pgid=,stat='],capture_output=True,text=True,check=True).stdout.splitlines()
-  return [line for line in rows if len(line.split())>=3 and line.split()[1]==str(s['pid']) and not line.split()[2].startswith('Z')]
+  # Recheck a member from the verified group before escalating.
+  if any(matches(pid,created) for pid,created in live_group().items()):
+   try: os.killpg(s['pid'],signal.SIGKILL)
+   except ProcessLookupError: pass
  for _ in range(60):
   if not live_group(): break
   time.sleep(.05)
@@ -276,6 +289,7 @@ def execute_remote(config, workspace, output, env=None, require_metrics=False):
                 manifest_cursor=observed.get('next_cursor') or ''
             except Exception:
                 capture(os.environ.get('FOREST_RUN_ID'),None,os.environ.get('FOREST_ATTEMPT_ID'))
+                manifest_cursor=''
             last_observation=time.monotonic()
         chunk = runner.output(job, offset)
         if chunk['text']: print(chunk['text'], end='', flush=True)

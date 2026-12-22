@@ -2,8 +2,11 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import time
+from contextlib import suppress
 from unittest.mock import patch
 
 import pytest
@@ -116,6 +119,64 @@ def test_remote_environment_handoff(tmp_path, case):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='Remote supervision uses POSIX process groups')
+@pytest.mark.parametrize('receipt', ['matching', 'legacy', 'mismatched'])
+def test_remote_stop_after_supervisor_is_lost(tmp_path, receipt):
+    from runners.remote import RemoteRunner
+
+    class LocalTransport(RemoteRunner):
+        def command(self, argv, timeout=30):
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+            if result.returncode:
+                raise RuntimeError(result.stderr)
+            return result.stdout
+
+    runner = LocalTransport({'hostname': 'example.invalid', 'username': 'test'})
+    code = (
+        "import pathlib, subprocess, sys, time; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']); "
+        "pathlib.Path('child.pid').write_text(str(child.pid)); time.sleep(20)"
+    )
+    job = runner.start([sys.executable, '-c', code], str(tmp_path))
+    try:
+        deadline = time.monotonic() + 5
+        child_path = tmp_path / 'child.pid'
+        state_path = Path(job['folder']) / 'state.json'
+        while time.monotonic() < deadline:
+            state = json.loads(state_path.read_text())
+            child_text = child_path.read_text() if child_path.exists() else ''
+            if state.get('command_pid') and child_text:
+                break
+            time.sleep(.05)
+        else:
+            pytest.fail('The test command and its child did not start')
+        child = int(child_text)
+        assert os.getpgid(child) == job['pid']
+        if receipt == 'legacy':
+            state.pop('command_created', None)
+        elif receipt == 'mismatched':
+            state['command_created'] = 'Different process start time'
+        if receipt != 'matching':
+            state_path.write_text(json.dumps(state))
+        os.kill(job['pid'], signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while runner.status(job)['status'] != 'lost' and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert runner.status(job)['status'] == 'lost'
+
+        if receipt != 'matching':
+            with pytest.raises(RuntimeError, match='Remote process group stop remains unconfirmed'):
+                runner.stop(job)
+            assert os.getpgid(child) == job['pid']
+        else:
+            stopped = runner.stop(job)
+            assert stopped['status'] == 'cancelled'
+            assert stopped['stop_confirmed'] is True
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(job['pid'], signal.SIGKILL)
+
+
 @pytest.mark.parametrize('kind', ['command', 'experiment'])
 def test_remote_environment_through_actual_worker(tmp_path, kind):
     """Real API, DB, worker and supervisor; only SSH/SCP transport runs locally."""
@@ -170,6 +231,73 @@ def test_remote_environment_through_actual_worker(tmp_path, kind):
         harness.cleanup()
 
 
+def observe_missing_workspace(directory):
+    from sqlalchemy import select
+    from runners.remote import RemoteRunner, execute_remote
+    from services.api.db import Project, Session, TaskRun, migrate
+    from services.observation.models import ObservationScope, ObservedFile
+
+    migrate()
+    config = {'remote': {'hostname': 'example.invalid', 'username': 'test', 'workdir': str(directory)},
+              'execution_attempt': {'id': 'attempt'}}
+    with Session.begin() as session:
+        project = Project(name='Remote observation regression')
+        session.add(project)
+        session.flush()
+        run = TaskRun(project_id=project.id, request_id='observe', status='running',
+                      output_path='runs/observe', config=config)
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    os.environ.update(FOREST_RUN_ID=run_id, FOREST_ATTEMPT_ID='attempt')
+    remote, output = directory / 'remote', directory / 'output'
+    remote.mkdir()
+    output.mkdir()
+    (remote / 'metrics.json').write_text('{"value": 7}')
+    (output / 'remote_task.json').write_text(json.dumps({'workdir': str(remote)}))
+
+    class LocalInventory(RemoteRunner):
+        def command(self, argv):
+            return subprocess.check_output([sys.executable, *argv[1:]], text=True)
+
+        def status(self, job):
+            return {'status': 'completed', 'exit_code': 0}
+
+        def output(self, job, offset):
+            return {'text': '', 'offset': offset}
+
+    def saved():
+        with Session() as session:
+            scope = session.scalar(select(ObservationScope).where(
+                ObservationScope.kind == 'remote_workspace',
+                ObservationScope.object_id == run_id))
+            row = session.scalar(select(ObservedFile).where(ObservedFile.scope_id == scope.id))
+            return scope.coverage, scope.scan_generation, row.state, row.content
+
+    with patch('runners.remote.RemoteRunner', LocalInventory):
+        execute_remote(config, directory, output)
+        assert saved() == ('complete', 1, 'available', b'{"value": 7}')
+        remote.rename(directory / 'unmounted')
+        execute_remote(config, directory, output)
+        assert saved() == ('unavailable', 1, 'available', b'{"value": 7}')
+        remote.mkdir()
+        execute_remote(config, directory, output)
+        assert saved() == ('complete', 2, 'deleted', None)
+
+
+def test_remote_observation_preserves_files_when_workspace_disappears(tmp_path):
+    env = {**os.environ, 'FOREST_DATA_DIR': str(tmp_path / 'data'),
+           'FOREST_DATABASE_URL': 'sqlite:///' + str(tmp_path / 'isolated.db'),
+           'FOREST_MODEL': '', 'PYTHONPATH': str(ROOT)}
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()),
+                             'observe_missing_workspace', str(tmp_path)],
+                            cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 if __name__ == '__main__':
-    assert sys.argv[1] in CASES
-    environment_case(sys.argv[1], Path(sys.argv[2]))
+    if sys.argv[1] == 'observe_missing_workspace':
+        observe_missing_workspace(Path(sys.argv[2]))
+    else:
+        assert sys.argv[1] in CASES
+        environment_case(sys.argv[1], Path(sys.argv[2]))

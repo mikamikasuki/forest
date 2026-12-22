@@ -393,6 +393,26 @@ def test_csv_integrity_can_target_actual_verifier_output(workspaces):
     assert check_contract(contract(check), producer, verifier)['verification_status'] == 'accepted'
 
 
+def test_csv_numeric_identity_preserves_large_integers(workspaces):
+    producer, verifier = workspaces
+    csv_path = producer / 'observations.csv'
+    first = 1700000000000000000
+    second = first + 1
+    check = csv_check(required_columns=['tick_ns', 'score'], unique_by=['tick_ns'],
+                      numeric_columns=['tick_ns', 'score'],
+                      expected=[{'tick_ns': first, 'score': 0.5}, {'tick_ns': second, 'score': 0.6}])
+    csv_path.write_text(f'tick_ns,score\n{first},0.5\n{second},0.6\n')
+    result = check_contract(contract(check), producer, verifier)
+    assert result['verification_status'] == 'accepted'
+    assert result['checks'][0]['unique_units'] == 2
+
+    csv_path.write_text(f'tick_ns,score\n{first},0.5\n{first}.0,0.6\n')
+    result = check_contract(contract(check), producer, verifier)
+    assert result['verification_status'] == 'rejected'
+    assert result['checks'][0]['unique_units'] == 1
+    assert 'unique_statistical_unit' in json.dumps(result)
+
+
 def paired_check(**options):
     return {'id': 'paired', 'kind': 'paired_recompute', 'source': 'paired.csv', 'results': 'metrics.json',
             'unit_column': 'patient', 'baseline_column': 'baseline', 'candidate_column': 'candidate',
@@ -595,3 +615,25 @@ def test_comparison_missing_and_difference_checks_aggregate_without_vacuity(work
     assert check_contract(contract(numeric(), missing), producer, verifier)['verification_status'] == 'inconclusive'
     write_json(verifier / 'metrics.json', {'score': 5})
     assert check_contract(contract(numeric(), missing), producer, verifier)['verification_status'] == 'rejected'
+
+
+@pytest.mark.parametrize('body,status', [('a,0.5\n', 'accepted'), ('a,0.5\na,0.6\n', 'rejected')])
+def test_csv_integrity_null_expected_matches_omitted_matrix(workspaces, body, status):
+    producer, verifier = workspaces
+    (producer / 'observations.csv').write_text('id,score\n' + body)
+    check = csv_check(kind='csv_integrity', required_columns=['id', 'score'],
+                      unique_by=['id'], numeric_columns=['score'])
+    check.pop('expected')
+    omitted = check_contract(contract(check), producer, verifier)
+    check['expected'] = None
+    explicit_null = check_contract(contract(check), producer, verifier)
+    assert explicit_null == omitted
+    assert explicit_null['verification_status'] == status
+    assert explicit_null['checks'][0]['expected_cells'] == 0
+
+
+@pytest.mark.parametrize('expected', [None, []])
+def test_csv_coverage_still_requires_nonempty_expected_matrix(workspaces, expected):
+    producer, verifier = workspaces
+    with pytest.raises(ValueError, match='nonempty expected matrix'):
+        check_contract(contract(csv_check(expected=expected)), producer, verifier)

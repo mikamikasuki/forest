@@ -97,7 +97,7 @@ Global configuration defaults to `~/.config/forest/cli.json`. Override its locat
 | `--json` | — | Machine-readable output |
 | `--timeout SECONDS` / `--request-timeout SECONDS` | — | Per-request HTTP timeout |
 
-Put global flags before the command for clear scripts, for example `forest --json --project PROJECT_ID status`. `run wait --timeout` sets the total observation timeout instead of the HTTP timeout; other commands with `--wait` accept `--wait-timeout`.
+Put global flags before the command for clear scripts, for example `forest --json --project PROJECT_ID status`. `run wait --timeout` sets the status observation window. Other commands with `--wait` accept `--wait-timeout`. The CLI only counts status responses received before that deadline. An in-flight HTTP request can finish after the deadline, so the CLI may return later.
 
 ## Projects and configuration files
 

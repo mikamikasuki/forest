@@ -74,6 +74,32 @@ def scenario(case):
                 assert bound.data['stale_dependencies'][0]['target_path']=='/sections/results/paragraphs/2'
                 assert s.get(Figure,fid).status=='needs_update'
             else:assert bound.status=='compiled'
+    elif case == 'deleted_folder_dependencies':
+        endpoint = f'/api/projects/{pid}/file'
+        paths = [str(Path(path)) for path in (
+            'evidence/metrics.csv', 'evidence/nested/detail.csv', 'evidence-other/keep.csv')]
+        for path in paths:
+            response = client.put(endpoint, json={'path': path, 'content': 'value\n1\n'})
+            assert response.status_code == 200, response.text
+        with Session.begin() as s:
+            papers = [PaperDocument(project_id=pid, title=path, status='compiled', data={
+                'dependency_bindings': [{'source_kind': 'file', 'source_id': path,
+                                         'target_path': '/sections/results'}]}) for path in paths]
+            s.add_all(papers)
+            s.flush()
+            paper_ids = [paper.id for paper in papers]
+        response = client.delete(endpoint, params={'path': 'evidence'})
+        assert response.status_code == 200, response.text
+        for path in paths[:2]:
+            response = client.get(endpoint, params={'path': path})
+            assert response.status_code == 404, response.text
+        with Session() as s:
+            for path, paper_id in zip(paths[:2], paper_ids[:2]):
+                paper = s.get(PaperDocument, paper_id)
+                assert paper.status == 'needs_update', path
+                assert any(item['source_id'] == path and item['target_path'] == '/sections/results'
+                           for item in paper.data['stale_dependencies'])
+            assert s.get(PaperDocument, paper_ids[2]).status == 'compiled'
     elif case == 'rejected_consumption':
         from services.interventions.controls import decision_gate, answer_decision, consume_decision
         with Session.begin() as s:
@@ -178,7 +204,7 @@ def scenario(case):
     print('PASS', case)
 
 
-CASES = ['rejected_consumption', 'stale_agent', 'tools', 'dependencies', 'layout_dependencies', 'portable_history', 'resume_visibility', *[
+CASES = ['rejected_consumption', 'stale_agent', 'tools', 'dependencies', 'layout_dependencies', 'deleted_folder_dependencies', 'portable_history', 'resume_visibility', *[
     f'stop_{entry}_{status}' for entry in ('single', 'batch', 'proposal')
     for status in ('queued', 'paused', 'running')]]
 

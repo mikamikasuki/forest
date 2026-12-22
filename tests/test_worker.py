@@ -289,6 +289,234 @@ def test_worker_claim_locks_project_before_task_run(monkeypatch):
     assert events == [("project", "project-id"), "run"]
 
 
+def test_retention_preserves_inputs_of_queued_runs(tmp_path):
+    import sqlite3
+
+    h = Harness(tmp_path)
+    try:
+        h.start_api()
+        project = h.request("POST", "/api/projects", json={
+            "name": "Queued input retention",
+            "goal": "Preserve the exact queued input across storage cleanup",
+            "budget": {"max_runs": 6, "seconds": 120, "allow_paid": False},
+        })
+        graph_path = f"/api/projects/{project['id']}/graph"
+
+        def add_command(title, source, inputs=None):
+            graph = h.request("GET", graph_path)
+            node_id = str(uuid.uuid4())
+            result = h.request("POST", graph_path + "/commands", json={
+                "request_id": str(uuid.uuid4()),
+                "expected_revision": graph["revision"],
+                "operation": "add_node",
+                "params": {
+                    "id": node_id, "branch_id": graph["branches"][0]["id"],
+                    "type": "experiment", "title": title, "inputs": inputs or [],
+                    "config": {"kind": "command", "command": [sys.executable, "-c", source]},
+                },
+            })
+            return next(node for node in result["graph"]["nodes"] if node["id"] == node_id)
+
+        producer = add_command("Producer", "from pathlib import Path; Path('sample.csv').write_text('7')")
+        unused = add_command("Unrelated producer", "print('unreferenced')")
+        h.start_worker()
+        produced = h.terminal(h.launch(producer))
+        unreferenced = h.terminal(h.launch(unused))
+        assert produced["status"] == unreferenced["status"] == "completed"
+        h.stop(h.worker)
+        with sqlite3.connect(tmp_path / "integration.db") as db:
+            db.executemany("UPDATE task_runs SET finished_at = '2000-01-01T00:00:00+00:00' WHERE id = ?",
+                           [(produced["id"],), (unreferenced["id"],)])
+
+        consumer = add_command("Consumer", "from pathlib import Path; Path('checked.txt').write_text("
+                               "Path('sample.csv').read_text())",
+                               [{"node_id": producer["id"], "path": "sample.csv"}])
+        queued = h.launch(consumer)
+        assert queued["status"] == "queued" and queued["dependencies"] == [produced["id"]]
+
+        cleanup = {"project_id": project["id"], "days": 30}
+        assert h.request("POST", "/api/settings/cleanup", json=cleanup) == {"deleted_runs": 1}
+        assert not h.output(unreferenced).exists()
+        assert h.run(produced)["status"] == "completed"
+        assert (h.output(produced) / "workspace" / "sample.csv").read_text() == "7"
+
+        h.start_worker()
+        completed = h.terminal(queued)
+        assert completed["status"] == "completed", completed
+        assert (h.output(completed) / "workspace" / "checked.txt").read_text() == "7"
+
+        assert h.request("POST", "/api/settings/cleanup", json=cleanup) == {"deleted_runs": 1}
+        assert not h.output(produced).exists()
+    finally:
+        h.cleanup()
+
+
+@pytest.mark.parametrize("explicit_edge", [False, True])
+def test_insert_before_runs_file_producer_first(actual_worker, explicit_edge):
+    h = actual_worker
+    project, producer = h.project_node(seconds=0.5)
+    graph_path = f"/api/projects/{project['id']}/graph"
+
+    def graph_command(operation, params, targets=()):
+        graph = h.request("GET", graph_path)
+        return h.request("POST", graph_path + "/commands", json={
+            "request_id": str(uuid.uuid4()), "expected_revision": graph["revision"],
+            "operation": operation, "targets": list(targets), "params": params,
+        })
+
+    consumer_id, checkpoint_id = str(uuid.uuid4()), str(uuid.uuid4())
+    binding = {"node_id": producer["id"], "path": "metrics.json", "destination": "input.json"}
+    graph_command("add_node", {
+        "id": consumer_id, "type": "analysis", "title": "Consume metrics", "inputs": [binding],
+        "config": {"kind": "command", "command": [
+            sys.executable, "-c",
+            "from pathlib import Path; Path('copied.json').write_bytes(Path('input.json').read_bytes())",
+        ]},
+    })
+    if explicit_edge:
+        graph_command("add_dependency", {"source": producer["id"], "target": consumer_id})
+    inserted = graph_command("insert_before", {"node": {
+        "id": checkpoint_id, "type": "experiment", "title": "Checkpoint",
+        "config": {"kind": "command", "command": [sys.executable, "-c", "print('checkpoint')"]},
+    }}, [consumer_id])
+    consumer = next(node for node in inserted["graph"]["nodes"] if node["id"] == consumer_id)
+    assert consumer["inputs"] == [binding]
+
+    result = h.request("POST", f"/api/nodes/{checkpoint_id}/run", json={
+        "request_id": str(uuid.uuid4()), "scope": "to_here",
+    })
+    scheduled = result.get("runs", [result])
+    assert [run["node_id"] for run in scheduled] == [producer["id"], checkpoint_id]
+    producer_run, checkpoint_run = scheduled
+    assert checkpoint_run["dependencies"] == [producer_run["id"]]
+    assert h.terminal(checkpoint_run)["status"] == "completed"
+    assert h.run(producer_run)["status"] == "completed"
+
+    consumer_run = h.terminal(h.launch(consumer))
+    assert consumer_run["status"] == "completed"
+    produced = h.output(producer_run) / "workspace" / "metrics.json"
+    consumed = h.output(consumer_run) / "workspace" / "copied.json"
+    assert consumed.read_bytes() == produced.read_bytes()
+
+
+@pytest.mark.parametrize("explicit_edge", [False, True])
+def test_split_rebinds_file_consumers_to_final_step(actual_worker, explicit_edge):
+    h = actual_worker
+    project = h.request("POST", "/api/projects", json={
+        "name": "Split output rebinding",
+        "goal": "Keep file inputs connected after splitting a producer",
+        "budget": {"max_runs": 8, "seconds": 120, "allow_paid": False},
+    })
+    graph_path = f"/api/projects/{project['id']}/graph"
+
+    def graph_command(operation, params, targets=()):
+        graph = h.request("GET", graph_path)
+        return h.request("POST", graph_path + "/commands", json={
+            "request_id": str(uuid.uuid4()), "expected_revision": graph["revision"],
+            "operation": operation, "targets": list(targets), "params": params,
+        })
+
+    def step(title, source, **fields):
+        return {"id": str(uuid.uuid4()), "type": "experiment", "title": title,
+                "config": {"kind": "command", "command": [sys.executable, "-c", source]},
+                **fields}
+
+    def run(node):
+        result = h.terminal(h.launch(node))
+        assert result["status"] == "completed", result
+        return h.output(result) / "workspace"
+
+    producer = step("Producer", "from pathlib import Path; Path('sample.csv').write_text('7')")
+    binding = {"node_id": producer["id"], "path": "sample.csv", "destination": "input.csv"}
+    consumer = step("Consumer", "from pathlib import Path; Path('checked.txt').write_text("
+                    "Path('input.csv').read_text())", inputs=[binding])
+    graph_command("add_node", producer)
+    graph_command("add_node", consumer)
+    if explicit_edge:
+        graph_command("add_dependency", {"source": producer["id"], "target": consumer["id"]})
+    original_output = run(producer)
+    assert (run(consumer) / "checked.txt").read_text() == "7"
+
+    first = step("First step", "print('preparation')")
+    final = step("Final step", "from pathlib import Path; Path('sample.csv').write_text('99')")
+    split = graph_command("split_node", {"parts": [first, final]}, [producer["id"]])
+    nodes = {node["id"]: node for node in split["graph"]["nodes"]}
+    rebound = nodes[consumer["id"]]["inputs"][0]
+    assert rebound == {**binding, "node_id": final["id"], "previous_node_id": producer["id"],
+                       "needs_rebinding": True}
+    assert nodes[producer["id"]]["archived"]
+    assert (original_output / "sample.csv").read_text() == "7"
+    assert sum(edge["source"] == final["id"] and edge["target"] == consumer["id"]
+               for edge in split["graph"]["edges"]) == int(explicit_edge)
+
+    run(first)
+    run(final)
+    graph_command("edit_node", {"inputs": [{**binding, "node_id": final["id"]}]}, [consumer["id"]])
+    assert (run(consumer) / "checked.txt").read_text() == "99"
+
+
+@pytest.mark.parametrize("explicit_edge", [False, True])
+@pytest.mark.parametrize("mapped", [False, True])
+def test_reparent_handles_file_only_parent(actual_worker, explicit_edge, mapped):
+    h = actual_worker
+    project = h.request("POST", "/api/projects", json={
+        "name": "File-only reparent",
+        "goal": "Use the new parent's output, or require a binding review",
+        "budget": {"max_runs": 6, "seconds": 120, "allow_paid": False},
+    })
+    graph_path = f"/api/projects/{project['id']}/graph"
+
+    def command(operation, params, targets=()):
+        graph = h.request("GET", graph_path)
+        return h.request("POST", graph_path + "/commands", json={
+            "request_id": str(uuid.uuid4()), "expected_revision": graph["revision"],
+            "operation": operation, "targets": list(targets), "params": params,
+        })
+
+    def add_step(title, source, **fields):
+        node = {"id": str(uuid.uuid4()), "type": "experiment", "title": title,
+                "config": {"kind": "command", "command": [sys.executable, "-c", source]},
+                **fields}
+        command("add_node", node)
+        return node
+
+    def run(node):
+        result = h.terminal(h.launch(node))
+        assert result["status"] == "completed", result
+        return h.output(result) / "workspace"
+
+    def producer(value):
+        return add_step(f"Producer {value}",
+                        f"from pathlib import Path; Path('sample.csv').write_text({value!r})")
+
+    old, new = producer("7"), producer("99")
+    binding = {"node_id": old["id"], "path": "sample.csv", "destination": "input.csv"}
+    consumer = add_step("Consumer", "from pathlib import Path; Path('checked.txt').write_text("
+                        "Path('input.csv').read_text())", inputs=[binding])
+    if explicit_edge:
+        command("add_dependency", {"source": old["id"], "target": consumer["id"]})
+    run(old)
+    run(new)
+    assert (run(consumer) / "checked.txt").read_text() == "7"
+
+    params = {"parent_id": new["id"]}
+    if mapped:
+        params["input_map"] = {old["id"]: new["id"]}
+    result = command("reparent_subtree", params, [consumer["id"]])
+    rebound = next(node["inputs"][0] for node in result["graph"]["nodes"]
+                   if node["id"] == consumer["id"])
+    if mapped:
+        assert (run(consumer) / "checked.txt").read_text() == "99"
+        assert rebound == {**binding, "node_id": new["id"]}
+    else:
+        launch = h.client.post(f"/api/nodes/{consumer['id']}/run",
+                               json={"request_id": str(uuid.uuid4()), "scope": "single"})
+        assert launch.status_code == 409, launch.text
+        assert "INPUT_UNAVAILABLE" in launch.text
+        assert rebound == {**binding, "needs_rebinding": True}
+        assert result["impact"]["input_bindings_required"][0]["node_id"] == consumer["id"]
+
+
 def test_real_process_survives_client_close_and_api_restart(actual_worker):
     h = actual_worker
     _, node = h.project_node(seconds=3)
@@ -1083,6 +1311,67 @@ def test_historical_retry_does_not_shadow_current_verified_producer(actual_worke
     assert h.terminal(consumed)['status'] == 'completed'
 
 
+def test_retry_of_recreated_node_keeps_old_output_historical(actual_worker):
+    h = actual_worker
+    project, node = h.project_node(seconds=1)
+    marker = h.directory / ("recreated-retry-" + str(uuid.uuid4()))
+    old_config = {"kind": "command", "timeout": 10, "command": [sys.executable, "-c",
+        "import sys; from pathlib import Path; p=Path(sys.argv[1]); existed=p.exists(); "
+        "p.touch(); Path('sample.txt').write_text('old'); sys.exit(0 if existed else 7)",
+        str(marker)]}
+    new_config = {"kind": "command", "timeout": 10, "command": [sys.executable, "-c",
+        "from pathlib import Path; Path('sample.txt').write_text('replacement')"]}
+    graph_path = f"/api/projects/{project['id']}/graph"
+
+    def command(operation, params, targets=()):
+        graph = h.request("GET", graph_path)
+        return h.request("POST", graph_path + "/commands", json={
+            "request_id": str(uuid.uuid4()), "expected_revision": graph["revision"],
+            "operation": operation, "targets": list(targets), "params": params,
+        })
+
+    def retry(run):
+        retried = h.request("POST", f"/api/runs/{run['id']}/retry",
+                            json={"request_id": str(uuid.uuid4())})
+        assert h.terminal(retried)["status"] == "completed"
+        assert (h.output(retried) / "workspace" / "sample.txt").read_text() == "old"
+        return retried
+
+    def current_node():
+        return h.request("GET", f"/api/nodes/{node['id']}")
+
+    command("delete_node", {}, [node["id"]])
+    identity = {"id": node["id"], "branch_id": node["branch_id"], "type": "experiment"}
+    command("add_node", {**identity, "title": "Original", "config": old_config})
+    source = h.launch(node)
+    assert h.terminal(source)["status"] == "failed"
+    command("delete_node", {}, [node["id"]])
+    command("add_node", {**identity, "title": "Replacement", "config": new_config})
+    replacement = current_node()
+    assert replacement["revision"] == source["node_revision"]
+
+    historical = retry(source)
+    fields = ("execution_status", "latest_run_id", "last_run_id", "results_current", "outputs", "config")
+    assert {key: current_node().get(key) for key in fields} == {key: replacement.get(key) for key in fields}
+
+    consumer = {"id": str(uuid.uuid4()), "type": "analysis", "title": "Read producer output",
+                "config": {"kind": "command", "command": [sys.executable, "-c",
+                    "from pathlib import Path; assert Path('input.txt').read_text() == 'replacement'"]},
+                "inputs": [{"node_id": node["id"], "path": "sample.txt", "destination": "input.txt"}]}
+    command("add_node", consumer)
+    launch = h.client.post(f"/api/nodes/{consumer['id']}/run",
+                           json={"request_id": str(uuid.uuid4()), "scope": "single"})
+    assert launch.status_code == 409 and "INPUT_UNAVAILABLE" in launch.text, launch.text
+
+    live = h.launch(node)
+    assert h.terminal(live)["status"] == "completed"
+    retry(historical)
+    assert current_node()["last_run_id"] == live["id"]
+    downstream = h.launch(consumer)
+    assert downstream["dependencies"] == [live["id"]]
+    assert h.terminal(downstream)["status"] == "completed"
+
+
 def test_same_revision_retry_remains_current(actual_worker):
     h = actual_worker
     _, node = h.project_node(seconds=1)
@@ -1587,3 +1876,34 @@ def test_cancel_at_real_debug_checkpoint_terminates_stopped_process(actual_worke
     wait_until(lambda: not psutil.pid_exists(stopped["pid"]) or psutil.Process(stopped["pid"]).status() == psutil.STATUS_ZOMBIE)
     assert h.run(run)["status"] == "cancelled"
     assert not (h.output(run) / "workspace" / "checkpoint_output.txt").exists()
+
+
+def test_lineage_keeps_a_saved_file_visible_after_working_file_is_removed(actual_worker):
+    h = actual_worker
+    project, node = h.project_node(seconds=1)
+    project_id = project["id"]
+    branch = h.request("GET", f"/api/projects/{project_id}/graph")["branches"][0]
+    path = str(Path(branch["workspace"]) / "input.csv")
+    original_content = "sample,value\nexample,2\n"
+    endpoint = f"/api/projects/{project_id}/file"
+    h.request("PUT", endpoint, json={"path": path, "content": original_content, "expected_revision": 0})
+
+    run = h.terminal(h.launch(node))
+    assert run["status"] == "completed"
+    saved = h.output(run) / "workspace" / "input.csv"
+    assert saved.read_text() == original_content
+    lineage_url = f"/api/runs/{run['id']}/lineage"
+
+    def record():
+        return next(item for item in h.request("GET", lineage_url)["runs"] if item["id"] == run["id"])
+
+    matched = record()
+    assert matched["current"] is True
+    assert {"path": "input.csv", "current": True, "status": "matches_working_file"} in matched["source_freshness"]
+
+    h.request("DELETE", endpoint, params={"path": path})
+    missing = record()
+    assert missing["current"] == matched["current"]
+    assert {"path": "input.csv", "current": False, "status": "missing_from_working_workspace"} in missing["source_freshness"]
+    assert any(item["path"].endswith("/workspace/input.csv") for item in missing["files"])
+    assert saved.read_text() == original_content
