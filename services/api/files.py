@@ -593,7 +593,9 @@ def project_export(s,p,selection=None):
             elif f.is_file() and not f.is_symlink() and f.name=='config.json' and not any(part.startswith('.') for part in f.relative_to(root).parts):
                 if selection and not any(rel.startswith(x) for x in selection): continue
                 try:
-                    value=json.loads(f.read_text()); value.pop('provider_snapshot',None); value.pop('credential_ref',None); z.writestr('files/'+rel,json.dumps(value))
+                    value=json.loads(f.read_text())
+                    if isinstance(value,dict): value.pop('provider_snapshot',None); value.pop('credential_ref',None)
+                    z.writestr('files/'+rel,json.dumps(value))
                 except (ValueError,UnicodeDecodeError): pass
     return out.getvalue()
 @router.post('/api/projects/{ident}/export')
