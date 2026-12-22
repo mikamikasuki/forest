@@ -190,6 +190,12 @@ def compile_paper(directory, source_name="paper.tex", timeout=180, *, repair_lay
             "preflight": report, "preflight_path": str(directory / 'layout_preflight.json'), **evidence}
 
 
+def cited_keys(source):
+    """Keys of the citation commands, including starred and [note] forms such as \\citep[see][p.~3]{key}."""
+    return [key.strip() for keys in re.findall(r"\\cite\w*\*?(?:\[[^]]*\]\s*)*\{([^}]+)\}", source)
+            for key in keys.split(",")]
+
+
 def check_paper(directory, source_name="paper.tex"):
     from research.paper.evidence import resolve_pointer
     directory = Path(directory)
@@ -199,10 +205,9 @@ def check_paper(directory, source_name="paper.tex"):
         issues.append({"code": "placeholder", "line": source[:match.start()].count("\n") + 1, "message": match.group()})
     bibliography = (directory / "references.bib").read_text() if (directory / "references.bib").exists() else ""
     keys = set(re.findall(r"@\w+\s*\{\s*([^,]+),", bibliography))
-    for match in re.finditer(r"\\cite\w*\{([^}]+)\}", source):
-        for key in match.group(1).split(","):
-            if key.strip() not in keys:
-                issues.append({"code": "missing_citation", "message": key.strip()})
+    for key in cited_keys(source):
+        if key not in keys:
+            issues.append({"code": "missing_citation", "message": key})
     for figure in re.findall(r"\\includegraphics(?:\[[^]]*\])?\{([^}]+)\}", source):
         if not (directory / figure).is_file():
             issues.append({"code": "missing_figure", "message": figure})
