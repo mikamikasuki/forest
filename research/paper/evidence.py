@@ -9,8 +9,12 @@ from pathlib import Path
 import re
 import shutil
 
+from research.literature.sources import bibtex
 from research.validation.protocol import validate_claims
 from research.paper.writing import review_defensive_writing
+
+# Where a source was published; needed only to print its reference.
+_PUBLICATION_FIELDS = ('type', 'journal', 'volume', 'number', 'pages', 'publisher', 'editors')
 
 
 def _numbers(value, pointer=''):
@@ -261,6 +265,7 @@ def collect_evidence(runs, sources=None, claims=None, *, required_run_ids=None, 
         bundle['sources'].append({'id': source_id, 'title': title,
                                    'url': data.get('url', ''), 'doi': data.get('doi', ''),
                                    'authors': data.get('authors', []), 'year': data.get('year'),
+                                   **{field: data[field] for field in _PUBLICATION_FIELDS if data.get(field)},
                                    'abstract': data.get('abstract', ''),
                                    'reading_scope': 'supplied_passage_excerpts' if passages else 'retrieved_metadata_and_available_abstract',
                                    'declared_reading_scope': data.get('reading_scope', data.get('read_scope', 'retrieved_metadata_and_available_abstract')),
@@ -537,17 +542,8 @@ def write_manuscript(output_dir, evidence, draft, title=None, template='article'
                             for index, section in enumerate(draft['sections']))
     appendices = ('\n\\appendix\n' + '\n\n'.join(render_section(section, render, lambda text: render(text, True), figure_paths, block_plans, plan['config']['columns'], index, True)
                                                  for index, section in enumerate(draft.get('appendices', [])))) if draft.get('appendices') else ''
-    bib = []
-    for key in report['referenced_sources']:
-        item = sources[key]
-        authors = item.get('authors') or []
-        if isinstance(authors, str):
-            author = authors
-        else:
-            author = ' and '.join(a if isinstance(a, str) else ' '.join(str(a.get(k, '')) for k in ('given', 'family')).strip() for a in authors)
-        fields = {'title': item['title'], 'author': author, 'year': item.get('year'),
-                  'url': item.get('url'), 'doi': item.get('doi')}
-        bib.append('@misc{' + citations[key] + ',\n' + ',\n'.join(f'  {field}={{{tex(value)}}}' for field, value in fields.items() if value) + '\n}')
+    bib = bibtex([{**sources[key], 'citation_key': citations[key]} for key in report['referenced_sources']],
+                 escape=tex, default_type='misc')
     bibliography = '\n\\bibliographystyle{plainnat}\n\\bibliography{references}\n' if bib else ''
     source = ('\\documentclass[11pt]{article}\n\\usepackage[margin=1in]{geometry}\n'
               '\\usepackage{amsmath,amssymb,booktabs,graphicx,hyperref,natbib,array,longtable}\n'
@@ -557,7 +553,7 @@ def write_manuscript(output_dir, evidence, draft, title=None, template='article'
               '\\author{}\n\\date{}\n\\begin{document}\n\\maketitle\n\\begin{abstract}\n' + render(draft['abstract']) +
               '\n\\end{abstract}\n\n' + sections + '\n\n\\section{Conclusion}\n' + render(draft['conclusion']) + bibliography + appendices + '\n\\end{document}\n')
     (output / 'paper.tex').write_text(source)
-    (output / 'references.bib').write_text('\n\n'.join(bib))
+    (output / 'references.bib').write_text(bib)
     (output / 'results_macros.tex').write_text('\n'.join(macros) + '\n')
     (output / 'bindings.json').write_text(json.dumps(bindings, indent=2))
     (output / 'figure_bindings.json').write_text(json.dumps(figure_bindings, indent=2))

@@ -108,7 +108,12 @@ def unique_citation_key(preferred: str, used: set[str]) -> str:
     return key
 
 
-def bibtex(records: list[dict]) -> str:
+def bibtex(records: list[dict], *, escape=_bib_escape, default_type: str = "article") -> str:
+    """Render records as BibTeX entries.
+
+    ``default_type`` applies to records that name neither a journal nor a
+    known publication type.
+    """
     entries = []
     for i, record in enumerate(records):
         authors = _author_names(record.get("authors"))
@@ -120,7 +125,7 @@ def bibtex(records: list[dict]) -> str:
         ):
             entry_type = "book"
         else:
-            entry_type = "article"
+            entry_type = "article" if record.get("journal") else default_type
         key = record.get("citation_key") or default_citation_key(record, i)
         fields = {"title": record.get("title"), "author": " and ".join(authors), "year": record.get("year"), "doi": record.get("doi"), "url": record.get("url"), "journal": record.get("journal"), "volume": record.get("volume"), "number": record.get("number"), "pages": record.get("pages")}
         if entry_type == "inproceedings":
@@ -131,7 +136,7 @@ def bibtex(records: list[dict]) -> str:
             fields["publisher"] = record.get("publisher")
             if not authors:
                 fields["editor"] = " and ".join(_author_names(record.get("editors")))
-        entries.append("@" + entry_type + "{" + key + ",\n" + ",\n".join(f"  {k} = {{{_bib_escape(v)}}}" for k, v in fields.items() if v) + "\n}")
+        entries.append("@" + entry_type + "{" + key + ",\n" + ",\n".join(f"  {k} = {{{escape(v)}}}" for k, v in fields.items() if v) + "\n}")
     return "\n\n".join(entries)
 
 
