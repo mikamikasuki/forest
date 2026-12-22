@@ -2573,6 +2573,31 @@ Success `200`: `application/json`: `ShareCreated`.
 
 Known domain failures: `404` NOT_FOUND.
 
+#### `GET /api/projects/{ident}/shares`
+
+Owner only. List active and revoked shares newest first without tokens, URLs or selection data.
+
+| Parameter | Location | Type | Required | Default / description |
+| --- | --- | --- | --- | --- |
+| `ident` | path | string | yes |  |
+
+Success `200`: `application/json`: `object[]`.
+
+Known domain failures: `401` UNAUTHORIZED; `403` ORIGIN_DENIED; `404` NOT_FOUND.
+
+#### `DELETE /api/projects/{ident}/shares/{share_id}`
+
+Owner only. Disable the project's share by its management ID. Repeating a revocation succeeds.
+
+| Parameter | Location | Type | Required | Default / description |
+| --- | --- | --- | --- | --- |
+| `ident` | path | string | yes |  |
+| `share_id` | path | string | yes |  |
+
+Success `200`: `application/json`: `object`.
+
+Known domain failures: `401` UNAUTHORIZED; `403` ORIGIN_DENIED; `404` NOT_FOUND.
+
 #### `DELETE /api/shares/{token}`
 
 Require an already-valid owner cookie or bearer token even on trusted loopback; the public-prefix middleware shortcut does not authorize revocation. Disable the share and return revoked:true.
