@@ -2981,6 +2981,89 @@ def case_library_import_exports_crossref_proceedings_with_persisted_publication_
     assert exported.fields["pages"] == "10-18"
 
 
+def case_run_priority_rejects_invalid_values_without_side_effects(client, app):
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from services.api.db import Event, EventSequence, Session
+
+    project = create(client)
+    node = add_node(client, project, config={"kind": "command", "command": [sys.executable, "-c", "pass"]})
+    queued = ok(client.post(f"/api/nodes/{node['id']}/run", json={"scope": "single"}))
+    run_url = f"/api/runs/{queued['id']}"
+    ok(client.post(run_url + "/priority", json={"priority": 9}))
+
+    def event_state():
+        with Session() as session:
+            cursor = session.get(EventSequence, project["id"]).sequence
+            sequences = tuple(session.scalars(select(Event.sequence)
+                .where(Event.project_id == project["id"]).order_by(Event.sequence)))
+            return cursor, sequences
+
+    before_run = ok(client.get(run_url))
+    before_events = event_state()
+    requests = TestClient(app, raise_server_exceptions=False)
+    try:
+        requests.cookies.update(client.cookies)
+        responses = []
+        for value in ("high", None, [], {}, True, False, 2.5, -2.5, "2.5"):
+            response = requests.post(run_url + "/priority", json={"priority": value})
+            responses.append((value, response, ok(client.get(run_url)), event_state()))
+        for value in ("1.0000000000000001", "1e-400"):
+            response = requests.post(
+                run_url + "/priority", content=f'{{"priority":{value}}}',
+                headers={"Content-Type": "application/json"},
+            )
+            responses.append((value, response, ok(client.get(run_url)), event_state()))
+    finally:
+        requests.close()
+    assert all(response.status_code == 422 for _, response, _, _ in responses), [
+        (value, response.status_code, response.json().get("detail")) for value, response, _, _ in responses
+    ]
+    for value, response, saved_run, saved_events in responses:
+        detail = response.json()["detail"]
+        assert detail["code"] == "INVALID_PRIORITY"
+        assert detail["retryable"] is False
+        assert "priority" in detail["message"]
+        assert saved_run == before_run, value
+        assert saved_events == before_events, value
+
+
+def case_run_priority_preserves_integer_values_and_default(client, app):
+    project = create(client)
+    node = add_node(client, project, config={"kind": "command", "command": [sys.executable, "-c", "pass"]})
+    queued = ok(client.post(f"/api/nodes/{node['id']}/run", json={"scope": "single"}))
+    run_url = f"/api/runs/{queued['id']}"
+    for body, expected in (
+        ({"priority": -8}, -8),
+        ({"priority": 9}, 9),
+        ({"priority": "+12"}, 12),
+        ({"priority": -4.0}, -4),
+        ({}, 0),
+    ):
+        changed = ok(client.post(run_url + "/priority", json=body))
+        saved = ok(client.get(run_url))
+        assert changed["priority"] == saved["priority"] == expected
+        assert type(changed["priority"]) is type(saved["priority"]) is int
+        assert changed["status"] == saved["status"] == queued["status"] == "queued"
+
+    for value, expected in (("-12e1", -120), ("1.250e2", 125), ("0e999999999999999999999", 0)):
+        changed = ok(client.post(
+            run_url + "/priority", content=f'{{"priority":{value}}}',
+            headers={"Content-Type": "application/json"},
+        ))
+        saved = ok(client.get(run_url))
+        assert changed["priority"] == saved["priority"] == expected
+        assert type(changed["priority"]) is type(saved["priority"]) is int
+        assert changed["status"] == saved["status"] == queued["status"] == "queued"
+
+    skipped = ok(client.post(
+        run_url + "/skip", content='{"priority":1.0000000000000001}',
+        headers={"Content-Type": "application/json"},
+    ))
+    assert skipped["status"] == "skipped"
+    assert skipped["priority"] == saved["priority"]
+
+
 def case_graph_command_shape_validation(client, app):
     from fastapi.testclient import TestClient
     from services.api.db import Session, CommandReceipt, TaskRun

@@ -6201,8 +6201,12 @@
             "type": "integer"
           },
           "priority": {
-            "description": "Used by priority, default 0; handler converts with int().",
-            "type": "integer"
+            "default": 0,
+            "description": "Used by priority. Accepts integer-valued JSON numbers and integer strings accepted by int(), including signed values. Defaults to 0 when omitted.",
+            "type": [
+              "integer",
+              "string"
+            ]
           },
           "request_id": {
             "description": "Used by retry; other run actions ignore it.",
@@ -27739,7 +27743,7 @@
     },
     "/api/runs/{ident}/{action}": {
       "post": {
-        "description": "Actions: cancel, pause, resume, retry, skip, priority. retry requires a terminal run and returns a NEW Run. cancel is idempotent for terminal runs. pause accepts queued/waiting/budget_exhausted/running; resume accepts paused/waiting_input/waiting/budget_exhausted plus the documented legacy Agent context failure. skip accepts queued only. priority converts body.priority with int(). Resume can merge Agent budget and context_char_budget (integer >=1000). Return the persisted Run; process actions can fail with 409.",
+        "description": "Actions: cancel, pause, resume, retry, skip, priority. retry requires a terminal run and returns a NEW Run. cancel is idempotent for terminal runs. pause accepts queued/waiting/budget_exhausted/running; resume accepts paused/waiting_input/waiting/budget_exhausted plus the documented legacy Agent context failure. skip accepts queued only. priority requires an integer-valued number or an integer string, defaults to 0 when omitted, and rejects invalid values without changing the run. Resume can merge Agent budget and context_char_budget (integer >=1000). Return the persisted Run; process actions can fail with 409.",
         "operationId": "run_action_api_runs__ident___action__post",
         "parameters": [
           {
@@ -27837,7 +27841,7 @@
                 }
               }
             },
-            "description": "INVALID_RUN_KIND, INVALID_CONTEXT_BUDGET or INVALID_AGENT_BUDGET"
+            "description": "INVALID_RUN_KIND, INVALID_CONTEXT_BUDGET, INVALID_AGENT_BUDGET or INVALID_PRIORITY"
           },
           "500": {
             "content": {

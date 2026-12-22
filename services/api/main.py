@@ -10,10 +10,12 @@ import signal
 import subprocess
 import time
 from contextlib import asynccontextmanager, contextmanager
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import urlparse
 import httpx
 import psutil
+from anyio.from_thread import run as run_async
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, Body
 from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -375,7 +377,7 @@ def run(ident:str):
         r=asdict(get(s,TaskRun,ident)); r['config']={k:v for k,v in r['config'].items() if k!='provider_snapshot'}
         r['tools']=[asdict(t) for t in s.scalars(select(ToolExecution).where(ToolExecution.run_id==ident).order_by(ToolExecution.created_at))]; return r
 @app.post('/api/runs/{ident}/{action}')
-def run_action(ident:str,action:str,body:dict=Body(default={})):
+def run_action(ident:str,action:str,body:dict=Body(default={}),*,request:Request=None):
     if action=='cancel':
         from services.interventions.application import cancel_run
         return cancel_run(ident,body)
@@ -399,7 +401,22 @@ def run_action(ident:str,action:str,body:dict=Body(default={})):
         elif action=='skip':
             if r.status!='queued': error('INVALID_RUN_STATE','Only queued steps may be skipped',409)
             r.status='skipped'; r.finished_at=now()
-        elif action=='priority': r.priority=int(body.get('priority',0))
+        elif action=='priority':
+            priority = body.get('priority', 0)
+            if isinstance(priority, bool) or (isinstance(priority, float) and not priority.is_integer()):
+                error('INVALID_PRIORITY', 'priority must be an integer', 422)
+            try:
+                if isinstance(priority, float) and request is not None:
+                    number = json.loads(run_async(request.body), parse_float=str)['priority']
+                    if priority == 0:
+                        number = number.lower().split('e', 1)[0]
+                    exact = Decimal(number)
+                    if exact != exact.to_integral_value() or (priority == 0 and exact != 0):
+                        raise ValueError
+                    priority = exact
+                r.priority = int(priority)
+            except (TypeError, ValueError, InvalidOperation):
+                error('INVALID_PRIORITY', 'priority must be an integer', 422)
         else: error('UNKNOWN_ACTION','Unknown run action',404)
         n=s.get(Node,r.node_id) if r.node_id else None
         if n and n.extra.get('latest_run_id')==r.id: n.execution_status=r.status
