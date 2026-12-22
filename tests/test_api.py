@@ -1104,6 +1104,60 @@ def case_export_import_reference_roundtrip(client, app):
     assert ok(client.get(f"/api/runs/{new_runs[0]['id']}/output"))["text"] == "actual saved output\n"
 
 
+def case_export_omits_task_environments(client, app):
+    secret = "EXPORT_SECRET_SENTINEL"
+    p = create(client)
+    config = {
+        "kind": "command", "command": ["python", "-c", "print(1)"], "seed": 7,
+        "env": {"PROBE_TOKEN": secret},
+        "remote": {"host": "worker.example", "env": {"REMOTE_TOKEN": secret}},
+        "experiment_config": {"env": {"name": "CartPole-v1"}},
+    }
+    n = add_node(client, p, config=config)
+    run = ok(client.post(f"/api/nodes/{n['id']}/run", json={"request_id": "environment-run"}))
+    from services.api.common import project_dir
+    from services.api.db import Session, TaskRun
+    from services.interventions.models import ActionDecision
+    arguments = {"command": ["python", "train.py"], "cwd": ".", "env": {"AGENT_TOKEN": secret}, "timeout": None}
+    with Session.begin() as session:
+        stored = session.get(TaskRun, run["id"])
+        # A run keeps its environment here so that the worker can start the task.
+        assert stored.config["env"] == {"PROBE_TOKEN": secret}
+        session.add(ActionDecision(
+            project_id=p["id"], run_id=run["id"], action_id="start", observed_revision=1,
+            proposed={"type": "start_process", "args": arguments},
+        ))
+        output = project_dir(p["id"]) / stored.output_path
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "task_config.json").write_text(json.dumps(stored.config))
+        (output / "agent_job_bindings.json").write_text(json.dumps({"start": {
+            "job_id": "job-1", "configuration": arguments, "command": arguments["command"],
+            "launch_arguments": {key: arguments[key] for key in ("cwd", "env", "timeout")},
+        }}))
+    ok(client.put(f"/api/projects/{p['id']}/file", json={
+        "path": "inputs/task_config.json", "content": '{"env": {"name": "MountainCar-v0"}}'}))
+
+    exported = client.post(f"/api/projects/{p['id']}/export", json={})
+    assert exported.status_code == 200, exported.text
+    with zipfile.ZipFile(io.BytesIO(exported.content)) as archive:
+        members = {name: archive.read(name).decode() for name in archive.namelist()}
+    assert [name for name, content in members.items() if secret in content] == []
+
+    manifest = json.loads(members["forest-project.json"])
+    record = json.loads(members[f"files/{run['output_path']}/task_config.json"])
+    node = next(item for item in manifest["graph"]["nodes"] if item["id"] == n["id"])
+    for saved in (manifest["runs"][0]["config"], node["config"], record):
+        # Everything that is not a task environment stays portable.
+        assert "env" not in saved
+        assert saved["remote"] == {"host": "worker.example"}
+        assert saved["experiment_config"] == {"env": {"name": "CartPole-v1"}}
+        assert saved["seed"] == 7 and saved["command"] == config["command"]
+    assert manifest["action_decisions"][0]["proposed"]["args"]["command"] == ["python", "train.py"]
+    # An owner's own file that shares the name is not a worker record.
+    assert json.loads(members["files/inputs/task_config.json"]) == {"env": {"name": "MountainCar-v0"}}
+    ok(client.post("/api/projects/import", files={"file": ("project.zip", exported.content, "application/zip")}))
+
+
 def case_export_keeps_inputs_during_concurrent_rename(client, app):
     import threading
     from concurrent.futures import wait
