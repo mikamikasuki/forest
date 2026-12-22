@@ -1,5 +1,6 @@
 """Actual HTTP/process verification admission and artifact-scope regressions."""
 import json
+import os
 import subprocess
 import sys
 
@@ -40,6 +41,76 @@ def verified(h,p,node,n=500):
 
 def waiting(h,run):
     return wait_until(lambda:(value if (value:=h.run(run))['status']=='waiting_input' else None))
+
+
+def test_unstable_or_unreadable_artifacts_are_not_observed(tmp_path, monkeypatch):
+    from services.api import verification
+
+    path = tmp_path / 'metrics.json'
+    path.write_bytes(b'{}')
+    contract = {'checks': [{'source': path.name}]}
+    missing = [{'workspace': 'producer', 'path': path.name, 'missing': True}]
+
+    def change_during_read(stream, algorithm):
+        path.write_bytes(b'changed')
+        return original(stream, algorithm)
+
+    def read_error(stream, algorithm):
+        raise OSError('private detail')
+
+    original = verification.hashlib.file_digest
+    for reader in (change_during_read, read_error):
+        monkeypatch.setattr(verification.hashlib, 'file_digest', reader)
+        assert verification._observations(contract, tmp_path) == missing
+
+
+def rewrite_score(path):
+    before = path.stat()
+    path.write_text(json.dumps({'score': 501 * 502 * 1003 // 6}))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+
+
+def test_matching_rewrites_with_unchanged_metadata(verification_worker):
+    h = verification_worker
+    p = project(h)
+    node, source = produced(h, p)
+    _, checked = verified(h, p, node)
+    url = f"/api/runs/{source['id']}/verification"
+    assert h.request('GET', url)['verification_status'] == 'accepted'
+    for run in (source, checked):
+        rewrite_score(h.output(run) / 'workspace' / 'metrics.json')
+    result = h.request('GET', url)
+    assert result['verifications'][0]['checks'][0]['status'] == 'accepted'
+    assert result['verification_status'] == 'inconclusive'
+    verified(h, p, node, 501)
+
+
+def test_producer_rewrite_during_verification(verification_worker):
+    h = verification_worker
+    p = project(h)
+    node, source = produced(h, p)
+    config = verification_config(node, 501)
+    config['command'][-1] += """
+import time
+for _ in range(200):
+    if Path('resume').exists():
+        break
+    time.sleep(0.05)
+else:
+    raise TimeoutError()
+"""
+    verifier = add_node(h, p, type='verification', title='Wait for edit', config=config)
+    run = h.launch(verifier)
+    workspace = h.output(run) / 'workspace'
+    wait_until(lambda: (workspace / 'metrics.json').is_file())
+    try:
+        rewrite_score(h.output(source) / 'workspace' / 'metrics.json')
+    finally:
+        (workspace / 'resume').touch()
+    assert h.terminal(run)['status'] == 'completed'
+    assert h.request('GET', f"/api/runs/{run['id']}/verification")['verification_status'] == 'inconclusive'
 
 
 def test_both_artifacts_edited_cannot_reuse_execution(verification_worker):
