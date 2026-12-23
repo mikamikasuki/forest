@@ -485,6 +485,78 @@ def case_definite_upload_failures_restore_published_files(client):
             file_api._restore_file_publication = original_restore
 
 
+def case_definite_move_failures_restore_the_workspace(client):
+    from sqlalchemy import event
+    import services.api.files as file_api
+    from services.api.db import FileRevision, Session
+
+    project, root, _ = project_files(client)
+    file_endpoint = f"/api/projects/{project['id']}/file"
+    # A tracked file, and a folder that also holds a file without a revision.
+    for path in ("inputs/source.txt", "inputs/folder/tracked.txt"):
+        ok(client.put(file_endpoint, json={"path": path, "content": "original\n", "expected_revision": 0}))
+    (root / "inputs" / "folder" / "untracked.txt").write_text("untracked\n")
+
+    def state():
+        with Session() as session:
+            revisions = {
+                row.path: (row.revision, row.origin)
+                for row in session.query(FileRevision).filter_by(project_id=project["id"])
+            }
+        return revisions, {
+            str(item.relative_to(root)): item.read_bytes() for item in root.rglob("*") if item.is_file()
+        }
+
+    def delete(path):
+        return client.delete(file_endpoint, params={"path": path})
+
+    def rename(path):
+        return client.post(f"{file_endpoint}/rename", json={"path": path, "new_path": path + "-moved"})
+
+    failure = {"kind": None}
+    original_change = file_api.managed_change
+
+    def fail_change(session, *args, **kwargs):
+        original_change(session, *args, **kwargs)
+        # Mark this session, so that a commit in the background does not fail instead.
+        kind = session.info["fail"] = failure["kind"]
+        if kind == "transaction":
+            raise sqlite3.IntegrityError("injected definite transaction abort")
+
+    def fail_commit(session):
+        if session.info.get("fail") == "commit":
+            raise sqlite3.IntegrityError("injected definite commit abort")
+
+    before = state()
+    file_api.managed_change = fail_change
+    event.listen(Session.class_, "before_commit", fail_commit)
+    try:
+        for operation in (delete, rename):
+            for path in ("inputs/source.txt", "inputs/folder"):
+                for kind in ("commit", "transaction"):
+                    failure["kind"] = kind
+                    with pytest.raises(sqlite3.IntegrityError, match=f"injected definite {kind}"):
+                        operation(path)
+                    assert state() == before, (operation.__name__, path, kind)
+    finally:
+        failure["kind"] = None
+        event.remove(Session.class_, "before_commit", fail_commit)
+        file_api.managed_change = original_change
+
+    # The same requests succeed once the database does, and leave nothing staged.
+    ok(rename("inputs/source.txt"))
+    ok(delete("inputs/source.txt-moved"))
+    ok(delete("inputs/folder"))
+    assert state()[1].keys() == before[1].keys() - {
+        "inputs/source.txt", "inputs/folder/tracked.txt", "inputs/folder/untracked.txt",
+    }
+    assert not list(root.glob(".forest-delete-*"))
+    stale = client.put(file_endpoint, json={
+        "path": "inputs/source.txt", "content": "stale\n", "expected_revision": 1,
+    })
+    assert stale.status_code == 409
+
+
 def case_file_publication_orders_reads_and_writes(client):
     from fastapi import UploadFile
     import services.api.files as file_api
