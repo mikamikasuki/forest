@@ -135,6 +135,25 @@ def _restore_file_publication(path, backup, existed):
     if existed: backup.replace(path)
     else: path.unlink(missing_ok=True)
 
+@contextmanager
+def _session_with_moves():
+    """Undo recorded workspace moves when their transaction does not commit."""
+    moves=[]; flush_completed=False
+    try:
+        with Session.begin() as s:
+            yield s,moves
+            s.flush()
+            flush_completed=True
+    except Exception as exc:
+        if not flush_completed or _is_definite_commit_abort(exc):
+            try:
+                for original,current in moves: current.rename(original)
+            except OSError as restore_error:
+                raise RuntimeError(
+                    'File transaction aborted and file compensation failed'
+                ) from restore_error
+        raise
+
 def _invalidate_library_sources_for_file(s, project_id, path, *, include_descendants=False):
     """Invalidate extracted text when a backing PDF changes or disappears."""
     root=project_dir(project_id).resolve()
@@ -430,7 +449,8 @@ def write_file(ident:str,body:FileWrite):
 def delete_file(ident:str,path:str):
     root=validate_project(ident); p=safe_path(root,path,True)
     if p==root: error('INVALID_PATH','Cannot remove the project root with a file operation')
-    with file_publication_lock(ident,path), Session.begin() as s:
+    trash=root/('.forest-delete-'+uid())
+    with file_publication_lock(ident,path), _session_with_moves() as (s,moves):
         from services.worker.scheduler import _lock_project
         _lock_project(s,ident);editable_workspace(s,ident,p)
         # FileRevision paths use the same native relative spelling as read/write.
@@ -443,8 +463,7 @@ def delete_file(ident:str,path:str):
         else:
             removed_paths={relative}
         _invalidate_library_sources_for_file(s,ident,p,include_descendants=is_directory)
-        if is_directory: shutil.rmtree(p)
-        else: p.unlink()
+        p.rename(trash);moves.append((p,trash))
         prefix=relative.rstrip(os.sep)+os.sep
         revisions={rev.path:rev for rev in s.scalars(
             select(FileRevision).where(FileRevision.project_id==ident).with_for_update()
@@ -466,11 +485,14 @@ def delete_file(ident:str,path:str):
         for removed_path in sorted(removed_paths | {relative}):
             touch_dependents(s,ident,removed_path)
         managed_change(s,ident,relative,'owner_editor')
+    # Reached only after commit; a failed or uncertain commit keeps the data.
+    if is_directory: shutil.rmtree(trash)
+    else: trash.unlink()
     return {'deleted':path}
 @router.post('/api/projects/{ident}/file/rename')
 def rename_file(ident:str,body:dict=Body(...)):
     root=validate_project(ident); src=safe_path(root,body['path'],True); dst=safe_path(root,body['new_path'])
-    with file_publication_lock(ident,body["path"]), Session.begin() as s:
+    with file_publication_lock(ident,body["path"]), _session_with_moves() as (s,moves):
         from services.worker.scheduler import _lock_project
         _lock_project(s,ident);editable_workspace(s,ident,src);editable_workspace(s,ident,dst)
         if dst.exists(): error('FILE_EXISTS','Destination already exists',409)
@@ -535,7 +557,7 @@ def rename_file(ident:str,body:dict=Body(...)):
         destination_revision=s.scalar(select(FileRevision.revision).where(
             FileRevision.project_id==ident,FileRevision.path==new_relative
         )) or 0
-        dst.parent.mkdir(parents=True,exist_ok=True);src.rename(dst)
+        dst.parent.mkdir(parents=True,exist_ok=True);src.rename(dst);moves.append((src,dst))
         touch_dependents(s,ident,relative)
         managed_change(s,ident,relative,'owner_editor');managed_change(s,ident,new_relative,'owner_editor')
     return {'path':body['new_path'],'revision':destination_revision}
