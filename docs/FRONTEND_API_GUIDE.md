@@ -220,6 +220,20 @@ for files inside a deleted directory. A new write to a missing path may use
 path is recreated, a pre-delete editor token receives `409 REVISION_CONFLICT`
 and must reload or merge before saving.
 
+When an upload replaces a PDF, a file is renamed, or a file or directory is
+deleted, discard cached passages for the affected Library sources. Match each
+source by `data.pdf_path` if set, otherwise by `data.fulltext_path`. Check both
+paths on rename and all affected descendants on directory deletion.
+
+Reload the source and `GET /api/library/{ident}/passages`. The server retains
+the citation metadata, increments the source revision, clears extracted passages
+and resets a `fulltext` reading scope to `metadata/abstract`.
+
+Renaming `library/source.pdf` to `archive/source.pdf` leaves the source record
+pointing at the original path. Before calling `POST /api/library/{ident}/reindex`,
+verify that the referenced path contains the intended PDF. Then reload the
+source and its passages.
+
 Graph commands support adding/editing/deleting nodes and dependencies, inserting
 nodes, forking/cloning/reparenting paths, splitting/grouping nodes, merging
 branches, pruning/restoring/selecting branches, and undo/redo. Preview an edit
