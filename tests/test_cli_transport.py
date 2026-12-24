@@ -1,6 +1,7 @@
 """Transport, secret handling, atomic downloads, and project binding contracts."""
 from argparse import Namespace
 import json
+import os
 from pathlib import Path
 import stat
 
@@ -18,6 +19,7 @@ def isolated_cli_configuration(tmp_path, monkeypatch):
                  "FOREST_CLI_CONFIG"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
 
 def options(**kwargs):
@@ -354,6 +356,7 @@ def test_relative_config_token_path_is_relative_to_config_directory(tmp_path, mo
 
 
 def test_config_saves_only_token_reference_with_private_permissions(tmp_path):
+    assert config_path().is_relative_to(tmp_path)
     token_file = tmp_path / "owner-token"
     token_file.write_text("sensitive-content")
     path = save_connection("http://localhost:8000/", token_file)
@@ -361,7 +364,8 @@ def test_config_saves_only_token_reference_with_private_permissions(tmp_path):
     data = json.loads(path.read_text())
     assert data == {"endpoint": "http://localhost:8000", "token_file": str(token_file)}
     assert "sensitive-content" not in path.read_text()
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     save_connection("http://different:8000", path=path)
     assert json.loads(path.read_text()) == {"endpoint": "http://different:8000"}
 
