@@ -1089,6 +1089,58 @@ def case_posix_backslash_file_revision_keys(client, app):
     assert ok(client.get(endpoint, params={"path": rename_target}))["content"] == "rename source bytes\n"
 
 
+def case_full_export_preserves_branch_merge_base(client, app):
+    project = create(client)
+    node = add_node(client, project)
+    root = f"/api/projects/{project['id']}"
+    main = graph(client, project)["branches"][0]
+    ok(client.put(root + "/file", json={"path": main["workspace"] + "/model.py", "content": "value = 1\n", "expected_revision": 0}))
+    result = ok(command(client, project, "fork_branch", [node["id"]], name="Candidate"))
+    await_intervention(client, result["intervention"]["id"])
+    fork = graph(client, project)["branches"][-1]
+    ok(client.put(root + "/file", json={"path": fork["workspace"] + "/model.py", "content": "value = 2\n", "expected_revision": 0}))
+
+    def compare(left, right):
+        result = ok(client.get("/api/branches/compare", params={"left": left["id"], "right": right["id"]}))
+        return result["mode"], {item["path"]: item["status"] for item in result["files"]}
+
+    assert compare(main, fork) == ("three_way", {"model.py": "right_changed"})
+    archive = client.post(root + "/export", json={})
+    assert archive.status_code == 200
+    restored = ok(client.post("/api/projects/import", files={"file": ("project.zip", archive.content, "application/zip")}))
+    branches = graph(client, restored)["branches"]
+    right = next(b for b in branches if b["name"] == "Candidate")
+    left = next(b for b in branches if b["id"] == right["parent_branch_id"])
+    assert right["id"] != fork["id"]
+    assert compare(left, right) == ("three_way", {"model.py": "right_changed"})
+    merged = ok(command(client, restored, "merge_branches", left=left["id"], right=right["id"]))
+    await_intervention(client, merged["intervention"]["id"])
+    path = merged["graph"]["branches"][-1]["workspace"] + "/model.py"
+    assert ok(client.get(f"/api/projects/{restored['id']}/file", params={"path": path}))["content"] == "value = 2\n"
+
+    partial = client.post(root + "/export", json={"paths": [main["workspace"] + "/model.py"]})
+    assert partial.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(partial.content)) as zipped:
+        assert not any(path.startswith("files/.forest-bases/") for path in zipped.namelist())
+
+
+def case_full_export_preserves_empty_branch_merge_base(client, app):
+    project = create(client)
+    node = add_node(client, project)
+    root = f"/api/projects/{project['id']}"
+    result = ok(command(client, project, "fork_branch", [node["id"]], name="Candidate"))
+    await_intervention(client, result["intervention"]["id"])
+    main, fork = graph(client, project)["branches"]
+    ok(client.put(root + "/file", json={"path": fork["workspace"] + "/model.py", "content": "value = 2\n", "expected_revision": 0}))
+    archive = client.post(root + "/export", json={})
+    assert archive.status_code == 200
+    restored = ok(client.post("/api/projects/import", files={"file": ("project.zip", archive.content, "application/zip")}))
+    left, right = graph(client, restored)["branches"]
+    comparison = ok(client.get("/api/branches/compare", params={"left": left["id"], "right": right["id"]}))
+    assert comparison["mode"] == "three_way"
+    assert {row["path"]: row["status"] for row in comparison["files"]} == {"model.py": "right_changed"}
+
+
 def case_export_import_reference_roundtrip(client, app):
     p = create(client)
     n = add_node(client, p, config={"kind": "command", "command": ["python", "-c", "print(1)"]})
