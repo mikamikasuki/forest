@@ -6,7 +6,10 @@ are reread on every admission; a saved or model-authored pass is never evidence.
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 
 from fastapi import APIRouter, Body, HTTPException
@@ -155,17 +158,41 @@ def _producer_scope(run, contract):
     return 'workspace'
 
 
-def _observations(contract, producer, verifier):
+def _artifact_digest(root, relative):
+    from research.validation.handoff import _file
+
+    # Use the same workspace and symlink checks as the contract reader.
+    path = _file(root, relative)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise OSError('Not a regular artifact')
+
+    def identity(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def open_artifact(name, flags):
+        return os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+
+    with open(path, 'rb', opener=open_artifact) as stream:
+        if identity(os.fstat(stream.fileno())) != identity(before):
+            raise OSError('Artifact changed before reading')
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if (identity(os.fstat(stream.fileno())) != identity(before)
+                or identity(_file(root, relative).stat()) != identity(before)):
+            raise OSError('Artifact changed while reading')
+    return before, digest
+
+
+def _observations(contract, producer, verifier=None):
     result = []
     for scope, relative in _artifacts(contract):
+        if verifier is None and scope != 'producer':
+            continue
         root = producer if scope == 'producer' else verifier
         try:
-            path = safe_path(root, relative, True)
-            if path.is_symlink() or not path.is_file():
-                raise OSError('Not a regular artifact')
-            stat = path.stat()
-            value = {'workspace': scope, 'path': relative, 'size': stat.st_size,
-                     'mtime_ns': stat.st_mtime_ns, 'inode': stat.st_ino}
+            info, digest = _artifact_digest(root, relative)
+            value = {'workspace': scope, 'path': relative, 'size': info.st_size,
+                     'mtime_ns': info.st_mtime_ns, 'inode': info.st_ino, 'sha256': digest}
         except Exception:
             # No contents, host paths, or exception text enter public provenance.
             value = {'workspace': scope, 'path': relative, 'missing': True}
@@ -277,11 +304,15 @@ def _evaluate(session, run, *, execution=False):
         verdict.update(verification_status='inconclusive', reason='An independent command and its successful execution receipt are required for repeated-result checks')
         return verdict
     observations = _observations(binding['contract'], producer_workspace, _workspace(run))
-    previous = binding.get('source_observations', []) if execution else run.resource.get('verification_receipt', {}).get('artifact_observations')
-    compared = [item for item in observations if item['workspace'] == 'producer'] if execution else observations
-    if previous is None:
+    # A receipt captured after an in-flight edit cannot supersede the original source binding.
+    sources = [item for item in observations if item['workspace'] == 'producer']
+    previous = run.resource.get('verification_receipt', {}).get('artifact_observations')
+    if not execution and previous is None:
         verdict.update(verification_status='inconclusive', reason='No service-recorded verification execution exists; run the verifier')
-    elif compared != previous and verdict.get('verification_status') == 'accepted':
+    elif verdict.get('verification_status') == 'accepted' and (
+            any(item.get('missing') for item in observations)
+            or sources != binding.get('source_observations', [])
+            or (not execution and observations != previous)):
         verdict.update(verification_status='inconclusive', reason='Checked artifacts changed after the bound execution; run verification again')
     if verdict.get('verification_status') == 'accepted':
         verdict['reason'] = 'Declared checks passed against the current bound artifacts'
@@ -601,7 +632,8 @@ def dispatch_verification(session, run, *, resolved_inputs=None):
                    'producer_revision': producer.revision, 'contract': contract,
                    'producer_artifact_scope':artifact_scope,
                    'execution_spec': _execution_spec(run.config), 'bound_at': now(),
-                   'source_observations': [item for item in _observations(contract, _producer_workspace(source,{'producer_artifact_scope':artifact_scope}), _workspace(run)) if item['workspace'] == 'producer']}
+                   'source_observations': _observations(
+                       contract, _producer_workspace(source, {'producer_artifact_scope': artifact_scope}))}
         run.resource = {**run.resource, 'verification_binding': binding, 'verification_status': 'unverified'}
         return {'ready': True, 'requirements': []}
     except (ValueError, TypeError, KeyError) as exc:
