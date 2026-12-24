@@ -252,7 +252,7 @@ forest open --page paper
 
 Generation submits actual model-backed work under the configured budgets. A compile task uses the server's TeX toolchain and current paper revision. `paper check` checks manuscript issues; `publication check` reports the broader delivery audit. Neither establishes venue acceptance or substitutes for scientific and visual review. See [evidence workflow](EVIDENCE_WORKFLOW.md) and [paper authoring](PAPER_AUTHORING.md).
 
-Export writes the server's response to the requested local path and refuses to overwrite an existing file. Project ZIP exports preserve portable relative paths and omit the backend's excluded private files under its existing export rules. A project export is not a full service/database backup; use the [backup tools](DEPLOYMENT.md#backups-and-recovery) for that.
+Project and paper exports require a new file name in an existing writable directory on a file system that supports hard links. The CLI uses a hard link to save the completed download at the requested path without overwriting an existing file. If the destination is on exFAT, export to a directory on a file system that supports hard links, such as NTFS on Windows, then copy the file to the exFAT drive. Project ZIP exports preserve portable relative paths and omit the backend's excluded private files under its existing export rules. A project export is not a full service/database backup; use the [backup tools](DEPLOYMENT.md#backups-and-recovery) for that.
 
 `forest open --page workspace|paper|figures|library` opens the corresponding Web page. It uses the selected project/connection and your default browser.
 
