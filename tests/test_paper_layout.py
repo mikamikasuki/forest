@@ -95,6 +95,26 @@ def test_current_longtable_reflows_to_double_columns_and_retains_edited_cells(tm
     assert compiled['preflight']['checks']['references']=='passed'
 
 
+def test_reflow_loads_float_packages_despite_mentions_in_source(tmp_path):
+    source = r"""\documentclass{article}
+% An example preamble would use \usepackage{flafter} before \begin{document}.
+\begin{document}
+\section{Notes}
+A plain-text mention of the placeins package does not load it.
+\end{document}
+"""
+    path = tmp_path / 'paper.tex'
+    path.write_text(source)
+    apply_layout(tmp_path, {'columns': 'single'})
+    first = path.read_text()
+    preamble, body = first.split('\n' + r'\begin{document}', 1)
+    assert r'\usepackage{placeins}' in preamble.splitlines()
+    assert r'\usepackage{flafter}' in preamble.splitlines()
+    assert r'\FloatBarrier' in body
+    apply_layout(tmp_path, {'columns': 'single'})
+    assert path.read_text() == first
+
+
 def test_venue_and_numeric_policy_are_explicit(tmp_path):
     with pytest.raises(ValueError,match='single-column'):
         normalize_layout({'columns':'double'},'iclr2027')
