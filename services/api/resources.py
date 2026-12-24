@@ -107,7 +107,7 @@ def search_library(body:dict=Body(...)):
 def import_library(body: dict = Body(...)):
     from research.literature.sources import import_identifier, matches_publication
 
-    pid = body['project_id']
+    pid = _require_project_id(body)
     folder = project_dir(pid) / 'library'
     folder.mkdir(parents=True, exist_ok=True)
     with ExitStack() as staging:

@@ -1102,13 +1102,13 @@ Success `200`: `application/x-bibtex`: `string`.
 
 #### `POST /api/library/import`
 
-Supply project_id and an identifier (DOI/arXiv/public PDF) or paper metadata as an object or list. Save records and passages. Within a project, a matching publication reuses its saved record during concurrent imports. Returns one RecordItem or {records:[...]}. Source metadata remains extensible.
+Supply a nonblank project_id string and an identifier (DOI/arXiv/public PDF) or paper metadata as an object or list. Save records and passages. Within a project, a matching publication reuses its saved record during concurrent imports. Returns one RecordItem or {records:[...]}. Source metadata remains extensible.
 
 Body: `application/json`: `LibraryImportRequest`; required.
 
 Success `200`: `application/json`: `RecordItem or object`.
 
-Known domain failures: `400` MISSING_IDENTIFIER; `404` NOT_FOUND; `422` IMPORT_FAILED.
+Known domain failures: `400` MISSING_IDENTIFIER; `404` NOT_FOUND; `422` INVALID_PROJECT_ID or IMPORT_FAILED.
 
 #### `POST /api/library/search`
 
