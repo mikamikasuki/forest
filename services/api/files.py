@@ -629,6 +629,9 @@ def export_project(ident:str,body:dict=Body(default={})):
     with file_publication_lock(ident,''), Session() as s:
         p=get(s,Project,ident)
         data=project_export(s,p,paths)
+    if len(data)>settings.max_upload_mb*1024*1024:
+        error('EXPORT_ARCHIVE_TOO_LARGE',
+              f'Exported ZIP exceeds the {settings.max_upload_mb} MiB import limit. Select fewer files to export.',413)
     return Response(data,media_type='application/zip',headers={'Content-Disposition':'attachment; filename="forest-project.zip"'})
 
 def imported_run_timestamp(value, fallback=None):
