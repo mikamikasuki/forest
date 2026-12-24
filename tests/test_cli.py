@@ -448,6 +448,20 @@ def test_project_config_rejects_values_the_api_cannot_encode(tmp_path, name, con
     assert scenario.calls == []
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_json_project_config_preserves_text_with_or_without_bom(tmp_path, encoding):
+    config = {"experiment": {"label": "A\ufeff测量"}}
+    configuration = tmp_path / "project.json"
+    configuration.write_text(json.dumps(config, ensure_ascii=False), encoding=encoding)
+    scenario = HTTPScenario(lambda call: {"id": "created", **call["body"]})
+
+    assert scenario.execute(["project", "create", "--name", "Measurements", "--config-file", str(configuration)]) == 0
+    assert len(scenario.calls) == 1
+    call = scenario.calls[0]
+    assert (call["method"], call["path"]) == ("POST", "/api/projects")
+    assert call["body"]["config"] == config
+
+
 def test_toml_project_config_is_transmitted_as_object(tmp_path):
     configuration = tmp_path / "project.toml"
     configuration.write_text('[publication_profile]\nid = "operational"\n')
