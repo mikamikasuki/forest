@@ -1,5 +1,9 @@
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 from typing import Any, Literal
+
+def is_nonblank_project_name(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
 class ProjectCreate(BaseModel):
     name:str=Field(min_length=1,max_length=240)
     description:str=''
@@ -7,6 +11,14 @@ class ProjectCreate(BaseModel):
     mode:Literal['auto','assisted','manual']|None=None
     budget:dict=Field(default_factory=lambda:{'allow_paid':False})
     config:dict=Field(default_factory=dict)
+
+    @field_validator('name')
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        if not is_nonblank_project_name(value):
+            raise ValueError('Project name must be a nonblank string')
+        return value
+
 class GraphCommand(BaseModel):
     model_config=ConfigDict(extra='forbid')
     project_id:str|None=None

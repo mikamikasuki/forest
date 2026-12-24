@@ -117,6 +117,48 @@ def case_bootstrap_and_persistence(client, app):
     assert client.get(f"/api/projects/{p['id']}").status_code == 404
 
 
+def case_create_project_requires_nonblank_name(client, app):
+    for name in ("", " \t\n\u2003", None, 7, {}):
+        error = ok(client.post("/api/projects", json={"name": name}), 422)
+        assert error["detail"][0]["loc"] == ["body", "name"]
+    assert ok(client.get("/api/projects")) == []
+
+    name = "  Original project name  "
+    project = ok(client.post("/api/projects", json={"name": name}))
+    assert ok(client.get(f"/api/projects/{project['id']}"))["name"] == name
+
+
+def case_edit_project_rejects_invalid_name_without_mutating_state(client, app):
+    project = create(client)
+    path = f"/api/projects/{project['id']}"
+    before = ok(client.get(path))
+    request = {"expected_revision": before["revision"], "request_id": "rename-project",
+               "description": "Update this together with a valid name"}
+    for name in ("", " \t\n\u2003", None, 7, {}):
+        error = ok(client.patch(path, json={**request, "name": name}), 422)
+        assert error["detail"]["code"] == "INVALID_PROJECT_NAME"
+        assert "name" in error["detail"]["message"].lower()
+        assert error["detail"]["retryable"] is False
+        assert ok(client.get(path)) == before
+    assert ok(client.get(path + "/interventions")) == []
+
+    change = {**request, "name": "  Updated project name  "}
+    updated = ok(client.patch(path, json=change))
+    assert updated["name"] == change["name"]
+    assert updated["description"] == change["description"]
+    assert updated["revision"] == before["revision"] + 1
+    assert ok(client.patch(path, json=change))["revision"] == updated["revision"]
+
+    from services.api.db import Project, Session
+    legacy_name = " \t"
+    with Session.begin() as session:
+        session.get(Project, project["id"]).name = legacy_name
+    renamed_description = ok(client.patch(path, json={"description": "Legacy metadata edit"}))
+    assert renamed_description["name"] == legacy_name
+    assert renamed_description["description"] == "Legacy metadata edit"
+    assert renamed_description["revision"] == updated["revision"] + 1
+
+
 def case_project_request_id_replay_covers_non_configuration_edits(client, app):
     project = create(client)
     request_id = 'project-name-replay'

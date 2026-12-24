@@ -132,6 +132,8 @@ def edit_project(ident:str,body:dict=Body(...)):
                     error('REQUEST_ID_CONFLICT','Request identity belongs to different intent',409)
                 return {**asdict(p),'intervention':readback(s,old)}
         if body.get('expected_revision',p.revision)!=p.revision: error('REVISION_CONFLICT','Project changed',409)
+        if 'name' in body and not is_nonblank_project_name(body['name']):
+            error('INVALID_PROJECT_NAME','Project name must be a nonblank string',422)
         observed=p.revision
         from services.research_evolution.service import current_goal
         current_goal(s,p)
