@@ -197,7 +197,7 @@ def cited_keys(source):
 
 
 def check_paper(directory, source_name="paper.tex"):
-    from research.paper.evidence import resolve_pointer
+    from research.paper.evidence import load_metrics_json, resolve_pointer
     directory = Path(directory)
     source = (directory / source_name).read_text()
     issues = []
@@ -231,7 +231,7 @@ def check_paper(directory, source_name="paper.tex"):
                 metric_file = (directory / binding['file']).resolve()
                 if not metric_file.is_relative_to(directory.resolve()):
                     raise ValueError('Metric file must be within the paper bundle')
-                value = resolve_pointer(json.loads(metric_file.read_text()), binding['pointer'])
+                value = resolve_pointer(load_metrics_json(metric_file), binding['pointer'])
                 if value != binding["value"]:
                     issues.append({"code": "stale_metric", "message": binding["macro"], "expected": value, "bound": binding["value"]})
                 if 'display' in binding:
@@ -248,7 +248,7 @@ def check_paper(directory, source_name="paper.tex"):
                 from research.analysis.presentation import attach_statistical_evidence
                 from research.paper.tables import validate_statistical_tables
                 for index, run in enumerate(evidence['runs']):
-                    run['metrics'] = json.loads((directory / 'evidence' / f'run{index}' / 'metrics.json').read_text())
+                    run['metrics'] = load_metrics_json(directory / 'evidence' / f'run{index}' / 'metrics.json')
                 rebound = attach_statistical_evidence({**evidence, 'metrics': [item for item in evidence['metrics'] if not item.get('artifact')]})
                 saved = json.loads((directory / 'evidence' / 'statistical_results.json').read_text())
                 if rebound['statistics'] != saved:
