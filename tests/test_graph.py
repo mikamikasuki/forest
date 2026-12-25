@@ -548,6 +548,27 @@ def test_split_preserves_original_results_and_reconnects(tmp_path):
     assert order.index("a") < order.index("b1") < order.index("b2") < order.index("c")
 
 
+def test_split_moves_the_branch_root_to_the_first_step(tmp_path):
+    g = graph()
+    g["nodes"].append(node("z", branch="side"))
+    g["branches"].append({"id": "side", "name": "Side", "workspace": ".", "status": "active", "root_node_id": "z", "config": {}})
+
+    def roots(value):
+        return {branch["id"]: branch["root_node_id"] for branch in value["branches"]}
+
+    inner = apply(g, tmp_path, "split_node", ["b"], parts=[{"id": "b1"}, {"id": "b2"}])["graph"]
+    assert roots(inner) == {"main": "a", "side": "z"}
+    split = apply(inner, tmp_path, "split_node", ["a"], parts=[{"id": "a1"}, {"id": "a2"}])["graph"]
+    assert roots(split) == {"main": "a1", "side": "z"}
+    assert get(split, "a")["archived"] and get(split, "a")["split_into"] == ["a1", "a2"]
+    undone = apply(split, tmp_path, "undo")["graph"]
+    assert roots(undone) == {"main": "a", "side": "z"} and not get(undone, "a").get("archived")
+    redone = apply(undone, tmp_path, "redo")["graph"]
+    assert roots(redone) == {"main": "a1", "side": "z"}
+    again = apply(redone, tmp_path, "split_node", ["a1"], parts=[{"id": "a3"}, {"id": "a4"}])["graph"]
+    assert roots(again) == {"main": "a3", "side": "z"}
+
+
 def test_prune_restore_and_main_change_do_not_delete_data(tmp_path):
     (tmp_path / "result.txt").write_text("measured")
     g = apply(graph(), tmp_path, "prune_branch", branch_id="main")["graph"]

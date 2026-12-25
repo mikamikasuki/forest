@@ -671,6 +671,9 @@ class GraphCommandService:
                 missing.append({"node_id": consumer["id"], "reference": deepcopy(ref), "reason": "Confirm the final split step's output binding"})
             original["archived"] = True
             original["split_into"] = [n["id"] for n in fresh]
+            for b in graph["branches"]:
+                if b.get("root_node_id") == original["id"]:
+                    b["root_node_id"] = fresh[0]["id"]
             for node in fresh:
                 edge(original["id"], node["id"], "history")
             changed(original, "context", "Original result retained; split steps have not executed")

@@ -2051,6 +2051,29 @@ def case_graph_apply_and_run_preserves_dag_dependencies(client, app):
     assert runs[first["id"]]["node_revision"] == 1
 
 
+def case_split_branch_root_stays_runnable(client, app):
+    project = create(client)
+    step = {"type": "experiment", "config": {"kind": "command", "command": ["python", "-c", "pass"], "timeout": 5}}
+
+    def run_branch(*expected):
+        branch, = graph(client, project)["branches"]
+        assert branch["root_node_id"] == expected[0]
+        runs = ok(client.post(f"/api/branches/{branch['id']}/run", json={}))["runs"]
+        assert [run["node_id"] for run in runs] == list(expected)
+        return runs
+
+    root = add_node(client, project, config=step["config"])["id"]
+    run_branch(root)
+    split = ok(command(client, project, "split_node", [root], parts=[{"title": "First", **step}, {"title": "Second", **step}]))["graph"]
+    steps = next(node for node in split["nodes"] if node["id"] == root)["split_into"]
+    first, second = run_branch(*steps)
+    assert second["dependencies"] == [first["id"]]
+    ok(command(client, project, "undo"))
+    run_branch(root)
+    ok(command(client, project, "redo"))
+    run_branch(*steps)
+
+
 def case_pruned_branch_and_missing_inputs_block_scheduling(client, app):
     p = create(client)
     n = add_node(client, p, inputs=[{"path": "unavailable.csv"}])
