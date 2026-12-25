@@ -1558,6 +1558,69 @@ def case_export_keeps_config_json_that_is_not_an_object(client, app):
     assert {name: json.loads((copy / name / "config.json").read_text()) for name in values} == values
 
 
+def case_export_rejects_unreadable_config_json(client, app):
+    p = create(client)
+    endpoint = f"/api/projects/{p['id']}"
+    root = Path(os.environ["FOREST_DATA_DIR"]) / "projects" / p["id"]
+    controls = {
+        "sweep": [{"lr": 0.1}, {"lr": 0.01}],
+        "single": {"lr": 0.1},
+    }
+    ok(client.put(f"{endpoint}/file", json={
+        "path": "sweep/config.json",
+        "content": json.dumps(controls["sweep"]),
+    }))
+    ok(client.put(f"{endpoint}/file", json={
+        "path": "single/config.json",
+        "content": json.dumps({
+            **controls["single"],
+            "provider_snapshot": {"id": "p"},
+            "credential_ref": "c",
+        }),
+    }))
+    ok(client.put(f"{endpoint}/file", json={
+        "path": "project/config.json",
+        "content": '{"seed": 42, "credential_ref": "UNSANITIZED_CONFIG_SECRET"',
+    }))
+
+    rejected = client.post(f"{endpoint}/export", json={})
+    assert rejected.status_code == 422, rejected.text
+    detail = rejected.json()["detail"]
+    assert detail["code"] == "EXPORT_INVALID_CONFIG_JSON"
+    assert detail["retryable"] is False
+    assert "project/config.json" in detail["message"]
+    assert "UNSANITIZED_CONFIG_SECRET" not in rejected.text
+
+    selected = client.post(f"{endpoint}/export", json={"paths": ["single", "sweep"]})
+    assert selected.status_code == 200, selected.text
+    with zipfile.ZipFile(io.BytesIO(selected.content)) as archive:
+        assert "files/project/config.json" not in archive.namelist()
+        assert {name: json.loads(archive.read(f"files/{name}/config.json")) for name in controls} == controls
+    imported_selected = ok(client.post("/api/projects/import", files={"file": ("selected.zip", selected.content)}))
+    selected_copy = root.parent / imported_selected["id"]
+    assert not (selected_copy / "project" / "config.json").exists()
+    assert {name: json.loads((selected_copy / name / "config.json").read_text()) for name in controls} == controls
+
+    (root / "project" / "config.json").write_bytes(b'\xff\xfe{"credential_ref": "NON_UTF8_SECRET"}')
+    rejected_bytes = client.post(f"{endpoint}/export", json={})
+    assert rejected_bytes.status_code == 422, rejected_bytes.text
+    bytes_detail = rejected_bytes.json()["detail"]
+    assert bytes_detail["code"] == "EXPORT_INVALID_CONFIG_JSON"
+    assert "project/config.json" in bytes_detail["message"]
+    assert "NON_UTF8_SECRET" not in rejected_bytes.text
+
+    ok(client.put(f"{endpoint}/file", json={
+        "path": "project/config.json",
+        "content": json.dumps({"seed": 42}),
+    }))
+    exported = client.post(f"{endpoint}/export", json={})
+    assert exported.status_code == 200, exported.text
+    imported = ok(client.post("/api/projects/import", files={"file": ("project.zip", exported.content)}))
+    copy = root.parent / imported["id"]
+    assert json.loads((copy / "project" / "config.json").read_text()) == {"seed": 42}
+    assert {name: json.loads((copy / name / "config.json").read_text()) for name in controls} == controls
+
+
 def case_unsafe_and_invalid_archive_rejected(client, app):
     p = create(client)
     content = client.post(f"/api/projects/{p['id']}/export", json={}).content

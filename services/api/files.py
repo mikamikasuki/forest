@@ -630,7 +630,7 @@ def project_export(s,p,selection=None):
                 if size>_EXPORT_MAX_FILE_BYTES:
                     error('EXPORT_FILE_TOO_LARGE',f'Cannot export {rel}: file exceeds 100 MiB limit',413)
                 if f.relative_to(root).as_posix() in task_records:
-                    # An unreadable record is left out, as an unreadable config.json is.
+                    # An unreadable record is left out.
                     try: record=json.loads(f.read_text())
                     except (ValueError,UnicodeDecodeError): continue
                     z.writestr('files/'+rel,json.dumps(_without_task_environment(record,f.name=='task_config.json'),
@@ -640,10 +640,16 @@ def project_export(s,p,selection=None):
             elif f.is_file() and not f.is_symlink() and f.name=='config.json' and not any(part.startswith('.') for part in f.relative_to(root).parts):
                 if selection and not any(rel.startswith(x) for x in selection): continue
                 try:
-                    value=json.loads(f.read_text())
-                    if isinstance(value,dict): value.pop('provider_snapshot',None); value.pop('credential_ref',None)
-                    z.writestr('files/'+rel,json.dumps(value))
-                except (ValueError,UnicodeDecodeError): pass
+                    value=json.loads(f.read_text(encoding='utf-8'))
+                except (ValueError,UnicodeDecodeError):
+                    error(
+                        'EXPORT_INVALID_CONFIG_JSON',
+                        f'Cannot export {f.relative_to(root).as_posix()}: config.json must be valid UTF-8 JSON so credentials can be sanitized.',
+                        422,
+                        'Repair or remove this file, or select other paths to export.',
+                    )
+                if isinstance(value,dict): value.pop('provider_snapshot',None); value.pop('credential_ref',None)
+                z.writestr('files/'+rel,json.dumps(value))
     return out.getvalue()
 @router.post('/api/projects/{ident}/export')
 def export_project(ident:str,body:dict=Body(default={})):
