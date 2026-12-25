@@ -349,6 +349,8 @@ def wait_runs(client, ids, *, interval=1.0, timeout=None):
             if timeout is not None and time.monotonic() - started >= timeout:
                 deadline_reached = True
                 break
+            if not isinstance(run, dict) or run.get("id") != rid:
+                raise CliError("The service did not return the requested run.", code="INVALID_RESPONSE")
             states[rid] = run
             status = run.get("status")
             if status in SUCCESS or status in STOPPED: pending.remove(rid)

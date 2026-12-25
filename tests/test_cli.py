@@ -372,6 +372,15 @@ def test_wait_checks_deadline_before_querying_next_run(monkeypatch):
     assert result["pending_run_ids"] == ["r1", "r2"]
 
 
+@pytest.mark.parametrize("response", [{"id": "r2", "status": "completed"}, {"status": "completed"}, ["r1"]])
+def test_wait_rejects_response_that_is_not_the_requested_run(response):
+    scenario = HTTPScenario(lambda call: response)
+    with pytest.raises(CliError) as error:
+        scenario.execute(["--json", "run", "wait", "r1"])
+    assert error.value.code == "INVALID_RESPONSE" and error.value.exit_code == 1
+    assert len(scenario.calls) == 1
+
+
 def test_wait_http_timeout_reports_observation_timeout(monkeypatch, capsys):
     clock = iter([0.0, 0.1, 0.5])
     monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock))
