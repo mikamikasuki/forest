@@ -596,11 +596,12 @@ def layout_paper(ident:str,body:dict=Body(...)):
         return asdict(enqueue_layout(s,p,layout,template,body.get('request_id')))
 @router.post('/api/papers/{ident}/check')
 def check_paper(ident:str):
+    from research.paper.manuscript import cited_keys
     with Session() as s:
         p=s.get(PaperDocument,ident) or s.scalar(select(PaperDocument).where(PaperDocument.project_id==ident))
         if not p: error('NOT_FOUND','Create a paper first',404)
         source=p.data.get('source',''); refs=p.data.get('bibtex',''); issues=[]
-        keys=set(re.findall(r'@\w+\s*\{\s*([^,]+)',refs)); citations=set(k.strip() for c in re.findall(r'\\cite\w*\{([^}]+)\}',source) for k in c.split(','))
+        keys=set(re.findall(r'@\w+\s*\{\s*([^,]+)',refs)); citations=set(cited_keys(source))
         for k in citations-keys: issues.append({'kind':'missing_citation','text':k,'severity':'error'})
         labels=set(re.findall(r'\\label\{([^}]+)\}',source)); used=set(re.findall(r'\\(?:ref|eqref|autoref)\{([^}]+)\}',source))
         for label in used-labels: issues.append({'kind':'undefined_reference','text':label,'severity':'error'})

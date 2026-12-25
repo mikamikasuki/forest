@@ -3391,6 +3391,17 @@ def case_library_pdf_rename_invalidates_passages(client, app):
     ok(client.post(library + "/reindex"))
     passages = str(ok(client.get(library + "/passages")))
     assert "NEW MEASUREMENT 99" in passages and "OLD MEASUREMENT 7" not in passages
+def case_paper_check_reads_citations_with_notes_and_stars(client, app):
+    project = create(client)
+    paper = ok(client.get(f"/api/papers/{project['id']}"))
+    ok(client.patch(f"/api/papers/{paper['id']}", json={"data": {
+        "source": r"\citep[see][p.~3]{noted,known} \citet*{starred} \cite{plain} \citep[e.g.][]{known}",
+        "bibtex": "@article{known,title={Example}}"}}))
+    issues = ok(client.post(f"/api/papers/{paper['id']}/check"))["issues"]
+    assert sorted(issue["text"] for issue in issues if issue["kind"] == "missing_citation") == [
+        "noted", "plain", "starred"]
+
+
 def case_cleanup_invalidates_file_bound_manuscripts(client, app):
     from services.api.common import project_dir
     from services.api.db import PaperDocument, Session, TaskRun
