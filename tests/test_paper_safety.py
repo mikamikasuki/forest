@@ -707,6 +707,54 @@ def case_layout_captures_edits_and_rejects_stale_publication(client):
     assert ok(client.get('/api/papers/'+paper['id']))['data']['source']==newer
 
 
+def case_recompile_preserves_stale_dependency_warning(client):
+    from pypdf import PdfReader
+    from services.api.db import PaperDocument, Session
+    from services.worker.scheduler import enqueue
+    pid = project(client)
+    endpoint = '/api/projects/' + pid + '/file'
+    ok(client.put(endpoint, json={'path': 'data/score.csv', 'content': 'score\n1\n'}))
+    paper = ok(client.get('/api/papers/' + pid))
+    source = '\\documentclass{article}\n\\begin{document}\nMeasured score 1.\n\\end{document}\n'
+    paper = ok(client.patch('/api/papers/' + paper['id'], json={
+        'expected_revision': paper['revision'],
+        'data': {'source': source, 'bibtex': '', 'dependency_bindings': [
+            {'source_kind': 'file', 'source_id': 'data/score.csv', 'target_path': '/results'}]}}))
+
+    def compile_current():
+        with Session.begin() as session:
+            run = enqueue(session, pid, 'paper_compile', {
+                'paper_id': paper['id'], 'paper_revision': paper['revision'],
+                'source': paper['data']['source'], 'bibtex': paper['data'].get('bibtex', '')})
+        return execute_compilation({'id': run.id, 'project_id': pid, 'output_path': run.output_path})
+
+    compile_current()
+    assert ok(client.get('/api/papers/' + paper['id']))['status'] == 'ready_for_review'
+    ok(client.put(endpoint, json={'path': 'data/score.csv', 'content': 'score\n99\n'}))
+    paper = ok(client.get('/api/papers/' + paper['id']))
+    assert paper['status'] == 'needs_update'
+    assert len(paper['data']['stale_dependencies']) == 1
+
+    # Recompiling typesets the unchanged source but must not resolve the stale binding.
+    compile_current()
+    paper = ok(client.get('/api/papers/' + paper['id']))
+    assert paper['status'] == 'needs_update'
+    assert [(item['source_id'], item['target_path']) for item in paper['data']['stale_dependencies']] == [
+        ('data/score.csv', '/results')]
+    check = ok(client.post('/api/papers/' + paper['id'] + '/check'))
+    assert check['status'] == 'needs_review'
+    assert any(issue['kind'] == 'stale_material' for issue in check['issues'])
+    pdf = client.post('/api/papers/' + paper['id'] + '/export', json={'format': 'pdf'})
+    assert pdf.status_code == 200 and 'Measured score 1' in PdfReader(io.BytesIO(pdf.content)).pages[0].extract_text()
+
+    # Unresolved dependency records still warn even if another path clears the status.
+    with Session.begin() as session:
+        session.get(PaperDocument, paper['id']).status = 'ready_for_review'
+    check = ok(client.post('/api/papers/' + paper['id'] + '/check'))
+    assert check['status'] == 'needs_review'
+    assert any(issue['kind'] == 'stale_material' for issue in check['issues'])
+
+
 CASES = [name.removeprefix('case_') for name in list(globals()) if name.startswith('case_')]
 
 

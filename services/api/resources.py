@@ -631,7 +631,7 @@ def check_paper(ident:str):
             issues.append({'kind':'defensive_writing','text':finding['original'],'offset':finding['start'],
                            'severity':'suggestion','fix':finding['reason'],'replacement':finding['replacement'],
                            'requires_evidence_judgment':finding['requires_evidence_judgment']})
-        if p.status=='needs_update': issues.append({'kind':'stale_material','severity':'warning','text':p.data.get('stale_reason','Compile latest source and review result bindings.')})
+        if p.status=='needs_update' or p.data.get('stale_dependencies'): issues.append({'kind':'stale_material','severity':'warning','text':p.data.get('stale_reason','Compile latest source and review result bindings.')})
         for b in p.data.get('bindings',[]):
             if isinstance(b,dict) and b.get('path') and not safe_path(project_dir(p.project_id),b['path']).exists(): issues.append({'kind':'missing_material','severity':'error','text':b['path']})
         return {'issues':issues,'writing_profile':writing['profile'],'coverage':'Citation keys, cross references, stale bindings and selected defensive phrases; semantic support remains inspectable in source passages.','status':'needs_review' if issues else 'ready_for_review'}
