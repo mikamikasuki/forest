@@ -1066,7 +1066,10 @@ class WorkerLoop:
                         producer_id=verification.get('producer_node_id')
                         producer=s.get(Node,producer_id) if producer_id else None
                         source=s.get(TaskRun,verification.get('producer_run_id')) if verification.get('producer_run_id') else None
-                        if producer and source:
+                        # Historical verifier completions retain their own verdict,
+                        # but may only update the currently authoritative producer run.
+                        if (producer and source and source.node_revision==producer.revision
+                                and producer.extra.get('latest_run_id')==source.id):
                             current=verification_for_run(s,source)
                             producer.extra={**producer.extra,'verification_status':current['verification_status'],
                                 'latest_verification_run_id':r.id}
