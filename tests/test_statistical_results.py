@@ -404,6 +404,21 @@ def test_computed_conflicting_interval_is_rejected():
         build_statistical_results([raw, analysis])
 
 
+def test_computed_conflicting_nested_confidence_is_rejected():
+    raw = explicit(observations([1, 2, 3]), uncertainty={'type': 't_ci', 'unit': 'seed', 'independent': True, 'confidence': .95})
+    analysis = publication_analysis([raw])
+    original = analysis['metrics']['statistical_results']['records'][0]
+    assert original['confidence'] == .95
+    analysis['metrics']['statistical_results']['records'][0]['uncertainty']['confidence'] = .99
+    with pytest.raises(ValueError, match='nested uncertainty confidence'):
+        build_statistical_results([analysis])
+    # A consistent editable artifact keeps its actual interval and renders 95%.
+    from research.figures.statistical import uncertainty_notes
+    consistent = publication_analysis([raw])
+    assert any(note.startswith('95% CI (Student-t, across seed)') for note in uncertainty_notes(
+        [build_statistical_results([consistent])['records'][0]]))
+
+
 def test_computed_original_sources_are_rebound_to_actual_analysis_artifact():
     raw = explicit(observations([2, 5, 11]), uncertainty={'type': 't_ci', 'independent': True})
     analysis = publication_analysis([raw])
