@@ -6,7 +6,7 @@ not a dependency, and an unrelated edit does not invalidate every manuscript.
 import os
 
 from sqlalchemy import select
-from services.api.db import TaskRun, Node, Figure, PaperDocument, ResearchClaim, SourcePaper, Analysis, now
+from services.api.db import TaskRun, Node, Figure, PaperDocument, ResearchClaim, SourcePaper, Analysis, Branch, Project, now
 
 REFERENCE_KEYS = {
     'run_id': 'run', 'run_ids': 'run', 'source_run_ids': 'run', 'evidence_run_ids': 'run',
@@ -91,6 +91,55 @@ def invalidate_dependents(session, project_id, origin, *, removed_file_tree=None
                          'stale_dependencies':list(by_key.values())}
             impacts.append({'record_id':record.id,'locations':recorded})
         if not discovered: break
+    branches={branch.id: branch.workspace for branch in session.scalars(
+        select(Branch).where(Branch.project_id==project_id))}
+    def node_ref_paths(node, ref):
+        if isinstance(ref, str):
+            ref={'path': ref}
+        if not isinstance(ref, dict):
+            return ()
+        path=ref.get('path')
+        if not isinstance(path, str) or not path:
+            return ()
+        if ref.get('project_scope'):
+            return (_file_identity(path),)
+        # A declared node-produced input resolves to the producer's saved run
+        # file when it exists, not to the branch working copy.
+        if ref.get('node_id'):
+            return ()
+        workspace=branches.get(ref.get('branch_id') or node.branch_id)
+        if workspace is None:
+            return ()
+        return (_file_identity(os.path.join(workspace, path)),)
+    matched=[]
+    for node in session.scalars(select(Node).where(Node.project_id==project_id)):
+        if any(path==changed_file or (removed_tree is not None and (
+                path==removed_tree or path.startswith(removed_tree + os.sep)))
+               for ref in (node.inputs or []) for path in node_ref_paths(node, ref)):
+            matched.append(node)
+    if matched:
+        from research.kernel.graph import ImpactAnalyzer
+        from services.api.common import graph_from_db
+        project=session.get(Project,project_id)
+        graph=graph_from_db(session,project)
+        impact=ImpactAnalyzer(graph).resolve([{
+            'id': node.id, 'category': 'semantic',
+            'reason': 'Explicit input file changed: ' + origin,
+        } for node in matched])
+        rerun_nodes=set(impact['rerun_nodes'])
+        refresh_nodes=set(impact['refresh_nodes'])
+        for node_id in rerun_nodes | refresh_nodes:
+            node=session.get(Node,node_id)
+            if node is None:
+                continue
+            extra=dict(node.extra or {})
+            extra['context_stale']=True
+            if node.outputs:
+                node.deliverable_status='needs_update'
+                extra['results_current']=False
+            extra['needs_rerun']=node_id in rerun_nodes
+            extra['rerun_generation']=int(extra.get('rerun_generation',0))+1
+            node.extra=extra
     return impacts
 
 
