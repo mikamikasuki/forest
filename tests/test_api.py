@@ -3735,6 +3735,56 @@ def case_library_pdf_delete_invalidates_passages(client, app):
     assert "SYNTHETIC PDF TEXT" in str(ok(client.get(f"/api/library/{sibling}/passages")))
 
 
+def case_library_pdf_patch_invalidates_passages(client, app):
+    from services.api.common import project_dir
+    from services.api.db import Session, SourcePassage
+    from sqlalchemy import select
+
+    project = create(client)
+    library_dir = project_dir(project["id"]) / "library"
+    library_dir.mkdir(parents=True, exist_ok=True)
+    (library_dir / "one.pdf").write_bytes(pdf_bytes("First evidence"))
+    (library_dir / "two.pdf").write_bytes(pdf_bytes("Second evidence"))
+
+    source = ok(client.post("/api/library/import", json={
+        "project_id": project["id"],
+        "paper": {"title": "Original source", "pdf_path": "library/one.pdf"},
+    }))
+    library = f"/api/library/{source['id']}"
+    ok(client.post(library + "/reindex"))
+    initial_passages = ok(client.get(library + "/passages"))
+    assert [row["data"]["text"] for row in initial_passages] == ["First evidence"]
+    assert initial_passages[0]["data"]["source_file"] == "one.pdf"
+    original_key = ok(client.get(library))["data"]["citation_key"]
+
+    # Metadata-only edit control: passages and fulltext reading_scope stay intact.
+    ok(client.patch(library, json={"title": "Renamed source", "data": {"notes": "metadata only"}}))
+    after_meta = ok(client.get(library + "/passages"))
+    assert [row["data"]["text"] for row in after_meta] == ["First evidence"]
+    assert ok(client.get(library))["data"]["reading_scope"] == "fulltext"
+
+    # Changing the effective pdf_path must invalidate normalized passage rows and cached fulltext scope.
+    patched = ok(client.patch(library, json={"data": {"pdf_path": "library/two.pdf"}}))
+    assert patched["data"]["citation_key"] == original_key
+    assert patched["data"]["passages"] == []
+    assert patched["data"]["reading_scope"] == "metadata/abstract"
+    assert ok(client.get(library + "/passages")) == []
+    with Session() as session:
+        rows = [
+            row for row in session.scalars(select(SourcePassage).where(
+                SourcePassage.project_id == project["id"]))
+            if row.data.get("paper_id") == source["id"]
+        ]
+        assert rows == []
+
+    # Subsequent reindex extracts the new backing PDF cleanly.
+    ok(client.post(library + "/reindex"))
+    reindexed_passages = ok(client.get(library + "/passages"))
+    assert [row["data"]["text"] for row in reindexed_passages] == ["Second evidence"]
+    assert reindexed_passages[0]["data"]["source_file"] == "two.pdf"
+    assert ok(client.get(library))["data"]["reading_scope"] == "fulltext"
+
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 

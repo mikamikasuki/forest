@@ -26,6 +26,26 @@ def _require_project_id(body):
     return project_id
 
 
+def _effective_library_pdf(project_id, data):
+    if not isinstance(data, dict):
+        return None
+    reference = data.get('pdf_path') or data.get('fulltext_path')
+    if not isinstance(reference, str) or not reference.strip():
+        return None
+    raw = reference.strip()
+    try:
+        root = project_dir(project_id).resolve()
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(root):
+            return str(resolved)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return raw
+
+
 def _library_rows(s, project_id):
     return list(s.scalars(
         select(SourcePaper).where(SourcePaper.project_id == project_id)
@@ -701,6 +721,7 @@ def install_resource_routes(name,model):
             if model is SourcePaper:
                 inputs = _library_key_inputs(s, r.project_id)
                 keys, used = _library_citation_keys(inputs)
+                previous_pdf = _effective_library_pdf(r.project_id, r.data)
             invalidated_figure=False
             if 'title' in body: r.title=body['title']
             if 'data' in body:
@@ -719,6 +740,18 @@ def install_resource_routes(name,model):
                     invalidated_figure=True
                 r.data=updated
             if model is SourcePaper:
+                if _effective_library_pdf(r.project_id, r.data) != previous_pdf:
+                    for passage in s.scalars(select(SourcePassage).where(
+                        SourcePassage.project_id==r.project_id
+                    )):
+                        if passage.data.get('paper_id')==ident:
+                            s.delete(passage)
+                    updated_library = {**r.data, 'passages': []}
+                    if updated_library.get('reading_scope') == 'fulltext':
+                        updated_library['reading_scope'] = 'metadata/abstract'
+                    if updated_library.get('read_scope') == 'full_text':
+                        updated_library['read_scope'] = 'metadata/abstract'
+                    r.data = updated_library
                 key = keys[r.id]
                 requested = body.get('data', {}).get('citation_key')
                 if isinstance(requested, str) and requested and requested != key:
