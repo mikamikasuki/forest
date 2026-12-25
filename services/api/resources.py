@@ -698,8 +698,8 @@ def install_resource_routes(name,model):
             from services.worker.scheduler import _lock_project
             _lock_project(s,body.project_id)
             from services.interventions.dependencies import validate_bindings
-            validate_bindings(s,body.project_id,body.data)
             values = body.model_dump()
+            values['data'] = validate_bindings(s,body.project_id,body.data)
             if model is SourcePaper:
                 _, used = _library_citation_keys(_library_key_inputs(s, body.project_id))
                 values['data'] = _assign_library_citation(values['data'], values['title'], used)
@@ -727,11 +727,9 @@ def install_resource_routes(name,model):
             if 'data' in body:
                 from services.interventions.dependencies import validate_bindings
                 if body.get('replace_data') is True:
-                    validate_bindings(s,r.project_id,body['data'])
-                    updated=body['data']
+                    updated=validate_bindings(s,r.project_id,body['data'])
                 else:
-                    validate_bindings(s,r.project_id,{**r.data,**body['data']})
-                    updated={**r.data,**body['data']}
+                    updated=validate_bindings(s,r.project_id,{**r.data,**body['data']})
                 render_inputs=('kind','style','code','code_origin','run_ids','metric','data','caption','purpose','image_prompt','narrative_mode','image_variants','candidates')
                 if name=='figures' and any(updated.get(key)!=r.data.get(key) for key in render_inputs):
                     for key in ('outputs','svg_path','png_path','pdf_path','jpg_path','jpeg_path','visual_selection'):
