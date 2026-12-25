@@ -567,8 +567,12 @@ def _record_rows(observations, definitions):
         if any(item[axis] is None for item in rows):
             raise ValueError(f'Every observation requires the chosen statistical unit {axis}')
         units = defaultdict(list)
+        seeds = defaultdict(set)
         for item in rows:
-            units[_canonical(item[axis])].append(item['value'])
+            key = _canonical(item[axis])
+            units[key].append(item['value'])
+            if item['seed'] is not None:
+                seeds[key].add(_canonical(item['seed']))
         means = {key: float(np.mean(values)) for key, values in units.items()}
         record = {**_identity(row), **_definition(row['metric'], definitions),
                   **_describe(list(means.values()), uncertainty), 'id': 's' + str(len(records)),
@@ -577,7 +581,8 @@ def _record_rows(observations, definitions):
                   'source_locations': _locations([location for item in rows for location in item['source_locations']]),
                   'source_refs': [], 'origin': 'recomputed_observations'}
         records.append(record)
-        units_by_record[identity] = {'means': means, 'config': uncertainty, 'record': record}
+        units_by_record[identity] = {'means': means, 'config': uncertainty, 'record': record,
+                                     'seeds': {key: frozenset(seeds[key]) for key in means}}
     return records, units_by_record
 
 
@@ -704,6 +709,8 @@ def _paired(request, left, right, base_config):
         raise ValueError('Paired comparisons require exactly matching statistical unit identities')
     if left['config']['unit'] != right['config']['unit']:
         raise ValueError('Paired comparisons require the same statistical unit')
+    if left['seeds'] != right['seeds']:
+        raise ValueError('Paired comparisons require matching within-unit seed support across methods')
     config = _uncertainty({**base_config, **request.get('uncertainty', {})}, left['config']['unit'] == 'unit_id')
     if config['unit'] != left['config']['unit']:
         raise ValueError('Comparison uncertainty must use the record statistical unit')
