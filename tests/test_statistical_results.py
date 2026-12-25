@@ -484,3 +484,54 @@ def test_original_metric_tokens_must_match_actual_run_values():
     with pytest.raises(ValueError, match='binding disagrees'):
         attach_statistical_evidence(supplied)
     assert supplied == before
+
+
+def comparison_context(version, **overrides):
+    return {'comparison_signature': {
+        'dataset': 'D', 'dataset_version': version, 'split': 'heldout', 'metric': 'score',
+        'evaluation_protocol': 'fixed', 'statistical_unit': 'seed',
+        'budget': {'evaluations': 10}, **overrides}}
+
+
+def test_incompatible_declared_dataset_versions_are_not_pooled():
+    first = explicit(observations([0, 2]), run_id='a')
+    first['method_context'] = comparison_context('v1')
+    second = explicit([{**observations([10])[0], 'seed': 2}], run_id='b')
+    second['method_context'] = comparison_context('v2')
+    result = build_statistical_results([first, second])
+    assert len(result['records']) == 2
+    by_version = {row['condition']['comparison_scope']['dataset_version']: row
+                  for row in result['records']}
+    assert set(by_version) == {'v1', 'v2'}
+    assert by_version['v1']['estimate'] == 1 and by_version['v1']['n_units'] == 2
+    assert by_version['v2']['estimate'] == 10 and by_version['v2']['n_units'] == 1
+    assert {location['run_id'] for location in by_version['v1']['source_locations']} == {'a'}
+    assert {location['run_id'] for location in by_version['v2']['source_locations']} == {'b'}
+    assert len(result['groups']) == 2 and result['coverage']['complete']
+
+
+def test_matching_declared_dataset_versions_still_pool_repetitions():
+    first = explicit(observations([0, 2]), run_id='a')
+    first['method_context'] = comparison_context('v1')
+    second = explicit([{**observations([10])[0], 'seed': 2}], run_id='b')
+    second['method_context'] = comparison_context('v1')
+    result = build_statistical_results([first, second])
+    assert len(result['records']) == 1
+    row = result['records'][0]
+    assert row['estimate'] == 4 and row['n_units'] == 3
+    assert row['condition']['comparison_scope']['dataset_version'] == 'v1'
+    assert {location['run_id'] for location in row['source_locations']} == {'a', 'b'}
+
+
+@pytest.mark.parametrize('field,left,right', [
+    ('split', 'heldout', 'test'),
+    ('evaluation_protocol', 'fixed', 'adaptive'),
+    ('statistical_unit', 'seed', 'unit_id'),
+    ('budget', {'evaluations': 10}, {'evaluations': 20}),
+])
+def test_other_declared_comparison_scope_differences_are_not_pooled(field, left, right):
+    first = explicit(observations([0, 2]), run_id='a')
+    first['method_context'] = comparison_context('v1', **{field: left})
+    second = explicit([{**observations([10])[0], 'seed': 2}], run_id='b')
+    second['method_context'] = comparison_context('v1', **{field: right})
+    assert len(build_statistical_results([first, second])['records']) == 2
