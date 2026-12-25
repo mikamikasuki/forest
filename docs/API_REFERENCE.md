@@ -2544,7 +2544,7 @@ Known domain failures: `404` NOT_FOUND.
 
 #### `POST /api/runs/{ident}/{action}`
 
-Actions: cancel, pause, resume, retry, skip, priority. retry requires a terminal run and returns a NEW Run. cancel is idempotent for terminal runs. pause accepts queued/waiting/budget_exhausted/running; resume accepts paused/waiting_input/waiting/budget_exhausted plus the documented legacy Agent context failure. skip accepts queued only. priority converts body.priority with int(). Resume can merge Agent budget and context_char_budget (integer >=1000). Return the persisted Run; process actions can fail with 409.
+Actions: cancel, pause, resume, retry, skip, priority. retry requires a terminal run and returns a NEW Run. cancel is idempotent for terminal runs. pause accepts queued/waiting/budget_exhausted/running; resume accepts paused/waiting_input/waiting/budget_exhausted plus the documented legacy Agent context failure. skip accepts queued only. priority requires an integer-valued number or an integer string, defaults to 0 when omitted, and rejects invalid values without changing the run. Resume can merge Agent budget and context_char_budget (integer >=1000). Return the persisted Run; process actions can fail with 409.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |
@@ -2555,7 +2555,7 @@ Body: `application/json`: `RunActionRequest`; optional.
 
 Success `200`: `application/json`: `Run`.
 
-Known domain failures: `404` NOT_FOUND or UNKNOWN_ACTION; `409` RUN_ACTIVE, INVALID_RUN_STATE or PROCESS_UNAVAILABLE; `422` INVALID_RUN_KIND, INVALID_CONTEXT_BUDGET or INVALID_AGENT_BUDGET.
+Known domain failures: `404` NOT_FOUND or UNKNOWN_ACTION; `409` RUN_ACTIVE, INVALID_RUN_STATE or PROCESS_UNAVAILABLE; `422` INVALID_RUN_KIND, INVALID_CONTEXT_BUDGET, INVALID_AGENT_BUDGET or INVALID_PRIORITY.
 
 ### Sharing
 
@@ -4714,7 +4714,7 @@ Additional properties: extensible JSON.
 | Field | Type | Required | Details |
 | --- | --- | --- | --- |
 | `request_id` | string | no | Used by retry; other run actions ignore it. |
-| `priority` | integer | no | Used by priority, default 0; handler converts with int(). |
+| `priority` | integer or string | no | Used by priority. Accepts integer-valued JSON numbers and integer strings accepted by int(), including signed values. Defaults to 0 when omitted. Default: `0`. |
 | `context_char_budget` | integer | no | resume only; Agent run, integer >= 1000. |
 | `agent_budget` | JsonObject | no | resume only; merges editable per-Agent token/cost/time hard limits after budget validation. Legacy steps is accepted as a bounded work-round hint, never a cumulative research limit. |
 
