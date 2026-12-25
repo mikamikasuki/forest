@@ -1661,6 +1661,45 @@ def case_bzip2_and_lzma_corruption_return_invalid_archive_without_orphan_workspa
         assert readback["content"] == value
 
 
+def case_owner_share_management(client, app):
+    from fastapi.testclient import TestClient
+
+    project = create(client)
+    other = create(client)
+    node = add_node(client, project)
+    create_url = f"/api/projects/{project['id']}/share"
+    base = create_url + "s"
+    other_base = f"/api/projects/{other['id']}/shares"
+    selection = {"node_ids": [node["id"]], "description": True}
+    first, second = [ok(client.post(create_url, json=selection)) for _ in range(2)]
+    target = f"{base}/{first['id']}"
+    public = "/api/shares/" + first["token"]
+    with TestClient(app) as local:
+        assert local.get(base).status_code == 401
+        local.cookies.clear()  # Trusted loopback responses bootstrap the owner cookie.
+        assert local.delete(target).status_code == 401
+    with TestClient(app, base_url="http://visitor.example", client=("198.51.100.12", 5000)) as visitor:
+        assert ok(visitor.get(public))["read_only"]
+        for headers in ({}, {"Authorization": "Bearer " + first["token"]}):
+            assert visitor.get(base, headers=headers).status_code == 401
+            assert visitor.delete(target, headers=headers).status_code == 401
+        links = ok(client.get(base))
+        assert {item["id"] for item in links} == {first["id"], second["id"]}
+        assert all(set(item) == {"id", "created_at", "enabled"} and item["enabled"] for item in links)
+        assert ok(client.get(other_base)) == []
+        assert client.delete(f"{other_base}/{first['id']}").status_code == 404
+        assert client.delete(f"{base}/missing").status_code == 404
+        assert client.delete(target, headers={"origin": "https://evil.example"}).status_code == 403
+        assert visitor.get(public).status_code == 200
+        for _ in range(2):
+            assert ok(client.delete(target)) == {"revoked": True}
+        assert visitor.get(public).status_code == 404
+        assert visitor.get("/api/shares/" + second["token"]).status_code == 200
+        assert {item["id"]: item["enabled"] for item in ok(client.get(base))} == {
+            first["id"]: False, second["id"]: True,
+        }
+
+
 def case_visitors_shares_and_origin_denial(client, app):
     from fastapi.testclient import TestClient
     from starlette.websockets import WebSocketDisconnect
