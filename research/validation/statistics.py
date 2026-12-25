@@ -39,6 +39,8 @@ def paired_csv(path, *, unit_column, baseline_column, candidate_column,
         if not {unit_column, baseline_column, candidate_column} <= set(fieldnames):
             raise ValueError('Observed CSV is missing requested pairing or score columns')
         for row in rows:
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError(f'CSV row {rows.line_num} width differs from its header')
             unit = row[unit_column]
             if not unit:
                 raise ValueError('Every observation needs a pairing identity')
