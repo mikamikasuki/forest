@@ -150,6 +150,30 @@ def test_readding_dependency_keeps_completed_results_current(tmp_path):
     assert get(new_dependency["graph"], "c")["results_current"] is False
 
 
+@pytest.mark.parametrize("params", [
+    {"source": "other", "target": "b"},
+    {"source": "a", "target": "b", "relation": "consumes"},
+])
+def test_removing_missing_dependency_keeps_completed_results_current(tmp_path, params):
+    g = graph()
+    for nid in ("b", "c"):
+        get(g, nid).update(execution_status="completed", deliverable_status="available",
+                           results_current=True, needs_rerun=False,
+                           outputs=[{"path": f"results/{nid}.json", "revision": 0}])
+
+    cmd = {**command(g, "remove_dependency", **params), "run": True}
+    result = GraphCommandService(g, tmp_path).apply(cmd)
+    assert result["graph"]["edges"] == g["edges"]
+    assert result["graph"]["nodes"] == g["nodes"]
+    assert result["impact"]["affected_nodes"] == []
+    assert result["run_nodes"] == []
+
+    removed = apply(g, tmp_path, "remove_dependency", source="a", target="b")
+    assert "b" in removed["impact"]["rerun_nodes"]
+    assert get(removed["graph"], "b")["results_current"] is False
+    assert get(removed["graph"], "c")["results_current"] is False
+
+
 def test_canvas_and_title_do_not_run_experiments(tmp_path):
     g = graph()
     for patch in ({"position": {"x": 42, "y": 6}}, {"title": "A clear name"}):

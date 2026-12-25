@@ -538,8 +538,10 @@ class GraphCommandService:
                 if edge(source, target, relation, input_mapping=params.get("input_mapping", {})):
                     changed(target, category)
             else:
-                graph["edges"] = [e for e in graph["edges"] if not (e["source"] == source and e["target"] == target and e.get("relation") == relation)]
-                changed(target, category)
+                kept = [e for e in graph["edges"] if not (e["source"] == source and e["target"] == target and e.get("relation") == relation)]
+                if len(kept) != len(graph["edges"]):
+                    graph["edges"] = kept
+                    changed(target, category)
         elif operation in {"fork_branch", "clone_subtree"}:
             origin = require()
             ids = _closure(graph, [origin["id"]]) if operation == "clone_subtree" or params.get("include_descendants") else {origin["id"]}
