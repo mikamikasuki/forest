@@ -587,6 +587,20 @@ async def upload(ident:str,file:UploadFile=File(...),directory:str='uploads',ove
         backup.unlink(missing_ok=True)
     return {'path':relative,'size':total,'origin':'user_import'}
 
+def _without_task_environment(value,config=False):
+    """Copy an exported record without the environments that start its tasks.
+
+    Task environments may hold API tokens. They are stored as `env` in run and
+    node configurations (also under `remote`) and beside the command of an agent
+    process. Any other `env` key, such as a setting inside an experiment
+    configuration, is research data and stays.
+    """
+    if isinstance(value,list): return [_without_task_environment(item) for item in value]
+    if not isinstance(value,dict): return value
+    launches_task=config or 'command' in value
+    return {key:_without_task_environment(item,key in ('config','remote','launch_arguments'))
+            for key,item in value.items() if not (launches_task and key in ('env','env_json'))}
+
 def project_export(s,p,selection=None):
     root=project_dir(p.id); out=io.BytesIO(); project=asdict(p); project.pop('graph_meta',None)
     project['config']={k:v for k,v in project.get('config',{}).items() if k!='host_id'}
@@ -599,9 +613,13 @@ def project_export(s,p,selection=None):
     from services.interventions.history import export_history
     from services.research_evolution.history import export_evolution
     from services.interventions.origin_history import export_origins
-    payload={'format':'forest-project-v1','project':project,'graph':graph,'resources':resources,'papers':papers,'runs':runs,
+    payload={'format':'forest-project-v1',**_without_task_environment({'project':project,'graph':graph}),
+             'resources':resources,'papers':papers,'runs':_without_task_environment(runs),
              'workspace_origins':export_origins(root),'workspace_origin_root':str(root.resolve()),
-             **export_history(s,p.id),**export_evolution(s,p.id)}
+             **_without_task_environment(export_history(s,p.id)),**export_evolution(s,p.id)}
+    # Saved by the worker beside a run's outputs; both repeat task environments.
+    task_records={f"{run['output_path']}/{name}" for run in runs if run.get('output_path')
+                  for name in ('task_config.json','agent_job_bindings.json')}
     with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
         z.writestr('forest-project.json',json.dumps(payload,ensure_ascii=False,indent=2))
         for f in root.rglob('*'):
@@ -611,6 +629,13 @@ def project_export(s,p,selection=None):
                 size=f.stat().st_size
                 if size>_EXPORT_MAX_FILE_BYTES:
                     error('EXPORT_FILE_TOO_LARGE',f'Cannot export {rel}: file exceeds 100 MiB limit',413)
+                if f.relative_to(root).as_posix() in task_records:
+                    # An unreadable record is left out, as an unreadable config.json is.
+                    try: record=json.loads(f.read_text())
+                    except (ValueError,UnicodeDecodeError): continue
+                    z.writestr('files/'+rel,json.dumps(_without_task_environment(record,f.name=='task_config.json'),
+                                                       ensure_ascii=False,indent=2))
+                    continue
                 z.write(f,'files/'+rel)
             elif f.is_file() and not f.is_symlink() and f.name=='config.json' and not any(part.startswith('.') for part in f.relative_to(root).parts):
                 if selection and not any(rel.startswith(x) for x in selection): continue
