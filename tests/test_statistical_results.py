@@ -444,6 +444,47 @@ def test_computed_paired_contrasts_preserve_actual_ci_and_holm_adjustment():
     assert merged['comparisons'][0]['n_pairs'] == 3
 
 
+def declared_family_runs():
+    def run(run_id, x):
+        rows = []
+        for method, value in (('A', 1), ('B', 0)):
+            rows += observations([value] * 6, method=method, x=x)
+        return explicit(rows, run_id=run_id,
+                        uncertainty={'type': 'sd', 'unit': 'seed', 'independent': True},
+                        comparisons=[{'candidate': 'A', 'baseline': 'B', 'test': 'permutation',
+                                      'exchangeable_signs': True, 'family': 'samefamily'}])
+    return run('a', 1), run('b', 2)
+
+
+def test_combined_computed_family_recomputes_holm_over_declared_union():
+    run_a, run_b = declared_family_runs()
+    raw = build_statistical_results([run_a, run_b])
+    expected = sorted((row['p_value'], row['adjusted_p'], row['multiplicity']['size'], row['multiplicity']['family'])
+                      for row in raw['comparisons'])
+    assert expected == [(1 / 32, 1 / 16, 2, 'samefamily')] * 2
+    analyses = publication_analysis([run_a]), publication_analysis([run_b])
+    analyses[0]['id'], analyses[1]['id'] = 'analysis-a', 'analysis-b'
+    for analysis in analyses:
+        single = analysis['metrics']['statistical_results']['comparisons'][0]
+        assert single['adjusted_p'] == single['p_value'] == 1 / 32
+        assert single['multiplicity']['size'] == 1
+    combined = build_statistical_results(list(analyses))['comparisons']
+    actual = sorted((row['p_value'], row['adjusted_p'], row['multiplicity']['size'], row['multiplicity']['family'])
+                    for row in combined)
+    assert actual == expected
+    # The stale corrected value is no longer bound to the source artifact.
+    assert all(location['pointer'].rsplit('/', 1)[-1] != 'adjusted_p'
+               for row in combined for location in row['source_locations'])
+
+
+def test_combined_computed_family_requires_complete_membership():
+    run_a, run_b = declared_family_runs()
+    analysis = publication_analysis([run_a, run_b])
+    analysis['metrics']['statistical_results']['comparisons'].pop(1)
+    with pytest.raises(ValueError, match='family'):
+        build_statistical_results([analysis])
+
+
 def test_computed_result_does_not_replace_known_sd_with_new_estimate():
     raw = explicit(observations([2, 5, 11]))
     analysis = publication_analysis([raw])

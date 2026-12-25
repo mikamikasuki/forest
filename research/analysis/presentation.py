@@ -842,17 +842,48 @@ def _comparisons(requests, unit_records, records, definitions):
         else:
             seen[identity] = result
             output.append(result)
-    families = defaultdict(list)
-    for result in output:
-        if result['p_value'] is not None:
-            families[result['family']].append(result)
-    for family in families.values():
-        running = 0.0
-        for rank, result in enumerate(sorted(family, key=lambda value: value['p_value'])):
-            running = min(1.0, max(running, (len(family) - rank) * result['p_value']))
-            result['adjusted_p'] = running
-            result['multiplicity'] = {'method': 'Holm', 'family': result['family'], 'size': len(family)}
     return output
+
+
+def _reconcile_families(comparisons):
+    """Recompute Holm adjustment over the merged explicit comparison families.
+
+    A computed bundle carries the correction from the family it was calculated
+    in. Its recorded value is only reused when the merged family is complete;
+    otherwise the family scope is exposed as incompatible or incomplete.
+    """
+    families = defaultdict(list)
+    for result in comparisons:
+        if result.get('p_value') is None:
+            continue
+        family = result.get('family')
+        if family is None and result.get('origin') == 'reported_statistical_results':
+            reported = result.get('multiplicity') or {}
+            size = reported.get('size')
+            if isinstance(size, int) and not isinstance(size, bool) and size > 1:
+                raise ValueError('Reported comparison family scope is undeclared for ' + str(size) + ' tests')
+            continue
+        families[family].append(result)
+    for family, members in families.items():
+        for result in members:
+            if result.get('origin') != 'reported_statistical_results':
+                continue
+            reported = result.get('multiplicity') or {}
+            method, size = reported.get('method'), reported.get('size')
+            if method is not None and method != 'Holm':
+                raise ValueError(f'Incompatible multiplicity method {method!r} in comparison family {family!r}')
+            if isinstance(size, int) and not isinstance(size, bool) and size > len(members):
+                raise ValueError(f'Incomplete comparison family {family!r}: reported {size} tests, supplied {len(members)}')
+        running = 0.0
+        for rank, result in enumerate(sorted(members, key=lambda value: value['p_value'])):
+            previous = result.get('adjusted_p')
+            running = min(1.0, max(running, (len(members) - rank) * result['p_value']))
+            result['adjusted_p'] = running
+            result['multiplicity'] = {'method': 'Holm', 'family': family, 'size': len(members)}
+            if previous is not None and previous != running:
+                # The recomputed adjustment no longer matches the recorded value.
+                result['source_locations'] = [location for location in result['source_locations']
+                                              if location['pointer'].rsplit('/', 1)[-1] != 'adjusted_p']
 
 
 def build_statistical_results(runs):
@@ -893,6 +924,7 @@ def build_statistical_results(runs):
         record['x_unit'] = axes.get('x', {}).get('unit')
     comparisons = _comparisons(requests, unit_records, records, definitions)
     comparisons = _merge_reported(comparisons, reported_comparisons, comparison=True)
+    _reconcile_families(comparisons)
     grouped = defaultdict(list)
     for record in records:
         grouped[_key(record, ('dataset', 'metric', 'condition', 'x'))].append(record)
