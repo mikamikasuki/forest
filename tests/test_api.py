@@ -2063,6 +2063,26 @@ def case_pruned_branch_and_missing_inputs_block_scheduling(client, app):
     assert ok(client.get(f"/api/projects/{p['id']}/runs")) == []
 
 
+def case_step_inserted_before_branch_root_runs_first(client, app):
+    project = create(client)
+    config = {"kind": "command", "command": ["python", "-c", "pass"], "timeout": 5}
+
+    def run_branch(*expected):
+        branch, = graph(client, project)["branches"]
+        runs = ok(client.post(f"/api/branches/{branch['id']}/run", json={}))["runs"]
+        assert [run["node_id"] for run in runs] == list(expected)
+        return runs
+
+    root = add_node(client, project, config=config)["id"]
+    run_branch(root)
+    inserted = ok(command(client, project, "insert_before", [root], node={"title": "Prepare", "type": "experiment", "config": config}))["graph"]
+    first = next(node["id"] for node in inserted["nodes"] if node["id"] != root)
+    prepare, original = run_branch(first, root)
+    assert original["dependencies"] == [prepare["id"]]
+    ok(command(client, project, "undo"))
+    run_branch(root)
+
+
 def case_concurrent_launch_is_exactly_once(client, app):
     p = create(client)
     n = add_node(client, p, config={"kind": "command", "command": ["python", "-c", "print(1)"]})
