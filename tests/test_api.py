@@ -1486,6 +1486,24 @@ def case_export_does_not_follow_config_symlink(client, app):
     assert not any(b"OUTSIDE_PROJECT_SECRET" in archive.read(name) for name in archive.namelist())
 
 
+def case_export_keeps_config_json_that_is_not_an_object(client, app):
+    p = create(client)
+    root = Path(os.environ["FOREST_DATA_DIR"]) / "projects" / p["id"]
+    values = {"sweep": [{"lr": 0.1}, {"lr": 0.01}], "label": "baseline", "single": {"lr": 0.1}}
+    for name, value in values.items():
+        (root / name).mkdir()
+        (root / name / "config.json").write_text(json.dumps(value))
+    (root / "single" / "config.json").write_text(json.dumps(
+        {**values["single"], "provider_snapshot": {"id": "p"}, "credential_ref": "c"}))
+    response = client.post(f"/api/projects/{p['id']}/export", json={})
+    assert response.status_code == 200, response.text
+    archive = zipfile.ZipFile(io.BytesIO(response.content))
+    assert {name: json.loads(archive.read(f"files/{name}/config.json")) for name in values} == values
+    imported = ok(client.post("/api/projects/import", files={"file": ("project.zip", response.content)}))
+    copy = root.parent / imported["id"]
+    assert {name: json.loads((copy / name / "config.json").read_text()) for name in values} == values
+
+
 def case_unsafe_and_invalid_archive_rejected(client, app):
     p = create(client)
     content = client.post(f"/api/projects/{p['id']}/export", json={}).content
