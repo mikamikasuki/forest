@@ -372,7 +372,9 @@ def prepare_task_workspace(root, source_workspace, output, config):
         destination.parent.mkdir(parents=True,exist_ok=True)
         copy_task_file(origin,destination)
         source_origins[Path(binding['destination']).as_posix()]=copy_origins(root,origin,catalog)
-    for binding in [*config.get('resolved_inputs',[]),*config.get('resolved_branch_references',[])]:
+    # Match copy precedence: the nearest inherited reference wins among
+    # branch references, then an explicit input overrides that destination.
+    for binding in [*config.get('resolved_branch_references',[]),*config.get('resolved_inputs',[])]:
         destination=safe_path(workspace,binding['destination'])
         from research.agents.processes import file_metadata
         references[binding['destination']]={'input_record_id':uid(),
