@@ -20,7 +20,7 @@ from services.worker.scheduler import ACTIVE, _lock_project, reserve_project_tim
 from research.execution.recovery import recovery_decision, resource_request, admission
 from research.execution.process_manager import process_manager
 from research.agents.budget import interrupt_run_reservations
-from runners.container import cancel_container, control_container, ContainerRunner
+from runners.container import cancel_container, control_container, ContainerRunner, stop_failed_container
 
 PROCESS_STATES=('running','paused','pausing')
 WORKER_POLL_INTERVAL_SECONDS=0.4
@@ -993,6 +993,10 @@ class WorkerLoop:
                      'budget_exhausted':True,'elapsed_seconds':elapsed}
         elif outcome is None and not alive:
             outcome={'status':'interrupted','exit_code':proc.returncode if proc else None,'error':'Task process ended without a current completion receipt.'}
+        container_stop=None
+        if (outcome and outcome['status']=='failed' and not outcome.get('budget_exhausted') and
+                value['config'].get('execution_backend')=='container'):
+            container_stop=stop_failed_container(value['config'],output)
         with Session.begin() as s:
             _lock_project(s,value['project_id'])
             r=s.scalar(select(TaskRun).where(TaskRun.id==ident).with_for_update())
@@ -1000,6 +1004,13 @@ class WorkerLoop:
             if r.worker_id!=self.id: return
             if r.config.get('execution_attempt',{}).get('id')!=value['config'].get('execution_attempt',{}).get('id'): return
             r.resource={**r.resource,**resource}
+            if container_stop:
+                r.resource={**r.resource,'container_stop_confirmed':container_stop['stop_confirmed']}
+                if not container_stop['stop_confirmed']:
+                    # The container may still be writing to this workspace. Keep the
+                    # run active, so it can be cancelled and the next tick stops it.
+                    r.error=container_stop['error']
+                    outcome=None
             if log.exists() and self.log_offsets.get(ident)!=log.stat().st_size:
                 self.log_offsets[ident]=log.stat().st_size; emit(s,r.project_id,'run_progress',{'run_id':r.id,'output_offset':log.stat().st_size})
             if outcome:

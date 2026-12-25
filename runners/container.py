@@ -511,6 +511,33 @@ def cancel_container(config, output, *, run_id=None):
     return result
 
 
+def stop_failed_container(config, output):
+    """Stop the task container of a run whose executor failed before the container ended.
+
+    Returns None when no container is left to stop. Otherwise returns the receipt
+    that it also saves as container_result.json: `stop_confirmed` says whether the
+    container is known to have stopped. Call again while it is false.
+    """
+    handle_path, result_path = Path(output) / 'container_task.json', Path(output) / 'container_result.json'
+    if not handle_path.is_file():
+        return None
+    job = json.loads(handle_path.read_text())
+    previous = json.loads(result_path.read_text()) if result_path.is_file() else {}
+    if previous.get('container_id') == job['container_id'] and previous.get('status') in TERMINAL:
+        return None  # The executor saw this container end; its receipt stands.
+    try:
+        runner = ContainerRunner(config.get('container'))
+        if runner.status(job)['status'] in TERMINAL:
+            return None
+        result = {**runner.stop(job), 'status': 'failed', 'stop_confirmed': True,
+                  'error': 'The executor failed before its container ended; the container was stopped'}
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        result = {**job, 'status': 'unknown', 'stop_confirmed': False,
+                  'error': 'The executor failed and its container could not be confirmed stopped: ' + str(exc)}
+    _save(result_path, result)
+    return result
+
+
 class ContainerProcesses:
     """ManagedProcesses-compatible detached commands with Docker-owned lifetime.
 

@@ -39,6 +39,11 @@ state_dir = Path(os.environ["FOREST_FAKE_DOCKER_STATE"])
 args = sys.argv[1:]
 action = args[0]
 
+failing = state_dir / "failing-actions"
+if failing.exists() and action in failing.read_text().split():
+    print("Error: injected daemon stall", file=sys.stderr)
+    sys.exit(1)
+
 def state_path(ref):
     for path in state_dir.glob("*.json"):
         state = json.loads(path.read_text())
@@ -100,7 +105,7 @@ elif action == "start":
     state["State"].update(Status="running", Running=True, Paused=False, StartedAt=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
     path.write_text(json.dumps(state))
 elif action in ("pause", "unpause", "stop"):
-    path, state = state_path(args[1])
+    path, state = state_path(args[-1])
     if not state:
         print("Error: No such object", file=sys.stderr)
         sys.exit(1)
@@ -736,6 +741,59 @@ def test_live_container_executor_uses_recalculated_timeout_after_resume(tmp_path
         assert (output / "workspace" / "starts.txt").read_text() == "1"
         assert json.loads(handle_path.read_text())["container_id"] == job["container_id"]
     finally:
+        h.cleanup()
+
+
+def test_failed_log_read_stops_the_live_container_before_the_run_ends(tmp_path):
+    h = Harness(tmp_path)
+    binary_dir, state_dir = install_fake_docker(tmp_path)
+    h.env = {**h.env, "PATH": str(binary_dir) + os.pathsep + h.env["PATH"],
+             "FOREST_FAKE_DOCKER_STATE": str(state_dir)}
+    failing = state_dir / "failing-actions"
+    task = None
+
+    def task_running():
+        return psutil.pid_exists(task) and psutil.Process(task).status() != psutil.STATUS_ZOMBIE
+
+    try:
+        h.start_api()
+        h.start_worker()
+        _, node = h.project_node(seconds=4, timeout=60)
+        script = "import os,pathlib,time; pathlib.Path('task.pid').write_text(str(os.getpid())); time.sleep(60)"
+        h.request("PATCH", f"/api/nodes/{node['id']}", json={"config": {
+            "kind": "command", "command": [sys.executable, "-c", script],
+            "execution_backend": "container", "container": {"memory": "256m"}, "timeout": 60}})
+        run = h.launch(node)
+        h.running(run)
+        output = h.output(run)
+        pid_file = output / "workspace" / "task.pid"
+        task = int(wait_until(lambda: pid_file.read_text().strip() if pid_file.exists() else ""))
+
+        # The executor fails on a log read while Docker also refuses to stop the task.
+        failing.write_text("logs stop")
+        result_path = output / "container_result.json"
+        receipt = wait_until(lambda: json.loads(result_path.read_text()) if result_path.exists() else None)
+        assert (receipt["status"], receipt["stop_confirmed"]) == ("unknown", False)
+        unconfirmed = wait_until(lambda: next(
+            (r for r in [h.run(run)] if r["resource"].get("container_stop_confirmed") is False), None))
+        assert unconfirmed["status"] == "running"
+        assert "could not be confirmed stopped" in unconfirmed["error"]
+        assert json.loads((output / "result.json").read_text())["status"] == "failed"
+        assert task_running()
+
+        # The run ends once a later attempt confirms that the container stopped.
+        failing.write_text("logs")
+        ended = h.terminal(run, timeout=15)
+        assert ended["status"] == "failed", ended
+        assert "Container log read failed" in ended["error"]
+        assert ended["resource"]["container_stop_confirmed"] is True
+        receipt = json.loads(result_path.read_text())
+        assert (receipt["status"], receipt["stop_confirmed"]) == ("failed", True)
+        wait_until(lambda: not task_running())
+        assert h.worker.poll() is None
+    finally:
+        if task and psutil.pid_exists(task):
+            os.kill(task, signal.SIGKILL)
         h.cleanup()
 
 
