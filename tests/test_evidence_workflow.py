@@ -9,7 +9,9 @@ import subprocess
 import sys
 
 import pytest
+from pybtex.database import parse_string
 
+from research.literature.sources import _crossref
 from research.paper.manuscript import collect_evidence, generate_paper, check_paper, compile_paper
 from research.paper.evidence import manuscript_prompt, validate_draft
 from research.paper.writing import review_defensive_writing, validate_revision_proposal
@@ -58,6 +60,48 @@ def test_actual_numeric_artifact_to_editable_latex(tmp_path):
     values['integral'] += 1
     metrics_file.write_text(json.dumps(values))
     assert 'stale_metric' in {x['code'] for x in check_paper(out)['issues']}
+
+
+def test_generated_references_keep_library_publication_details(tmp_path):
+    computed_evidence(tmp_path)
+    article = _crossref({'type': 'journal-article', 'title': ['Deep learning'],
+                         'author': [{'given': 'Yann', 'family': 'LeCun'}], 'container-title': ['Nature & Data'],
+                         'published': {'date-parts': [[2015]]}, 'volume': '521', 'issue': '7553', 'page': '436-444',
+                         'DOI': '10.1038/nature14539'})
+    paper = _crossref({'type': 'proceedings-article', 'title': ['A conference paper'],
+                       'author': [{'given': 'Alex', 'family': 'Researcher'}],
+                       'container-title': ['Proceedings of the Example Conference'], 'page': '10-18'})
+    book = _crossref({'type': 'edited-book', 'title': ['A handbook'], 'publisher': 'Example Press',
+                      'editor': [{'given': 'Casey', 'family': 'Editor'}]})
+    preprint = {'title': 'A preprint', 'authors': [{'name': 'Example Collaboration'}], 'year': 2020,
+                'url': 'http://arxiv.org/abs/2001.00001v1'}
+    records = {'article': article, 'paper': paper, 'book': book, 'preprint': preprint}
+    evidence = collect_evidence(
+        [{'id': 'integration-run', 'status': 'completed', 'directory': str(tmp_path / 'calculation')}],
+        sources=[{'id': key, 'title': record['title'], 'data': record} for key, record in records.items()])
+    draft = authored_draft()
+    draft['conclusion'] += ''.join(f' [[source:{key}]]' for key in records)
+    out = tmp_path / 'paper'
+    generate_paper(None, out, evidence=evidence, draft=draft)
+
+    entries = {entry.fields['title']: entry
+               for entry in parse_string((out / 'references.bib').read_text(), 'bibtex').entries.values()}
+    exported = entries['Deep learning']
+    assert exported.type == 'article'
+    assert {key: exported.fields[key] for key in ('journal', 'volume', 'number', 'pages')} == {
+        'journal': r'Nature \& Data', 'volume': '521', 'number': '7553', 'pages': '436-444'}
+    exported = entries['A conference paper']
+    assert exported.type == 'inproceedings'
+    assert exported.fields['booktitle'] == 'Proceedings of the Example Conference'
+    exported = entries['A handbook']
+    assert exported.type == 'book'
+    assert exported.fields['publisher'] == 'Example Press'
+    assert str(exported.persons['editor'][0]) == 'Editor, Casey'
+    # A source without a venue has nothing an @article entry could name.
+    exported = entries['A preprint']
+    assert exported.type == 'misc'
+    assert str(exported.persons['author'][0]) == 'Collaboration, Example'
+    assert check_paper(out)['issues'] == []
 
 
 def test_no_case_fallback_or_fabricated_reference(tmp_path):

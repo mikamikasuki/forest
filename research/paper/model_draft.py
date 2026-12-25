@@ -99,8 +99,10 @@ def draft_from_saved_response(response_path, evidence, output_dir, *, origin_run
         original_sources = {source['id']: source for source in original.get('sources', [])}
         current_sources = {source['id']: source for source in evidence['sources']}
         # The validated source IDs include the parent sources of cited passages.
-        changed_sources = [key for key in validation['referenced_sources']
-                           if key in original_sources and original_sources[key] != current_sources[key]]
+        # Compare the recorded fields: older snapshots have no publication details.
+        changed_sources = [key for key in validation['referenced_sources'] if key in original_sources
+                           and any(current_sources[key].get(field) != value
+                                   for field, value in original_sources[key].items())]
         if changed_sources:
             raise ValueError('Saved response cited source evidence changed (' + ', '.join(changed_sources)
                              + '); request a fresh draft for the new evidence')
