@@ -7,6 +7,14 @@ import pandas as pd
 from sklearn.metrics import roc_auc_score
 
 
+def _read_predictions(path):
+    """Read saved predictions with sample_id as text, so that 001 and 1 stay different objects."""
+    frame = pd.read_csv(path, float_precision="round_trip", converters={"sample_id": str})
+    if "sample_id" in frame:
+        frame["sample_id"] = frame.sample_id.replace("", np.nan)
+    return frame
+
+
 def scores(y, probability, bins=10):
     y, p = np.asarray(y, dtype=float), np.asarray(probability, dtype=float)
     if len(y) == 0 or not np.isfinite(p).all() or not np.isin(y, [0, 1]).all() or np.any((p < 0) | (p > 1)):
@@ -30,6 +38,10 @@ def paired_comparison(frame, candidate, baseline, samples=1000, seed=0, confiden
     pair["difference"] = (pair.probability_candidate - pair.y_true_candidate) ** 2 - (pair.probability_baseline - pair.y_true_baseline) ** 2
     # Repeated holdouts can contain the same person. Resample whole identities.
     clusters = pair.groupby("sample_id").difference.agg(["sum", "count"])
+    # Text IDs sort as 1, 10, 2. Keep numeric order, which the seeded draws depend on.
+    numeric_ids = pd.to_numeric(clusters.index, errors="coerce")
+    if not numeric_ids.hasnans:
+        clusters = clusters.iloc[np.argsort(numeric_ids, kind="stable")]
     n_objects = len(clusters)
     lo = hi = interval_confidence = None
     draws = 0
@@ -67,7 +79,7 @@ def analyze(predictions_path, output_dir, config=None):
     stored_config = json.loads((source_directory / "config.json").read_text()) if (source_directory / "config.json").is_file() else {}
     config = {**stored_config, **(config or {})}
     protocol_two = stored_config.get("protocol_version") == 2 or config.get("protocol_version") == 2
-    frame = pd.read_csv(predictions_path, float_precision="round_trip")
+    frame = _read_predictions(predictions_path)
     required = {"dataset", "seed", "sample_id", "method", "y_true", "probability"}
     if not required <= set(frame.columns):
         raise ValueError(f"Missing prediction columns: {sorted(required - set(frame.columns))}")
@@ -179,8 +191,8 @@ def analyze(predictions_path, output_dir, config=None):
 
 
 def verify_reproduction(original_dir, repeated_dir):
-    original = pd.read_csv(Path(original_dir) / "predictions.csv", float_precision="round_trip")
-    repeated = pd.read_csv(Path(repeated_dir) / "predictions.csv", float_precision="round_trip")
+    original = _read_predictions(Path(original_dir) / "predictions.csv")
+    repeated = _read_predictions(Path(repeated_dir) / "predictions.csv")
     columns = ["dataset", "seed", "sample_id", "method", "y_true", "probability"]
     first = original[columns].sort_values(columns[:-1]).reset_index(drop=True)
     second = repeated[columns].sort_values(columns[:-1]).reset_index(drop=True)

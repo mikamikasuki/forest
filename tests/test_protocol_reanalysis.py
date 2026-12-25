@@ -3,7 +3,7 @@ import json
 import pandas as pd
 import pytest
 
-from research.analysis.statistics import analyze
+from research.analysis.statistics import analyze, verify_reproduction
 
 
 def _predictions():
@@ -89,3 +89,56 @@ def test_protocol_two_checks_survive_protocol_version_override(tmp_path, overrid
     with pytest.raises(ValueError, match=r"cardinality .* expected 3, observed 2"):
         analyze(_run(tmp_path, frame), tmp_path / "out", override)
     assert not (tmp_path / "out" / "metrics.json").exists()
+
+
+def _write_predictions(directory, ids_by_method):
+    directory.mkdir()
+    path = directory / "predictions.csv"
+    lines = ["dataset,seed,sample_id,method,y_true,probability"]
+    for method, ids in ids_by_method.items():
+        for index, sample_id in enumerate(ids):
+            label = index % 2
+            offset = 0.1 + 0.05 * index if method == "prior_corrected" else 0.4
+            lines.append(f"D,1,{sample_id},{method},{label},{abs(label - offset)}")
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+ANALYSIS = {"bootstrap_samples": 100, "comparison_baselines": ["balanced_raw"]}
+
+
+def test_analysis_rejects_methods_with_different_textual_sample_ids(tmp_path):
+    path = _write_predictions(tmp_path / "run", {"balanced_raw": ["001", "002"], "prior_corrected": ["1", "2"]})
+    with pytest.raises(ValueError, match="Incomplete observation grid"):
+        analyze(path, tmp_path / "analysis", ANALYSIS)
+
+
+def test_analysis_keeps_ids_that_differ_only_in_their_spelling(tmp_path):
+    ids = ["1", "01", "NA", "x"]
+    path = _write_predictions(tmp_path / "run", {"balanced_raw": ids, "prior_corrected": ids})
+    result = analyze(path, tmp_path / "analysis", ANALYSIS)
+    assert result["comparisons"][0]["unique_test_objects"] == 4
+
+
+def test_analysis_rejects_a_blank_sample_id(tmp_path):
+    path = _write_predictions(tmp_path / "run", {"balanced_raw": ["1", ""], "prior_corrected": ["1", ""]})
+    with pytest.raises(ValueError, match="missing sample_id"):
+        analyze(path, tmp_path / "analysis", ANALYSIS)
+
+
+def test_interval_does_not_depend_on_the_padding_of_numeric_ids(tmp_path):
+    intervals = []
+    for name, ids in (("plain", [str(i) for i in range(1, 13)]), ("padded", [f"{i:02}" for i in range(1, 13)])):
+        path = _write_predictions(tmp_path / name, {"balanced_raw": ids, "prior_corrected": ids})
+        comparison = analyze(path, tmp_path / f"{name}_analysis", ANALYSIS)["comparisons"][0]
+        intervals.append((comparison["ci_low"], comparison["ci_high"]))
+    assert intervals[0] == intervals[1]
+
+
+@pytest.mark.parametrize("repeated, status", [("001", "VERIFIED"), ("1", "MISMATCH")])
+def test_reproduction_compares_exact_sample_ids(tmp_path, repeated, status):
+    _write_predictions(tmp_path / "first", {"balanced_raw": ["001"]})
+    _write_predictions(tmp_path / "second", {"balanced_raw": [repeated]})
+    result = verify_reproduction(tmp_path / "first", tmp_path / "second")
+    assert result["status"] == status
+    assert result["exact_predictions"] is (status == "VERIFIED")
