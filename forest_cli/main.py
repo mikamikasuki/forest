@@ -258,7 +258,10 @@ def read_text(path) -> str:
 def read_object(path) -> dict:
     try:
         text = read_text(path)
-        result = tomllib.loads(text) if Path(path).suffix.lower() == ".toml" else json.loads(text)
+        if Path(path).suffix.lower() == ".toml":
+            result = tomllib.loads(text)
+        else:
+            result = json.loads(text.removeprefix("\ufeff"))
     except (ValueError, tomllib.TOMLDecodeError) as exc:
         raise CliError(f"Invalid JSON/TOML object file: {path}", code="INVALID_INPUT", exit_code=2) from exc
     if not isinstance(result, dict):
