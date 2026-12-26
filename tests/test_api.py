@@ -3595,6 +3595,70 @@ def case_concurrent_research_config_edits(client, app):
             assert second_result["direction"] == "max"
 
 
+def case_file_edit_invalidates_project_bound_node_results(client, app):
+    import datetime as dt
+
+    from services.api.common import project_dir
+    from services.api.db import Node, Session, TaskRun
+
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}/file"
+    ok(client.put(endpoint, json={"path": "data/input.txt", "content": "1"}))
+    producer = add_node(client, project,
+        config={"kind": "command", "command": ["python", "-c", "print(1)"]},
+        inputs=[{"path": "data/input.txt", "project_scope": True, "destination": "input.txt"}])
+    consumer = add_node(client, project)
+    unrelated = add_node(client, project)
+    ok(command(client, project, "add_dependency", source=producer["id"], target=consumer["id"]))
+
+    with Session.begin() as session:
+        for info in (producer, consumer, unrelated):
+            node = session.get(Node, info["id"])
+            run = TaskRun(project_id=project["id"], node_id=node.id, branch_id=node.branch_id,
+                          kind="command", status="completed", request_id=str(uuid4()),
+                          node_revision=node.revision, dependencies=[],
+                          finished_at=dt.datetime.now(dt.timezone.utc).isoformat())
+            session.add(run)
+            session.flush()
+            run.output_path = f"runs/{run.id}"
+            output = project_dir(project["id"]) / run.output_path
+            (output / "workspace").mkdir(parents=True)
+            (output / "result.json").write_text('{"status": "completed"}')
+            if info is producer:
+                # The original run keeps its copied input snapshot.
+                (output / "workspace" / "input.txt").write_text("1")
+                (output / "metrics.json").write_text('{"score": 1}')
+            node.execution_status = "completed"
+            node.deliverable_status = "ready_for_review"
+            node.outputs = [
+                {"kind": "run", "id": run.id, "path": f"{run.output_path}/result.json", "project_scope": True},
+                {"kind": "file", "path": f"{run.output_path}/metrics.json", "project_scope": True},
+            ]
+            node.extra = {**node.extra, "latest_run_id": run.id, "last_run_id": run.id,
+                          "results_current": True, "needs_rerun": False, "result_revision": node.revision}
+            info["run_id"] = run.id
+
+    before = {node["id"]: node for node in graph(client, project)["nodes"]}
+    assert before[producer["id"]]["results_current"] is True
+    assert before[consumer["id"]]["results_current"] is True
+
+    ok(client.put(endpoint, json={"path": "data/input.txt", "content": "99"}))
+
+    after = {node["id"]: node for node in graph(client, project)["nodes"]}
+    assert after[producer["id"]]["results_current"] is False
+    assert after[producer["id"]]["needs_rerun"] is True
+    assert after[producer["id"]]["deliverable_status"] == "needs_update"
+    assert after[producer["id"]]["outputs"] == before[producer["id"]]["outputs"]
+    assert after[producer["id"]].get("latest_run_id") == producer["run_id"]
+    assert after[consumer["id"]]["results_current"] is False
+    assert after[consumer["id"]]["needs_rerun"] is True
+    assert after[unrelated["id"]] == before[unrelated["id"]]
+    assert ok(client.get(f"/api/runs/{producer['run_id']}"))["status"] == "completed"
+    snapshot = project_dir(project["id"]) / "runs" / producer["run_id"] / "workspace" / "input.txt"
+    assert snapshot.read_text() == "1"
+    assert (project_dir(project["id"]) / "data" / "input.txt").read_text() == "99"
+
+
 def case_cleanup_invalidates_deleted_graph_results(client, app):
     import datetime as dt
 
