@@ -258,7 +258,7 @@ Export writes the server's response to the requested local path and refuses to o
 
 ## Output and exit codes
 
-Commands are noninteractive: missing files, invalid objects, missing project selection or server errors fail explicitly. Use `forest COMMAND --help` for each command's options. Human summaries go to standard output; diagnostics go to standard error. In `--json` mode, successful standard output is structured data and errors are structured diagnostics on standard error.
+Commands are noninteractive: missing files, invalid objects, missing project selection or server errors fail explicitly. Use `forest COMMAND --help` for each command's options. Human summaries go to standard output; diagnostics go to standard error. In `--json` mode, command results are structured data on standard output, including wait outcomes with exit codes 5 and 6. Errors are structured diagnostics on standard error.
 
 | Exit code | Meaning |
 |---|---|
@@ -271,6 +271,27 @@ Commands are noninteractive: missing files, invalid objects, missing project sel
 | `6` | Client wait timeout; backend work continues |
 | `130` | Client interrupted with Ctrl+C |
 
-`node run`, `repo clone`, `paper generate` and `paper compile` without `--wait` return 0 when submission succeeds. With `--wait`, paused, waiting-input, budget-exhausted, failed, cancelled or interrupted states return 5; completed runs return 0. A local wait timeout returns 6 without cancelling work. HTTP timeout and total observation timeout are separate controls.
+`node run`, `repo clone`, `run retry`, `research route-review`, `paper generate` and `paper compile` without `--wait` return 0 when submission succeeds. With `--wait`, paused, waiting-input, budget-exhausted, failed, cancelled or interrupted states return 5; completed runs return 0. A local wait timeout returns 6 without cancelling work. HTTP timeout and total observation timeout are separate controls.
 
-For automation, preserve the returned run ID, inspect `run show` after uncertain responses and use request IDs where supported. An incomplete publication audit or manuscript issues should be handled as work still required, not inferred to be a successful submission from an earlier command's exit code.
+Wait results contain `runs` with the latest status observed for each queried run before the deadline, plus an `outcome`. A stopped state observed before the deadline takes priority and returns `needs_attention` with exit 5, even if other runs remain pending when the deadline expires. With no observed stopped state and runs still pending at the deadline, the result is `wait_timeout` with exit 6.
+
+For example, an ancestor failure during this submission can produce the following JSON on standard output with exit 5. Array order may vary.
+
+```sh
+forest --json node run NODE_ID --scope ancestors --wait --wait-timeout 600
+```
+
+```json
+{
+  "runs": [
+    {"id": "child", "status": "queued"},
+    {"id": "ancestor", "status": "failed"}
+  ],
+  "pending_run_ids": ["child"],
+  "outcome": "needs_attention"
+}
+```
+
+`pending_run_ids` lists runs without an observed completed or stopped state. A pending run can also appear in `runs` with an earlier status, as `child` does above; a run without any status observed before the deadline is absent from `runs`. A `completed` outcome returns 0 and omits `pending_run_ids`. Preserve the IDs and inspect `forest run show ID` or resume observation with `forest run wait ID`, one ID per command, instead of submitting the work again.
+
+For automation, use request IDs where supported when recovering an uncertain submission. An incomplete publication audit or manuscript issues should be handled as work still required, not inferred to be a successful submission from an earlier command's exit code.
