@@ -831,7 +831,9 @@ async def import_project(file:UploadFile=File(...)):
             model=RESOURCE_MODELS.get(key)
             if model:
                 for r in rows: s.add(model(id=mapping[r['id']],project_id=p.id,title=r['title'],data=remap(r['data']),status=r['status']))
-        for r in manifest.get('papers',[]): s.add(PaperDocument(id=mapping[r['id']],project_id=p.id,title=r['title'],data=remap(r['data']),status=r['status']))
+        for r in manifest.get('papers',[]):
+            s.add(PaperDocument(id=mapping[r['id']],project_id=p.id,title=r['title'],
+                data=remap(r['data']),status=r['status'],revision=r.get('revision',0)))
         for r in manifest.get('runs',[]):
             # Imported measurements retain their original run identifiers inside source data; execution is not replayed.
             ident=mapping[r['id']]
