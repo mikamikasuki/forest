@@ -16,6 +16,8 @@ from services.api.common import *
 from services.api.common import touch_dependents
 from services.api.config import ROOT
 
+from research.validation.metrics import load_metrics_json
+
 def local_command(command, workspace, output, config):
     """Save the actual subprocess phase independently of the whole run receipt."""
     if config.get('execution_backend')=='bubblewrap':
@@ -568,7 +570,7 @@ def execute(run_id):
         if proc.returncode: raise RuntimeError(f'Command exited with code {proc.returncode}')
         metrics_path=safe_path(workspace,config.get('metrics_file','metrics.json'))
         if metrics_path.is_file():require_command_artifact(proc,metrics_path,workspace)
-        return with_repository({'command_exit_code':proc.returncode,'elapsed':time.monotonic()-started,**(json.loads(metrics_path.read_text()) if metrics_path.is_file() else {})})
+        return with_repository({'command_exit_code':proc.returncode,'elapsed':time.monotonic()-started,**(load_metrics_json(metrics_path) if metrics_path.is_file() else {})})
     if kind=='experiment':
         if config.get('command'):
             command=(config.get('recovery',{}).get('resume_command') if config.get('execution_attempt',{}).get('mode')=='checkpoint' else None) or config['command']; command=['/bin/sh','-c',command] if isinstance(command,str) else command
@@ -578,7 +580,7 @@ def execute(run_id):
             metrics_path=safe_path(workspace,config.get('metrics_file','metrics.json'))
             if not metrics_path.is_file(): raise ValueError('Experiment completed without required metrics.json')
             require_command_artifact(proc,metrics_path,workspace)
-            result=json.loads(metrics_path.read_text()); shutil.copy2(metrics_path,output/'metrics.json'); return with_repository(result)
+            result=load_metrics_json(metrics_path); shutil.copy2(metrics_path,output/'metrics.json'); return with_repository(result)
         if config.get('entrypoint'):
             if config.get('execution_backend')=='bubblewrap':
                 return with_repository(isolated_entrypoint(config['entrypoint'],workspace,output,config))
