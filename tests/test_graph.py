@@ -240,6 +240,61 @@ def test_forks_are_independent_with_data_references(tmp_path):
     assert (tmp_path / fork["base_workspace"] / "model.py").read_text() == "baseline"
 
 
+def cloned_input(result):
+    clones = {n["forked_from"]: n for n in result["graph"]["nodes"] if n.get("forked_from")}
+    reference, = clones["b"]["inputs"]
+    assert reference["node_id"] == clones["a"]["id"]
+    assert clones["a"]["revision"] == 0
+    return clones, reference
+
+
+@pytest.mark.parametrize("operation, params", [
+    ("fork_branch", {"include_descendants": True}),
+    ("clone_subtree", {"destination_branch_id": "main"}),
+])
+def test_a_clone_pins_its_input_to_the_cloned_producer(tmp_path, operation, params):
+    (tmp_path / "score.csv").write_text("score\n1\n")
+    g = graph()
+    get(g, "a")["revision"] = 3
+    pin = {"node_id": "a", "branch_id": "main", "revision": 3, "path": "score.csv"}
+    get(g, "b")["inputs"] = [pin]
+
+    result = apply(g, tmp_path, operation, ["a"], **params)
+
+    clones, reference = cloned_input(result)
+    branch_id = clones["b"]["branch_id"]
+    assert reference == {"node_id": clones["a"]["id"], "branch_id": branch_id, "revision": 0, "path": "score.csv"}
+    resolved = ArtifactResolver(tmp_path, result["graph"]).resolve(reference, branch_id)
+    assert resolved["available"] and not resolved["stale"]
+    assert not result["impact"]["input_bindings_required"]
+    assert get(result["graph"], "b")["inputs"] == [pin]
+
+
+@pytest.mark.parametrize("pinned", [0, 2])
+def test_a_clone_of_an_outdated_input_needs_review(tmp_path, pinned):
+    g = graph()
+    get(g, "a")["revision"] = 3
+    get(g, "b")["inputs"] = [{"node_id": "a", "branch_id": "main", "revision": pinned, "path": "score.csv"}]
+
+    result = apply(g, tmp_path, "fork_branch", ["a"], include_descendants=True)
+
+    clones, reference = cloned_input(result)
+    assert reference["needs_rebinding"]
+    assert [item["node_id"] for item in result["impact"]["input_bindings_required"]] == [clones["b"]["id"]]
+
+
+def test_a_fork_keeps_the_pin_of_a_producer_outside_it(tmp_path):
+    g = graph()
+    get(g, "a")["revision"] = 3
+    pin = {"node_id": "a", "branch_id": "main", "revision": 3, "path": "score.csv"}
+    get(g, "b")["inputs"] = [pin]
+
+    updated = apply(g, tmp_path, "fork_branch", ["b"])["graph"]
+
+    fork = next(n for n in updated["nodes"] if n.get("forked_from") == "b")
+    assert fork["inputs"] == [pin]
+
+
 def test_nested_fork_keeps_inherited_data_references(tmp_path):
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "train.csv").write_text("inherited measurements")
