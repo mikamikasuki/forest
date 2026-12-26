@@ -71,6 +71,14 @@ def test_protocol_two_reanalysis_rejects_changed_test_ids_across_seeds(tmp_path)
         analyze(_run(tmp_path, frame), tmp_path / "out")
 
 
+def test_protocol_two_reanalysis_override_cannot_omit_configured_seed(tmp_path):
+    frame = _predictions()
+    frame = frame[frame.seed != 19]
+    with pytest.raises(ValueError, match=r"Incomplete configured dataset/seed grid: missing=\[\(\'adult\', 19\)\]"):
+        analyze(_run(tmp_path, frame), tmp_path / "out", {"seeds": [7]})
+    assert not (tmp_path / "out" / "metrics.json").exists()
+
+
 def test_protocol_two_reanalysis_requires_test_cardinality_receipt(tmp_path):
     frame = _predictions()
     path = _run(tmp_path, frame)
