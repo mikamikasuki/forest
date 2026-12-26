@@ -239,6 +239,8 @@ def _context_condition(run, protocol):
     from commands or prose. Saved config.json may carry the original experiment
     configuration. Selection, randomness and analysis controls do not define a
     new condition; substantive fields such as model/training budgets do.
+    Declared comparison signatures preserve decision-relevant scope such as
+    dataset version, split, evaluation protocol, statistical unit and budget.
     """
     if 'condition' in protocol:
         return deepcopy(protocol['condition'])
@@ -252,6 +254,23 @@ def _context_condition(run, protocol):
     for key in ('hyperparameters', 'model_config', 'training_config', 'evaluation_config'):
         if key in context:
             settings[key] = deepcopy(context[key])
+    signatures = [context.get('comparison_signature')]
+    if isinstance(context.get('config.json'), dict):
+        signatures.append(context['config.json'].get('comparison_signature'))
+    scope = {}
+    for signature in signatures:
+        if not isinstance(signature, dict):
+            continue
+        for key in ('dataset_version', 'split', 'evaluation_protocol', 'statistical_unit', 'budget'):
+            if key not in signature:
+                continue
+            value = deepcopy(signature[key])
+            if key == 'evaluation_protocol' and isinstance(value, dict) and 'definition' in value:
+                # Protocol identity/revision labels do not change its definition.
+                value = {name: item for name, item in value.items() if name not in ('id', 'revision')}
+            scope[key] = value
+    if scope:
+        settings['comparison_scope'] = scope
     saved = context.get('config.json')
     if isinstance(saved, dict):
         controls = {'datasets', 'methods', 'expected_methods', 'seeds', 'seed', 'bootstrap_seed',
