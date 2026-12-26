@@ -502,6 +502,45 @@ def test_reparent_marks_or_rebinds_input(tmp_path):
     assert topological_order(fixed["graph"]).index("other") < topological_order(fixed["graph"]).index("b")
 
 
+def graph_with_destination(tmp_path):
+    g = graph()
+    g["branches"].append({"id": "dest", "name": "Dest", "workspace": "branches/dest", "is_main": False,
+                          "status": "active", "root_node_id": "dest-parent", "config": {}})
+    g["nodes"].append(node("dest-parent", branch="dest"))
+    (tmp_path / "branches" / "dest").mkdir(parents=True)
+    (tmp_path / "branches" / "dest" / "score.csv").write_text("score\n1\n")
+    return g
+
+
+def test_moving_a_subtree_keeps_its_internal_file_bindings(tmp_path):
+    g = graph_with_destination(tmp_path)
+    (tmp_path / "raw.csv").write_text("raw\n")
+    outside = {"node_id": "other", "branch_id": "main", "path": "raw.csv"}
+    get(g, "c")["inputs"] = [{"node_id": "b", "branch_id": "main", "path": "score.csv"}, outside]
+
+    result = apply(g, tmp_path, "reparent_subtree", ["b"], new_parent_id="dest-parent", move_to_branch=True)
+
+    updated = result["graph"]
+    assert {get(updated, nid)["branch_id"] for nid in "bc"} == {"dest"}
+    internal, external = get(updated, "c")["inputs"]
+    assert internal == {"node_id": "b", "branch_id": "dest", "path": "score.csv"}
+    assert external == outside
+    resolver = ArtifactResolver(tmp_path, updated)
+    assert resolver.resolve(internal, "dest")["available"]
+    assert resolver.resolve(external, "dest")["available"]
+    assert not result["impact"]["input_bindings_required"]
+
+
+def test_reparenting_within_a_branch_leaves_internal_file_bindings(tmp_path):
+    g = graph()
+    reference = {"node_id": "b", "branch_id": "main", "path": "score.csv"}
+    get(g, "c")["inputs"] = [reference]
+
+    updated = apply(g, tmp_path, "reparent_subtree", ["b"], new_parent_id="other")["graph"]
+
+    assert get(updated, "c")["inputs"] == [reference]
+
+
 def test_delete_requires_strategy_and_preserves_missing_material(tmp_path):
     g = graph()
     get(g, "c")["inputs"] = [{"node_id": "b"}]

@@ -604,11 +604,16 @@ class GraphCommandService:
             graph["edges"] = [e for e in graph["edges"] if not (e["target"] == pivot["id"] and e.get("relation") in EXECUTION)]
             edge(parent["id"], pivot["id"])
             input_map = params.get("input_map", {})
+            moved_from = {nid: require(nid)["branch_id"] for nid in subtree} if params.get("move_to_branch") else {}
             for nid in subtree:
                 node = require(nid)
                 if params.get("move_to_branch"):
                     node["branch_id"] = parent["branch_id"]
                 for ref in node.get("inputs", []):
+                    # A producer that moves along takes the references to it.
+                    if (isinstance(ref, dict) and ref.get("node_id") in moved_from
+                            and ref.get("branch_id") == moved_from[ref["node_id"]]):
+                        ref["branch_id"] = parent["branch_id"]
                     if isinstance(ref, dict) and ref.get("node_id") in previous:
                         old = ref["node_id"]
                         if old in input_map:
