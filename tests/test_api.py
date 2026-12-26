@@ -2021,6 +2021,50 @@ def case_evaluation_feedback_follows_declared_scope(client, app):
     assert historical[distinct["id"]]["feedback_run_ids"] == []
 
 
+def case_new_runs_under_an_older_protocol_version_keep_known_feedback(client, app):
+    project = ok(client.post("/api/projects", json={
+        "name": "Feedback on older versions", "goal": "Compare measured results", "budget": {"allow_paid": False}}))
+    path = f"/api/projects/{project['id']}/evaluation-protocols"
+    data = {"dataset": "same-data", "split": "heldout", "dataset_version": "v1"}
+
+    def protocol(definition, **fields):
+        return ok(client.post(path, json={
+            "definition": definition, "classification": "independent_confirmation", **fields}))
+
+    def launch(version):
+        node = add_node(client, project, config={
+            "kind": "command", "command": [sys.executable, "-c", "print('fixture')"],
+            "evaluation_protocol_version_id": version["id"],
+        })
+        return ok(client.post(f"/api/nodes/{node['id']}/run", json={"scope": "single"}))
+
+    original = protocol(data)
+    other_data = protocol({**data, "dataset": "fresh-data"})
+    incomplete = protocol({"dataset": "same-data"})
+    first = launch(original)
+    assert first["config"]["evaluation_context"]["classification"] == "independent_confirmation"
+    revised = protocol(data, protocol_id=original["protocol_id"], expected_protocol_revision=1,
+                       feedback_run_ids=[first["id"]])
+    assert revised["classification"] == "adaptive"
+
+    context = launch(original)["config"]["evaluation_context"]
+    assert context["protocol_version_id"] == original["id"] and context["protocol_revision"] == 1
+    assert context["classification"] == "adaptive"
+    assert context["feedback_run_ids"] == [first["id"]]
+
+    # Other data, and another protocol that doesn't say which data it uses, stay unaffected.
+    for unrelated in (other_data, incomplete):
+        context = launch(unrelated)["config"]["evaluation_context"]
+        assert context["classification"] == "independent_confirmation"
+        assert context["feedback_run_ids"] == []
+
+    # Neither the saved version nor the run that came before the feedback changes.
+    saved = {row["id"]: row for row in ok(client.get(path))}[original["id"]]
+    assert saved["classification"] == "independent_confirmation" and saved["feedback_run_ids"] == []
+    earlier = ok(client.get(f"/api/runs/{first['id']}"))["config"]["evaluation_context"]
+    assert earlier["classification"] == "independent_confirmation" and earlier["feedback_run_ids"] == []
+
+
 def case_run_receipt_and_immutable_start_config(client, app):
     p = create(client)
     n = add_node(client, p, instructions="Original instructions", config={"kind": "command", "command": ["python", "-c", "print(1)"]})
