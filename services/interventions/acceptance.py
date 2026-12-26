@@ -31,6 +31,25 @@ def acceptance_contract(config):
     return AcceptanceContract.model_validate(value) if value is not None else None
 
 
+def _actual_independent_protocol(session, project_id, run):
+    from services.research_evolution.models import EvaluationProtocolVersion
+    config = run.config or {}
+    context = config.get('evaluation_context')
+    if not isinstance(context, dict):
+        return False
+    version_id = context.get('protocol_version_id')
+    if not isinstance(version_id, str) or config.get('evaluation_protocol_version_id') != version_id:
+        return False
+    protocol = session.get(EvaluationProtocolVersion, version_id)
+    return bool(protocol is not None and protocol.project_id == project_id
+        and context.get('protocol_id') == protocol.protocol_id
+        and context.get('protocol_revision') == protocol.revision
+        and context.get('classification') == 'independent_confirmation'
+        and not context.get('feedback_run_ids')
+        and protocol.classification == 'independent_confirmation'
+        and not protocol.feedback_run_ids)
+
+
 def acceptance_gate(session, run, sources):
     from services.api.verification import verification_for_run, numerical_coverage_for_run
     from .applicability import goal_applicability
@@ -81,6 +100,8 @@ def acceptance_gate(session, run, sources):
                 failures.append('A distinct actual, independently checked confirmation-phase run is required: '+identifier)
             elif evaluation_classification([confirmation]) != 'independent_confirmation':
                 failures.append('Confirmation requires an independent held-out evaluation without feedback: '+identifier)
+            elif not _actual_independent_protocol(session, run.project_id, source):
+                failures.append('Confirmation requires a service-bound independent evaluation protocol version: '+identifier)
             confirmations.append({'run_id': identifier, 'research_phase': phase,
                 'verification_status': observed['verification_status'], 'numerical_coverage': numerical,
                 'comparison': compatible, 'goal_applicability': applicable})

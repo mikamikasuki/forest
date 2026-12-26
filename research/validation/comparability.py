@@ -163,12 +163,31 @@ def comparison_declaration(run, objective=None):
             'scope': 'Declared dataset/version, split, evaluation, metric, statistical unit and comparison budget; not independent scientific validation'}
 
 
+def _bound_evaluation_context(run):
+    """Return the service-bound evaluation context, ignoring caller free-form claims."""
+    config = run.get('config') if isinstance(run, dict) else None
+    if not isinstance(config, dict):
+        return None
+    context = config.get('evaluation_context')
+    if not isinstance(context, dict):
+        return None
+    version_id = context.get('protocol_version_id')
+    if not isinstance(version_id, str) or not version_id.strip():
+        return None
+    if config.get('evaluation_protocol_version_id') != version_id:
+        return None
+    return context
+
+
 def evaluation_classification(runs):
     """Classify the supplied runs, with feedback taking precedence."""
     contexts = [(run.get('config') or {}).get('evaluation_context') or {} for run in runs]
-    if any(context.get('classification') == 'adaptive' or context.get('feedback_run_ids') for context in contexts):
+    if any(isinstance(context, dict) and (context.get('classification') == 'adaptive'
+                                           or context.get('feedback_run_ids')) for context in contexts):
         return 'adaptive'
-    if contexts and all(context.get('classification') == 'independent_confirmation' for context in contexts):
+    bound = [_bound_evaluation_context(run) for run in runs]
+    if bound and all(context is not None and context.get('classification') == 'independent_confirmation'
+                     and not context.get('feedback_run_ids') for context in bound):
         return 'independent_confirmation'
     return 'exploratory'
 
