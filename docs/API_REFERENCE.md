@@ -670,7 +670,7 @@ Known domain failures: `400` INVALID_ARCHIVE, UNSAFE_ARCHIVE or graph validation
 
 #### `GET /api/projects/{ident}/download`
 
-FileResponse with inline Content-Disposition and the file's basename. Content type depends on its filename; use the response bytes/blob, not JSON. No text-size limit is applied here.
+FileResponse with inline Content-Disposition and the file's basename. Content type depends on its filename; use the response bytes/blob, not JSON. Anything but a PDF carries a sandboxing Content-Security-Policy, so an HTML or SVG file opened in a tab runs no scripts and loads nothing. No text-size limit is applied here.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |

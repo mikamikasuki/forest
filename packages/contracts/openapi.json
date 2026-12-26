@@ -17314,7 +17314,7 @@
     },
     "/api/projects/{ident}/download": {
       "get": {
-        "description": "FileResponse with inline Content-Disposition and the file's basename. Content type depends on its filename; use the response bytes/blob, not JSON. No text-size limit is applied here.",
+        "description": "FileResponse with inline Content-Disposition and the file's basename. Content type depends on its filename; use the response bytes/blob, not JSON. Anything but a PDF carries a sandboxing Content-Security-Policy, so an HTML or SVG file opened in a tab runs no scripts and loads nothing. No text-size limit is applied here.",
         "operationId": "download_file_api_projects__ident__download_get",
         "parameters": [
           {
