@@ -1453,7 +1453,9 @@ def test_same_revision_retry_remains_current(actual_worker):
 
 def test_idempotent_run_budget_timeout_and_measured_resources(actual_worker):
     h = actual_worker
-    _, node = h.project_node(seconds=12, timeout=1.7, budget={"max_runs": 1, "seconds": 4, "allow_paid": False})
+    # Two timeouts must add up to more than the budget. Otherwise the last check
+    # passes only when the worker itself is slow enough to use up the rest.
+    _, node = h.project_node(seconds=12, timeout=2.2, budget={"max_runs": 1, "seconds": 4, "allow_paid": False})
     request_id = str(uuid.uuid4())
     run = h.launch(node, request_id)
     duplicate = h.launch(node, request_id)
