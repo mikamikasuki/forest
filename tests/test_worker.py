@@ -1936,6 +1936,57 @@ def test_cancel_at_real_debug_checkpoint_terminates_stopped_process(actual_worke
     assert not (h.output(run) / "workspace" / "checkpoint_output.txt").exists()
 
 
+@pytest.mark.parametrize('stage', ['rerun_completed', 'rerun_running'])
+def test_lineage_marks_only_the_authoritative_same_revision_result(actual_worker, stage):
+    h = actual_worker
+    _, node = h.project_node(seconds=.1)
+    node_url = f"/api/nodes/{node['id']}"
+
+    def launch(score, delay=0, exit_code=0):
+        script = (f"import json,time; from pathlib import Path; time.sleep({delay}); "
+                  f"Path('metrics.json').write_text(json.dumps({{'score': {score}}})); "
+                  f"raise SystemExit({exit_code})")
+        return h.request('POST', node_url + '/run', json={'request_id': str(uuid.uuid4()),
+            'scope': 'single', 'config': {'kind': 'command',
+                'command': [sys.executable, '-c', script], 'timeout': 20}})
+
+    def lineage(run):
+        row = next(item for item in h.request('GET', f"/api/runs/{run['id']}/lineage")['runs']
+                   if item['id'] == run['id'])
+        return row
+
+    first = h.terminal(launch(1))
+    assert first['status'] == 'completed'
+    assert lineage(first)['current'] is True
+    second = launch(99, delay=3 if stage == 'rerun_running' else 0)
+    assert second['node_revision'] == first['node_revision']
+    if stage == 'rerun_running':
+        h.running(second)
+        pending = h.request('GET', node_url)
+        assert pending['latest_run_id'] == second['id']
+        assert pending['last_run_id'] == first['id']
+        assert pending['results_current'] is True
+        assert lineage(first)['current'] is True
+        assert lineage(second)['current'] is False
+
+    second = h.terminal(second)
+    assert second['status'] == 'completed'
+    current = h.request('GET', node_url)
+    assert current['revision'] == first['node_revision']
+    assert current['latest_run_id'] == current['last_run_id'] == second['id']
+    previous, replacement = lineage(first), lineage(second)
+    assert previous['metrics']['score'] == 1
+    assert replacement['metrics']['score'] == 99
+    assert previous['current'] is False
+    assert replacement['current'] is True
+
+    # A failed replacement is an actual attempt, not a current result.
+    failed = h.terminal(launch(100, exit_code=7))
+    assert failed['status'] == 'failed'
+    assert h.request('GET', node_url)['results_current'] is False
+    assert all(lineage(run)['current'] is False for run in (first, second, failed))
+
+
 def test_lineage_keeps_a_saved_file_visible_after_working_file_is_removed(actual_worker):
     h = actual_worker
     project, node = h.project_node(seconds=1)

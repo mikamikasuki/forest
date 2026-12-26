@@ -3383,6 +3383,39 @@ def case_invalid_task_kind_does_not_write_graph_or_enqueue(client, app):
 
 
 
+def case_lineage_requires_a_run_identity_for_legacy_rows(client, app):
+    from services.api.db import Node, Session, TaskRun
+
+    project = create(client)
+    node = add_node(client, project, config={"kind": "command", "command": ["true"]})
+    with Session.begin() as session:
+        actual = session.get(Node, node["id"])
+        runs = []
+        for score in (1, 99):
+            run = TaskRun(project_id=project["id"], node_id=actual.id, branch_id=actual.branch_id,
+                          request_id=f"legacy-lineage-{score}", status="completed",
+                          node_revision=actual.revision, metrics={"score": score})
+            session.add(run)
+            session.flush()
+            run.output_path = f"runs/{run.id}"
+            runs.append(run.id)
+        old, latest = runs
+        # Older records may only contain latest_run_id. An explicit pointer can
+        # identify a completed result; no pointer cannot identify either one.
+        actual.extra = {"latest_run_id": latest, "results_current": True}
+
+    def current(ident):
+        [row] = ok(client.get(f"/api/runs/{ident}/lineage"))["runs"]
+        return row["current"]
+
+    assert current(old) is False
+    assert current(latest) is True
+    with Session.begin() as session:
+        session.get(Node, node["id"]).extra = {"results_current": True}
+    assert current(old) is False
+    assert current(latest) is False
+
+
 def case_lineage_tracks_inherited_reference_freshness(client, app):
     from services.api.common import project_dir
     from services.api.db import Session, TaskRun
