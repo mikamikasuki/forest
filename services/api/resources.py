@@ -26,6 +26,26 @@ def _require_project_id(body):
     return project_id
 
 
+def _effective_library_pdf(project_id, data):
+    if not isinstance(data, dict):
+        return None
+    reference = data.get('pdf_path') or data.get('fulltext_path')
+    if not isinstance(reference, str) or not reference.strip():
+        return None
+    raw = reference.strip()
+    try:
+        root = project_dir(project_id).resolve()
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(root):
+            return str(resolved)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return raw
+
+
 def _library_rows(s, project_id):
     return list(s.scalars(
         select(SourcePaper).where(SourcePaper.project_id == project_id)
@@ -611,7 +631,7 @@ def check_paper(ident:str):
             issues.append({'kind':'defensive_writing','text':finding['original'],'offset':finding['start'],
                            'severity':'suggestion','fix':finding['reason'],'replacement':finding['replacement'],
                            'requires_evidence_judgment':finding['requires_evidence_judgment']})
-        if p.status=='needs_update': issues.append({'kind':'stale_material','severity':'warning','text':p.data.get('stale_reason','Compile latest source and review result bindings.')})
+        if p.status=='needs_update' or p.data.get('stale_dependencies'): issues.append({'kind':'stale_material','severity':'warning','text':p.data.get('stale_reason','Compile latest source and review result bindings.')})
         for b in p.data.get('bindings',[]):
             if isinstance(b,dict) and b.get('path') and not safe_path(project_dir(p.project_id),b['path']).exists(): issues.append({'kind':'missing_material','severity':'error','text':b['path']})
         return {'issues':issues,'writing_profile':writing['profile'],'coverage':'Citation keys, cross references, stale bindings and selected defensive phrases; semantic support remains inspectable in source passages.','status':'needs_review' if issues else 'ready_for_review'}
@@ -678,8 +698,8 @@ def install_resource_routes(name,model):
             from services.worker.scheduler import _lock_project
             _lock_project(s,body.project_id)
             from services.interventions.dependencies import validate_bindings
-            validate_bindings(s,body.project_id,body.data)
             values = body.model_dump()
+            values['data'] = validate_bindings(s,body.project_id,body.data)
             if model is SourcePaper:
                 _, used = _library_citation_keys(_library_key_inputs(s, body.project_id))
                 values['data'] = _assign_library_citation(values['data'], values['title'], used)
@@ -701,16 +721,15 @@ def install_resource_routes(name,model):
             if model is SourcePaper:
                 inputs = _library_key_inputs(s, r.project_id)
                 keys, used = _library_citation_keys(inputs)
+                previous_pdf = _effective_library_pdf(r.project_id, r.data)
             invalidated_figure=False
             if 'title' in body: r.title=body['title']
             if 'data' in body:
                 from services.interventions.dependencies import validate_bindings
                 if body.get('replace_data') is True:
-                    validate_bindings(s,r.project_id,body['data'])
-                    updated=body['data']
+                    updated=validate_bindings(s,r.project_id,body['data'])
                 else:
-                    validate_bindings(s,r.project_id,{**r.data,**body['data']})
-                    updated={**r.data,**body['data']}
+                    updated=validate_bindings(s,r.project_id,{**r.data,**body['data']})
                 render_inputs=('kind','style','code','code_origin','run_ids','metric','data','caption','purpose','image_prompt','narrative_mode','image_variants','candidates')
                 if name=='figures' and any(updated.get(key)!=r.data.get(key) for key in render_inputs):
                     for key in ('outputs','svg_path','png_path','pdf_path','jpg_path','jpeg_path','visual_selection'):
@@ -719,6 +738,18 @@ def install_resource_routes(name,model):
                     invalidated_figure=True
                 r.data=updated
             if model is SourcePaper:
+                if _effective_library_pdf(r.project_id, r.data) != previous_pdf:
+                    for passage in s.scalars(select(SourcePassage).where(
+                        SourcePassage.project_id==r.project_id
+                    )):
+                        if passage.data.get('paper_id')==ident:
+                            s.delete(passage)
+                    updated_library = {**r.data, 'passages': []}
+                    if updated_library.get('reading_scope') == 'fulltext':
+                        updated_library['reading_scope'] = 'metadata/abstract'
+                    if updated_library.get('read_scope') == 'full_text':
+                        updated_library['read_scope'] = 'metadata/abstract'
+                    r.data = updated_library
                 key = keys[r.id]
                 requested = body.get('data', {}).get('citation_key')
                 if isinstance(requested, str) and requested and requested != key:

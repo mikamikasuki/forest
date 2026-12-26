@@ -2051,6 +2051,29 @@ def case_graph_apply_and_run_preserves_dag_dependencies(client, app):
     assert runs[first["id"]]["node_revision"] == 1
 
 
+def case_split_branch_root_stays_runnable(client, app):
+    project = create(client)
+    step = {"type": "experiment", "config": {"kind": "command", "command": ["python", "-c", "pass"], "timeout": 5}}
+
+    def run_branch(*expected):
+        branch, = graph(client, project)["branches"]
+        assert branch["root_node_id"] == expected[0]
+        runs = ok(client.post(f"/api/branches/{branch['id']}/run", json={}))["runs"]
+        assert [run["node_id"] for run in runs] == list(expected)
+        return runs
+
+    root = add_node(client, project, config=step["config"])["id"]
+    run_branch(root)
+    split = ok(command(client, project, "split_node", [root], parts=[{"title": "First", **step}, {"title": "Second", **step}]))["graph"]
+    steps = next(node for node in split["nodes"] if node["id"] == root)["split_into"]
+    first, second = run_branch(*steps)
+    assert second["dependencies"] == [first["id"]]
+    ok(command(client, project, "undo"))
+    run_branch(root)
+    ok(command(client, project, "redo"))
+    run_branch(*steps)
+
+
 def case_pruned_branch_and_missing_inputs_block_scheduling(client, app):
     p = create(client)
     n = add_node(client, p, inputs=[{"path": "unavailable.csv"}])
@@ -3724,6 +3747,56 @@ def case_cleanup_invalidates_file_bound_manuscripts(client, app):
         )
 
 
+def case_equivalent_file_locators_share_invalidation(client, app):
+    from services.api.db import Analysis, Session
+
+    project_id = create(client)["id"]
+    endpoint = f"/api/projects/{project_id}/file"
+    paths = ["data/score.csv", "data/score.csv.old", "other/score.csv"]
+    if os.name == "posix":
+        paths.append("data\\score.csv")
+    for path in paths:
+        ok(client.put(endpoint, json={"path": path, "content": "score\n1\n"}))
+
+    def binding(path):
+        return {"dependency_bindings": [{"source_kind": "file", "source_id": path, "target_path": "/result"}]}
+
+    spellings = ["./data/score.csv", "data//score.csv", "other/../data/score.csv"]
+    analyses = {}
+    for path in (*paths, *spellings):
+        record = ok(client.post("/api/analyses", json={"project_id": project_id, "data": binding(path)}))
+        stored = record["data"]["dependency_bindings"][0]["source_id"]
+        assert stored == (path if path in paths else "data/score.csv")
+        analyses[path] = record["id"]
+        for replace in (True, False):
+            record = ok(client.patch(f"/api/analyses/{record['id']}", json={"data": binding(path), "replace_data": replace}))
+            assert record["data"] == binding(stored)
+    with Session.begin() as session:
+        # Records from before the locators were normalized keep the text the client sent.
+        for path in spellings:
+            legacy = Analysis(project_id=project_id, title="Legacy", data=binding(path))
+            session.add(legacy)
+            session.flush()
+            analyses["legacy " + path] = legacy.id
+    changes = (
+        lambda: client.put(endpoint, json={"path": "data/score.csv", "content": "score\n99\n"}),
+        lambda: client.post(endpoint + "/rename", json={"path": "data/score.csv", "new_path": "data/moved.csv"}),
+        lambda: client.put(endpoint, json={"path": "data/score.csv", "content": "score\n1\n"}),
+        lambda: client.delete(endpoint, params={"path": "data/score.csv"}),
+    )
+    for change in changes:
+        for identifier in analyses.values():
+            ok(client.patch(f"/api/analyses/{identifier}", json={"status": "available"}))
+        ok(change())
+        for path, identifier in analyses.items():
+            record = ok(client.get(f"/api/analyses/{identifier}"))
+            affected = path not in paths[1:]
+            assert record["status"] == ("needs_update" if affected else "available"), path
+            stale = record["data"].get("stale_dependencies", [])
+            expected = path.removeprefix("legacy ") if path.startswith("legacy ") else "data/score.csv"
+            assert [entry["source_id"] for entry in stale] == ([expected] if affected else []), path
+
+
 def case_library_pdf_delete_invalidates_passages(client, app):
     project = create(client)
     endpoint = f"/api/projects/{project['id']}"
@@ -3753,6 +3826,56 @@ def case_library_pdf_delete_invalidates_passages(client, app):
     }
     sibling = sources["library/nested-sibling"]
     assert "SYNTHETIC PDF TEXT" in str(ok(client.get(f"/api/library/{sibling}/passages")))
+
+
+def case_library_pdf_patch_invalidates_passages(client, app):
+    from services.api.common import project_dir
+    from services.api.db import Session, SourcePassage
+    from sqlalchemy import select
+
+    project = create(client)
+    library_dir = project_dir(project["id"]) / "library"
+    library_dir.mkdir(parents=True, exist_ok=True)
+    (library_dir / "one.pdf").write_bytes(pdf_bytes("First evidence"))
+    (library_dir / "two.pdf").write_bytes(pdf_bytes("Second evidence"))
+
+    source = ok(client.post("/api/library/import", json={
+        "project_id": project["id"],
+        "paper": {"title": "Original source", "pdf_path": "library/one.pdf"},
+    }))
+    library = f"/api/library/{source['id']}"
+    ok(client.post(library + "/reindex"))
+    initial_passages = ok(client.get(library + "/passages"))
+    assert [row["data"]["text"] for row in initial_passages] == ["First evidence"]
+    assert initial_passages[0]["data"]["source_file"] == "one.pdf"
+    original_key = ok(client.get(library))["data"]["citation_key"]
+
+    # Metadata-only edit control: passages and fulltext reading_scope stay intact.
+    ok(client.patch(library, json={"title": "Renamed source", "data": {"notes": "metadata only"}}))
+    after_meta = ok(client.get(library + "/passages"))
+    assert [row["data"]["text"] for row in after_meta] == ["First evidence"]
+    assert ok(client.get(library))["data"]["reading_scope"] == "fulltext"
+
+    # Changing the effective pdf_path must invalidate normalized passage rows and cached fulltext scope.
+    patched = ok(client.patch(library, json={"data": {"pdf_path": "library/two.pdf"}}))
+    assert patched["data"]["citation_key"] == original_key
+    assert patched["data"]["passages"] == []
+    assert patched["data"]["reading_scope"] == "metadata/abstract"
+    assert ok(client.get(library + "/passages")) == []
+    with Session() as session:
+        rows = [
+            row for row in session.scalars(select(SourcePassage).where(
+                SourcePassage.project_id == project["id"]))
+            if row.data.get("paper_id") == source["id"]
+        ]
+        assert rows == []
+
+    # Subsequent reindex extracts the new backing PDF cleanly.
+    ok(client.post(library + "/reindex"))
+    reindexed_passages = ok(client.get(library + "/passages"))
+    assert [row["data"]["text"] for row in reindexed_passages] == ["Second evidence"]
+    assert reindexed_passages[0]["data"]["source_file"] == "two.pdf"
+    assert ok(client.get(library))["data"]["reading_scope"] == "fulltext"
 
 
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]

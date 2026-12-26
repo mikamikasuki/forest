@@ -62,6 +62,25 @@ def test_actual_numeric_artifact_to_editable_latex(tmp_path):
     assert 'stale_metric' in {x['code'] for x in check_paper(out)['issues']}
 
 
+@pytest.mark.parametrize('text', ['{"accuracy":0.1,"accuracy":0.9}', '{"run":{"accuracy":0.1,"\\u0061ccuracy":0.9}}'])
+def test_duplicate_metric_keys_are_not_evidence(tmp_path, text):
+    (tmp_path / 'metrics.json').write_text(text)
+    with pytest.raises(ValueError, match="Duplicate JSON key 'accuracy'"):
+        collect_evidence([{'id': 'run', 'status': 'completed', 'directory': str(tmp_path)}])
+
+
+def test_duplicate_metric_keys_fail_revalidation(tmp_path):
+    evidence = computed_evidence(tmp_path)
+    out = tmp_path / 'paper'
+    generated = generate_paper(None, out, evidence=evidence, draft=authored_draft())
+    for metrics_file in (out / generated['bindings'][0]['file'], Path(evidence['runs'][0]['directory']) / 'metrics.json'):
+        text = metrics_file.read_text()
+        metrics_file.write_text('{"integral": 0, ' + text.lstrip()[1:])
+    assert 'missing_metric' in {issue['code'] for issue in check_paper(out)['issues']}
+    with pytest.raises(ValueError, match='Duplicate JSON key'):
+        generate_paper(None, tmp_path / 'second', evidence=evidence, draft=authored_draft())
+
+
 def test_generated_references_keep_library_publication_details(tmp_path):
     computed_evidence(tmp_path)
     article = _crossref({'type': 'journal-article', 'title': ['Deep learning'],

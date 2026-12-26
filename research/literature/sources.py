@@ -12,6 +12,7 @@ import threading
 import time
 from contextlib import contextmanager
 from urllib.parse import quote, urlencode, urlparse, urlsplit
+from urllib.request import getproxies, proxy_bypass
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
@@ -290,12 +291,51 @@ def extract_pdf(path: str | Path) -> list[dict]:
 
 
 def _public_url(url):
+    """Reject URLs that are not public; return the addresses that were checked."""
     parsed = urlparse(url)
     if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("Only public HTTP(S) URLs are supported")
+    addresses = []
     for _, _, _, _, address in socket.getaddrinfo(parsed.hostname, parsed.port or 443):
         if not ipaddress.ip_address(address[0]).is_global:
             raise ValueError("Private/network-local literature URLs are not allowed")
+        if address[0] not in addresses:
+            addresses.append(address[0])
+    return addresses
+
+
+@contextmanager
+def public_stream(url, *, timeout, headers=None):
+    """GET a public URL over a connection to an address that _public_url checked.
+
+    Connecting by host name would look the name up again, and the second answer
+    can be a private address (DNS rebinding). Redirects are not followed.
+    Behind an HTTP proxy the proxy looks the name up, so nothing can be pinned.
+    """
+    addresses = _public_url(url)
+    target = httpx.URL(url)
+    headers = {"User-Agent": "FOREST-research/1.0", **(headers or {})}
+    proxied = target.scheme in getproxies() and not proxy_bypass(target.host)
+    with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=proxied) as client:
+        if proxied:
+            requests = [client.build_request("GET", target, headers=headers)]
+        else:
+            headers["Host"] = target.netloc.decode("ascii")
+            # The certificate must still be valid for the name, not the address.
+            requests = [client.build_request("GET", target.copy_with(host=address), headers=headers,
+                                             extensions={"sni_hostname": target.raw_host.decode("ascii")})
+                        for address in addresses]
+        for remaining, request in enumerate(requests, 1 - len(requests)):
+            try:
+                response = client.send(request, stream=True)
+                break
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if not remaining:
+                    raise
+        try:
+            yield response
+        finally:
+            response.close()
 
 
 def download_pdf(url, target):
@@ -303,8 +343,7 @@ def download_pdf(url, target):
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     for _ in range(6):
-        _public_url(url)
-        with httpx.stream("GET", url, timeout=45, follow_redirects=False, headers={"User-Agent": "FOREST-research/1.0"}) as response:
+        with public_stream(url, timeout=45) as response:
             if response.is_redirect:
                 from urllib.parse import urljoin
                 url = urljoin(url, response.headers["location"])

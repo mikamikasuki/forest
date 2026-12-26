@@ -521,6 +521,45 @@ def test_reparent_marks_or_rebinds_input(tmp_path):
     assert topological_order(fixed["graph"]).index("other") < topological_order(fixed["graph"]).index("b")
 
 
+def graph_with_destination(tmp_path):
+    g = graph()
+    g["branches"].append({"id": "dest", "name": "Dest", "workspace": "branches/dest", "is_main": False,
+                          "status": "active", "root_node_id": "dest-parent", "config": {}})
+    g["nodes"].append(node("dest-parent", branch="dest"))
+    (tmp_path / "branches" / "dest").mkdir(parents=True)
+    (tmp_path / "branches" / "dest" / "score.csv").write_text("score\n1\n")
+    return g
+
+
+def test_moving_a_subtree_keeps_its_internal_file_bindings(tmp_path):
+    g = graph_with_destination(tmp_path)
+    (tmp_path / "raw.csv").write_text("raw\n")
+    outside = {"node_id": "other", "branch_id": "main", "path": "raw.csv"}
+    get(g, "c")["inputs"] = [{"node_id": "b", "branch_id": "main", "path": "score.csv"}, outside]
+
+    result = apply(g, tmp_path, "reparent_subtree", ["b"], new_parent_id="dest-parent", move_to_branch=True)
+
+    updated = result["graph"]
+    assert {get(updated, nid)["branch_id"] for nid in "bc"} == {"dest"}
+    internal, external = get(updated, "c")["inputs"]
+    assert internal == {"node_id": "b", "branch_id": "dest", "path": "score.csv"}
+    assert external == outside
+    resolver = ArtifactResolver(tmp_path, updated)
+    assert resolver.resolve(internal, "dest")["available"]
+    assert resolver.resolve(external, "dest")["available"]
+    assert not result["impact"]["input_bindings_required"]
+
+
+def test_reparenting_within_a_branch_leaves_internal_file_bindings(tmp_path):
+    g = graph()
+    reference = {"node_id": "b", "branch_id": "main", "path": "score.csv"}
+    get(g, "c")["inputs"] = [reference]
+
+    updated = apply(g, tmp_path, "reparent_subtree", ["b"], new_parent_id="other")["graph"]
+
+    assert get(updated, "c")["inputs"] == [reference]
+
+
 def test_delete_requires_strategy_and_preserves_missing_material(tmp_path):
     g = graph()
     get(g, "c")["inputs"] = [{"node_id": "b"}]
@@ -565,6 +604,27 @@ def test_split_preserves_original_results_and_reconnects(tmp_path):
     assert get(result, "b")["archived"] and get(result, "b")["outputs"] == [{"path": "old.json"}]
     order = topological_order(result)
     assert order.index("a") < order.index("b1") < order.index("b2") < order.index("c")
+
+
+def test_split_moves_the_branch_root_to_the_first_step(tmp_path):
+    g = graph()
+    g["nodes"].append(node("z", branch="side"))
+    g["branches"].append({"id": "side", "name": "Side", "workspace": ".", "status": "active", "root_node_id": "z", "config": {}})
+
+    def roots(value):
+        return {branch["id"]: branch["root_node_id"] for branch in value["branches"]}
+
+    inner = apply(g, tmp_path, "split_node", ["b"], parts=[{"id": "b1"}, {"id": "b2"}])["graph"]
+    assert roots(inner) == {"main": "a", "side": "z"}
+    split = apply(inner, tmp_path, "split_node", ["a"], parts=[{"id": "a1"}, {"id": "a2"}])["graph"]
+    assert roots(split) == {"main": "a1", "side": "z"}
+    assert get(split, "a")["archived"] and get(split, "a")["split_into"] == ["a1", "a2"]
+    undone = apply(split, tmp_path, "undo")["graph"]
+    assert roots(undone) == {"main": "a", "side": "z"} and not get(undone, "a").get("archived")
+    redone = apply(undone, tmp_path, "redo")["graph"]
+    assert roots(redone) == {"main": "a1", "side": "z"}
+    again = apply(redone, tmp_path, "split_node", ["a1"], parts=[{"id": "a3"}, {"id": "a4"}])["graph"]
+    assert roots(again) == {"main": "a3", "side": "z"}
 
 
 def test_prune_restore_and_main_change_do_not_delete_data(tmp_path):
