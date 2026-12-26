@@ -228,6 +228,18 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
     baselines = records('baselines', ('id', 'source', 'fair_budget'))
     ablations = records('ablations', ('id', 'mechanism'))
     studies = records('studies', ('id', 'argumentative_duty'))
+    candidate_id = manifest.get('candidate')
+    candidate_id = candidate_id if isinstance(candidate_id, str) and candidate_id.strip() else None
+    if candidate_id is not None and any(x['id'] == candidate_id for x in baselines):
+        gap('invalid_baselines', 'Declare comparator IDs distinct from the candidate ' + candidate_id + '.', 'Experiment Designer')
+        baselines = [x for x in baselines if x['id'] != candidate_id]
+    comparator_ids = {x['id'] for x in baselines}
+    if candidate_id is not None:
+        comparator_ids.add(candidate_id)
+    colliding_ablations = [x['id'] for x in ablations if x['id'] in comparator_ids]
+    if colliding_ablations:
+        gap('invalid_ablations', 'Give mechanism ablations IDs distinct from the candidate and baselines: ' + ', '.join(sorted(map(str, colliding_ablations))) + '.', 'Experiment Designer')
+        ablations = [x for x in ablations if x['id'] not in comparator_ids]
     seeds = manifest.get('seeds', [])
     if not isinstance(seeds, list) or any(isinstance(s, bool) or not isinstance(s, int) for s in seeds) or len(set(seeds)) != len(seeds):
         gap('invalid_seeds', 'Declare distinct integer seeds/independent replicate IDs.', 'Experiment Designer'); seeds = []

@@ -1,3 +1,4 @@
+import csv
 import json
 
 import pytest
@@ -148,3 +149,69 @@ def test_declared_distinct_analysis_scope_is_not_treated_as_contradiction(tmp_pa
     assert 'unbound_statistics' not in codes
     assert any(gap['code'] == 'independent_analysis' and 'intentional separate scope' in gap['finding']
                and 'analysis-b' in gap['finding'] for gap in audit['gaps'])
+
+
+def effectiveness_fixture(tmp_path, *, candidate='A', baselines=('A',), ablations=()):
+    workspace = tmp_path / 'runs' / 'measure' / 'workspace'
+    workspace.mkdir(parents=True)
+    rows = [
+        {'dataset': 'D', 'method': candidate, 'seed': 1, 'study': 'S', 'unit_id': unit, 'score': unit}
+        for unit in (1, 2)
+    ]
+    with (workspace / 'observations.csv').open('w', encoding='utf-8', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    (workspace.parent / 'result.json').write_text(json.dumps({'status': 'completed'}))
+    runs = [{'id': 'measure', 'kind': 'experiment', 'status': 'completed', 'output_path': 'runs/measure'}]
+    manifest = {
+        'target_venue': 'Fixture venue',
+        'central_claim': 'Fixture method comparison',
+        'candidate': candidate,
+        'datasets': [{'id': 'D', 'source': 'fixture', 'split_policy': 'held out', 'sample_size': 2}],
+        'baselines': [{'id': name, 'source': 'fixture', 'fair_budget': 'matched'} for name in baselines],
+        'ablations': [{'id': name, 'mechanism': 'declared removal'} for name in ablations],
+        'seeds': [1],
+        'studies': [{'id': 'S', 'argumentative_duty': 'effectiveness'}],
+        'measured_cells': [{
+            'dataset': 'D', 'method': candidate, 'seed': 1, 'study': 'S',
+            'run_id': 'measure', 'raw_path': 'observations.csv',
+        }],
+    }
+    return runs, manifest
+
+
+def test_candidate_cannot_be_its_own_declared_baseline(tmp_path):
+    runs, manifest = effectiveness_fixture(tmp_path, candidate='A', baselines=('A',))
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+
+    codes = {gap['code'] for gap in audit['gaps']}
+    assert not audit['ready']
+    assert 'invalid_baselines' in codes
+    assert audit['counts']['baselines'] == 0
+    assert audit['counts']['measured_cells'] == 1
+
+
+def test_distinct_baseline_requires_the_missing_candidate_comparison_cell(tmp_path):
+    runs, manifest = effectiveness_fixture(tmp_path, candidate='A', baselines=('B',))
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+
+    codes = {gap['code'] for gap in audit['gaps']}
+    assert 'invalid_baselines' not in codes
+    assert 'incomplete_matrix' in codes
+    assert audit['counts']['required_cells'] == 2
+    assert audit['counts']['measured_cells'] == 1
+    assert audit['counts']['remaining_cells'] == 1
+
+
+@pytest.mark.parametrize('ablations', [('A',), ('B',), ('A', 'no_component')])
+def test_ablation_ids_cannot_reuse_candidate_or_baseline_identities(tmp_path, ablations):
+    runs, manifest = effectiveness_fixture(tmp_path, candidate='A', baselines=('B',), ablations=ablations)
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+
+    codes = {gap['code'] for gap in audit['gaps']}
+    assert 'invalid_ablations' in codes
+    assert audit['counts']['ablations'] == len([name for name in ablations if name not in ('A', 'B')])
