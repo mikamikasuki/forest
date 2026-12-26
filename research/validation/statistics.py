@@ -52,6 +52,8 @@ def paired_csv(path, *, unit_column, baseline_column, candidate_column,
         raise ValueError('Specify confidence in (0, 1) and at least 100 bootstrap draws')
     if not math.isfinite(meaningful_effect) or meaningful_effect < 0:
         raise ValueError('meaningful_effect must be finite and nonnegative')
+    if len({unit_column, baseline_column, candidate_column}) != 3:
+        raise ValueError('Paired analysis requires distinct identity and score columns')
     groups = {}
     with (Path(path).open(newline='') if input_stream is None else
           nullcontext(input_stream)) as stream:

@@ -306,6 +306,9 @@ def paired_statistics(ident:str,body:dict=Body(...)):
     from services.worker.scheduler import enqueue
     for key in ('path','unit_column','baseline_column','candidate_column'):
         if not body.get(key):error('MISSING_FIELD',key+' is required',422)
+    columns=[body[key] for key in ('unit_column','baseline_column','candidate_column')]
+    if any(columns.count(column)>1 for column in columns):
+        error('DUPLICATE_COLUMN','Choose three different columns for the unit, the baseline and the candidate',422)
     with Session.begin() as s:
         get(s,Project,ident);safe_path(project_dir(ident),body['path'],True)
         return asdict(enqueue(s,ident,'analysis',{**body,'analysis_type':'paired'},body.get('request_id')))
