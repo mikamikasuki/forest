@@ -465,6 +465,9 @@ def _reported_results(protocols, definitions):
                 for field in ('p_value', 'adjusted_p'):
                     if row[field] is not None and not 0 <= row[field] <= 1:
                         raise ValueError('Computed p-values must be in [0,1]')
+                if (collection == 'comparisons' and (row['n_pairs'] == 1 or row['n_units'] == 1)
+                        and any(row.get(field) is not None for field in ('test', 'p_value', 'adjusted_p'))):
+                    raise ValueError('A paired hypothesis test requires at least two independent pairs')
                 row['sampling_unit'] = row.get('sampling_unit', uncertainty['unit'])
                 # Preserve historical provenance without treating it as a current
                 # bundle location: this result is measured in the current run.
