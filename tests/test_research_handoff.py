@@ -637,3 +637,45 @@ def test_csv_coverage_still_requires_nonempty_expected_matrix(workspaces, expect
     producer, verifier = workspaces
     with pytest.raises(ValueError, match='nonempty expected matrix'):
         check_contract(contract(csv_check(expected=expected)), producer, verifier)
+
+
+def _nullable_csv_data_contract():
+    return {
+        'id': 'raw-data-csv', 'kind': 'data_contract', 'source': 'data.csv', 'units_file': 'units.json',
+        'identity_columns': ['id', 'measurement'],
+        'columns': {
+            'id': {'type': 'string', 'nullable': False},
+            'measurement': {'type': 'integer', 'nullable': False, 'unit': 'dimensionless'},
+            'split': {'type': 'string', 'nullable': False},
+            'value': {'type': 'number', 'nullable': True, 'unit': 'kg'},
+        },
+        'split': {'column': 'split', 'identity_columns': ['id'], 'expected_counts': {'train': 1, 'test': 1}},
+    }
+
+
+def test_raw_data_csv_contract_rejects_short_rows_and_unterminated_quotes(workspaces):
+    producer, verifier = workspaces
+    write_json(producer / 'units.json', {'units': {'measurement': 'dimensionless', 'value': 'kg'}})
+    check = _nullable_csv_data_contract()
+
+    # Short row omitting a trailing nullable field must be rejected as row_shape.
+    (producer / 'data.csv').write_text('id,measurement,split,value\ns1,0,train,1\ns2,0,test\n')
+    short_result = check_contract(contract(check), producer, verifier)
+    assert short_result['verification_status'] == 'rejected'
+    assert 'row_shape' in {entry['check'] for entry in short_result['checks'][0]['issues']}
+
+    # Unterminated quoted field must not be accepted as a valid measurement.
+    (producer / 'data.csv').write_text('id,measurement,split,value\ns1,0,train,1\ns2,0,test,"2')
+    malformed_result = check_contract(contract(check), producer, verifier)
+    assert malformed_result['verification_status'] in ('rejected', 'inconclusive')
+
+    # Explicitly delimited empty nullable cell remains legal.
+    (producer / 'data.csv').write_text('id,measurement,split,value\ns1,0,train,1\ns2,0,test,\n')
+    empty_cell_result = check_contract(contract(check), producer, verifier)
+    assert empty_cell_result['verification_status'] == 'accepted', empty_cell_result
+    assert empty_cell_result['checks'][0]['nullable_counts'] == {'value': 1}
+
+    # Properly closed quoted multiline field remains legal.
+    (producer / 'data.csv').write_text('id,measurement,split,value\n"s1\nline2",0,train,1\ns2,0,test,2\n')
+    multiline_result = check_contract(contract(check), producer, verifier)
+    assert multiline_result['verification_status'] == 'accepted', multiline_result
