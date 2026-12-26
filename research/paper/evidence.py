@@ -34,6 +34,20 @@ def _numbers(value, pointer=''):
         yield pointer, value
 
 
+def _unique_keys(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f'Duplicate JSON key {key!r} makes the metrics file ambiguous')
+        value[key] = item
+    return value
+
+
+def load_metrics_json(path):
+    """Parse a metrics file, refusing repeated keys instead of keeping the last value."""
+    return json.loads(Path(path).read_text(), object_pairs_hook=_unique_keys)
+
+
 def resolve_run_metrics_file(directory, configured='metrics.json'):
     """Return the run-relative metrics artifact path used by manuscript generation."""
     root = Path(directory).resolve()
@@ -57,9 +71,11 @@ def read_metrics_artifact(directory, metrics_file='metrics.json', *, run_id=None
     if not source.is_relative_to(root) or not source.is_file():
         raise ValueError(prefix + 'has no readable metrics file inside its output directory')
     try:
-        metrics = json.loads(source.read_text())
+        metrics = load_metrics_json(source)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(prefix + 'has a metrics file that is not readable JSON') from exc
+    except ValueError as exc:
+        raise ValueError(prefix + str(exc)) from exc
     try:
         leaves = list(_numbers(metrics))
     except ValueError as exc:
@@ -443,7 +459,7 @@ def write_manuscript(output_dir, evidence, draft, title=None, template='article'
         path.parent.mkdir(parents=True, exist_ok=True)
         # Read the actual file again so concurrent edits cannot silently bind old numbers.
         source = Path(run['directory']) / run['metrics_file']
-        current = json.loads(source.read_text())
+        current = load_metrics_json(source)
         if current != run['metrics']:
             raise ValueError(f"Metrics for run {run['id']} changed during drafting; reload evidence and regenerate")
         shutil.copyfile(source, path)
