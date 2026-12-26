@@ -1965,3 +1965,48 @@ def test_lineage_keeps_a_saved_file_visible_after_working_file_is_removed(actual
     assert {"path": "input.csv", "current": False, "status": "missing_from_working_workspace"} in missing["source_freshness"]
     assert any(item["path"].endswith("/workspace/input.csv") for item in missing["files"])
     assert saved.read_text() == original_content
+
+
+def test_split_preserves_explicit_first_input_actual_worker(actual_worker):
+    h = actual_worker
+    project = h.request("POST", "/api/projects", json={
+        "name": "Split output rebinding",
+        "goal": "Keep file inputs connected after splitting a producer",
+        "budget": {"max_runs": 8, "seconds": 120, "allow_paid": False},
+    })
+    graph_path = f"/api/projects/{project['id']}/graph"
+
+    def graph_command(operation, params, targets=()):
+        graph = h.request("GET", graph_path)
+        return h.request("POST", graph_path + "/commands", json={
+            "request_id": str(uuid.uuid4()), "expected_revision": graph["revision"],
+            "operation": operation, "targets": list(targets), "params": params,
+        })
+
+    def step(title, source, **fields):
+        return {"id": str(uuid.uuid4()), "type": "experiment", "title": title,
+                "config": {"kind": "command", "command": [sys.executable, "-c", source]},
+                **fields}
+
+    def run(node):
+        result = h.terminal(h.launch(node))
+        assert result["status"] == "completed", result
+        return h.output(result) / "workspace"
+
+    old = step("Old", "from pathlib import Path; Path('sample.csv').write_text('7')")
+    new = step("New", "from pathlib import Path; Path('sample.csv').write_text('99')")
+    script = "from pathlib import Path; Path('checked.txt').write_text(Path('input.csv').read_text())"
+    binding = {"node_id": old["id"], "path": "sample.csv", "destination": "input.csv"}
+    original = step("Original", script, inputs=[binding])
+    for node in (old, new, original):
+        graph_command("add_node", node)
+    run(old)
+    run(new)
+    assert (run(original) / "checked.txt").read_text() == "7"
+    replacement = {**binding, "node_id": new["id"]}
+    first, last = [step(title, script, inputs=[replacement]) for title in ("First", "Last")]
+    result = graph_command("split_node", {"parts": [first, last]}, [original["id"]])
+    nodes = {node["id"]: node for node in result["graph"]["nodes"]}
+    for node in (first, last):
+        assert nodes[node["id"]]["inputs"] == [replacement]
+        assert (run(node) / "checked.txt").read_text() == "99"

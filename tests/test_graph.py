@@ -845,3 +845,21 @@ def test_compound_steps_keep_kernel_effects_and_leave_original_graph_unchanged(t
     assert original == saved
     with pytest.raises(ValueError, match='History operations'):
         service.apply_compound_step(command(service.graph, 'undo'))
+
+
+@pytest.mark.parametrize("mode", ["omitted", "explicit", "empty"])
+def test_split_first_step_respects_input_presence(tmp_path, mode):
+    g = graph()
+    original = [{"node_id": "a"}]
+    get(g, "b")["inputs"] = original
+    first = {"id": "b1", "title": "First"}
+    expected = original
+    if mode != "omitted":
+        expected = [{"node_id": "other"}] if mode == "explicit" else []
+        first["inputs"] = expected
+    result = apply(g, tmp_path, "split_node", ["b"], parts=[first, {"id": "b2", "title": "Last"}])["graph"]
+    assert get(result, "b1")["inputs"] == expected
+    assert get(result, "b")["inputs"] == original
+    assert get(result, "b")["archived"]
+    order = topological_order(result)
+    assert order.index("b1") < order.index("b2") < order.index("c")
