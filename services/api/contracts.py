@@ -555,7 +555,7 @@ operation("get", "/api/nodes/{ident}/context", "Graph", "Inspect a node context 
 operation("post", "/api/nodes/{ident}/context/rebuild", "Graph", "Merge context overrides and rebuild",
     "When expected_revision is supplied, require it to match the current project revision. Merge the remaining extensible body into node.context_overrides, force needs_refresh:false, emit context_changed and return a fresh ContextSnapshot.", ref("ContextSnapshot"), body="JsonObject", errors={404: "NOT_FOUND", 409: "REVISION_CONFLICT"})
 operation("post", "/api/nodes/{ident}/run", "Runs", "Enqueue a node execution scope",
-    "Use RunRequest scope/config/request_id. A single scheduled run returns a Run directly; any other count returns {runs,run_ids}. Resolve this union before reading status/id. Provider-backed runs in imported projects with an unavailable archived provider require an explicit provider or workspace-default selection before scheduling.", {"anyOf": [ref("Run"), ref("SelectedRunCollection")]}, errors={400: "Scheduling/input errors", 404: "NOT_FOUND", 409: "Submission/revision conflicts", 422: "PROVIDER_SELECTION_REQUIRED"})
+    "Use RunRequest scope/config/request_id. A single scheduled run returns a Run directly; any other count returns {runs,run_ids}. Resolve this union before reading status/id. Provider-backed runs in imported projects with an unavailable archived provider require an explicit provider or workspace-default selection before scheduling.", {"anyOf": [ref("Run"), ref("SelectedRunCollection")]}, errors={400: "Scheduling/input errors", 404: "NOT_FOUND", 409: "REQUEST_ID_CONFLICT or submission/revision conflicts", 422: "PROVIDER_SELECTION_REQUIRED"})
 operation("post", "/api/branches/{ident}/run", "Runs", "Enqueue a branch execution path",
     "Choose the branch root (or first unarchived node) and enqueue its descendants. RunRequest.scope is accepted but the handler uses descendants. Return {runs}; there is no guaranteed run_ids field.", ref("RunCollection"), errors={400: "EMPTY_BRANCH or scheduling/input errors", 404: "NOT_FOUND"})
 operation("get", "/api/branches/compare", "Graph", "Compare branch workspaces",
@@ -1047,9 +1047,12 @@ manuscript and invalidate its previous layout/compilation state.
 Graph command receipts are deduplicated by `(project_id, request_id)` before a
 new command is applied. Batch commands use the same receipt namespace. Generic
 scheduler submissions also use project request IDs. Keep an ID for transport
-retries of the same submission and use a fresh ID for changed intent. Some
-handlers compare payloads on replay (repository, verifier and layout submission);
-do not assume every generic task checks payload equality. Idea adoption uses an
+retries of the same submission and use a fresh ID for changed intent. A run
+submission that repeats an ID with different parameters is rejected with
+`409 REQUEST_ID_CONFLICT` (`REQUEST_CONFLICT` for layout) and leaves the original
+run unchanged. Only what the client sent is compared, except `expected_revision`,
+so a retry still replays after the node, paper or figure was edited. Runs saved
+before this check was added replay without it. Idea adoption uses an
 adoption receipt prefix. Node PATCH creates its own request ID and is not a
 client-controlled idempotent graph-command replay.
 

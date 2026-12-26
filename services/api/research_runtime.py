@@ -26,7 +26,7 @@ def review_research_route(ident:str,body:dict=Body(default={})):
         project=get(s,Project,ident)
         runs=list(s.scalars(select(TaskRun).where(TaskRun.project_id==ident)))
         health=route_health(graph_from_db(s,project),[asdict(run) for run in runs],project.config)
-        run=enqueue(s,ident,'research_route_review',body,body.get('request_id'))
+        run=enqueue(s,ident,'research_route_review',body,body.get('request_id'),intent={**body,'operation':'route_review'})
         control=project.config.get('controller',{})
         if control.get('route_review',{}).get('run_id')!=run.id:
             project.config={**project.config,'controller':{**control,'route_review':{
@@ -299,7 +299,8 @@ def review_statistics(ident:str,body:dict=Body(default={})):
     from services.worker.scheduler import enqueue
     with Session.begin() as s:
         get(s,Project,ident)
-        return asdict(enqueue(s,ident,'review',{**body,'review_scope':'statistics'},body.get('request_id')))
+        return asdict(enqueue(s,ident,'review',{**body,'review_scope':'statistics'},body.get('request_id'),
+                              intent={**body,'operation':'statistics_review'}))
 
 @router.post('/api/projects/{ident}/statistics/paired')
 def paired_statistics(ident:str,body:dict=Body(...)):
@@ -308,7 +309,8 @@ def paired_statistics(ident:str,body:dict=Body(...)):
         if not body.get(key):error('MISSING_FIELD',key+' is required',422)
     with Session.begin() as s:
         get(s,Project,ident);safe_path(project_dir(ident),body['path'],True)
-        return asdict(enqueue(s,ident,'analysis',{**body,'analysis_type':'paired'},body.get('request_id')))
+        return asdict(enqueue(s,ident,'analysis',{**body,'analysis_type':'paired'},body.get('request_id'),
+                              intent={**body,'operation':'statistics_paired'}))
 
 @router.patch('/api/projects/{ident}/objective')
 def edit_objective(ident:str,body:dict=Body(...)):

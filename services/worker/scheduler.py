@@ -270,9 +270,40 @@ def _lock_project(s, project_id):
     return p
 
 
+def _recorded_intent(intent):
+    """Return what a caller submitted, as it is saved with the run.
+
+    Environment values stay in the run configuration, which views redact, so
+    only their presence is recorded here.
+    """
+    submitted = {key: deepcopy(value) for key, value in intent.items()
+                 if key not in ('request_id', 'expected_revision', 'env')}
+    return {'submitted': submitted, 'env': 'env' in intent}
+
+
+def _require_same_intent(run, intent):
+    """Reject a reused request ID unless it repeats the accepted submission.
+
+    Runs saved before intents were recorded, and runs from callers that do not
+    supply one, have nothing to compare and still replay.
+    """
+    recorded = (run.resource or {}).get('request_intent')
+    if intent is None or not recorded:
+        return
+    if recorded != _recorded_intent(intent) or recorded['env'] and run.config.get('env') != intent['env']:
+        error('REQUEST_ID_CONFLICT', 'This request ID belongs to a run submitted with different parameters', 409,
+              'Reuse an ID only to repeat the same request, or choose a new ID.')
+
+
 def enqueue(s, project_id, kind, config, request_id=None, node=None, dependencies=None,
             requested_timeout_override=_TIMEOUT_UNSET, defer_time_budget_reservation=False,
-            node_revision=None, retry_source=None):
+            node_revision=None, retry_source=None, intent=None):
+    """Queue one run, or return the run that already owns this request ID.
+
+    `intent` names the operation and holds the client's own submission, without
+    server state such as the current paper or figure revision, so that an honest
+    retry still matches after that state changes.
+    """
     p = _lock_project(s, project_id)
     if node is not None:
         # An edit may have committed while this session waited for the project.
@@ -294,6 +325,7 @@ def enqueue(s, project_id, kind, config, request_id=None, node=None, dependencie
     request_id = request_id or uid()
     old = s.scalar(select(TaskRun).where(TaskRun.project_id == project_id, TaskRun.request_id == request_id))
     if old:
+        _require_same_intent(old, intent)
         return old
     budget = p.budget or {}
     # Legacy max_runs remains readable in project metadata. A count of prior
@@ -413,6 +445,8 @@ def enqueue(s, project_id, kind, config, request_id=None, node=None, dependencie
     branch_id = retry_source.branch_id if historical_node_id else node.branch_id if node else merged.get('branch_id')
     resource = {'time_budget': time_budget,
                 'rerun_generation_at_enqueue': int(node.extra.get('rerun_generation', 0)) if node else 0}
+    if intent is not None:
+        resource['request_intent'] = _recorded_intent(intent)
     if historical_node_id:
         resource.update(historical_node_id=historical_node_id, retry_source_run_id=retry_source.id)
     run = TaskRun(project_id=project_id, node_id=node.id if node else None, branch_id=branch_id,
@@ -482,7 +516,7 @@ def _validate_inputs(s, node, graph, selected):
                 error('INPUT_UNAVAILABLE', 'A referenced research record is missing or belongs to another project', 409)
 
 
-def enqueue_selected(s, node_ids, request_id=None, overrides=None):
+def enqueue_selected(s, node_ids, request_id=None, overrides=None, intent=None):
     """Enqueue exactly this selection in topological order, with real run links.
 
     Existing current completed runs can satisfy prerequisites outside selection.
@@ -507,10 +541,15 @@ def enqueue_selected(s, node_ids, request_id=None, overrides=None):
     ordered = topological_order(execution_graph, selected)
     created = {}
     request_id = request_id or uid()
+    if intent is not None:
+        # The node supplies the rest of the configuration, including its kind.
+        # Editing it later does not change what this request asked for.
+        intent = {**intent, 'operation': 'node_run'}
     for nid in ordered:
         n = get(s, Node, nid)
         existing = s.scalar(select(TaskRun).where(TaskRun.project_id == p.id, TaskRun.request_id == f'{request_id}:{nid}'))
         if existing:
+            _require_same_intent(existing, intent)
             created[nid] = existing
             continue
         if n.archived:
@@ -536,11 +575,12 @@ def enqueue_selected(s, node_ids, request_id=None, overrides=None):
         if not kind:
             kind = 'verification' if n.type == 'verification' else 'command' if n.config.get('command') else 'experiment' if n.type in ('experiment', 'baseline') else 'analysis' if n.type == 'analysis' else 'agent'
         created[nid] = enqueue(s, p.id, kind, cfg, f'{request_id}:{nid}', n,
-                               list(dict.fromkeys(dependencies)), defer_time_budget_reservation=len(ordered) > 1 and bool(created))
+                               list(dict.fromkeys(dependencies)), defer_time_budget_reservation=len(ordered) > 1 and bool(created),
+                               intent=intent)
     return list(created.values())
 
 
-def enqueue_nodes(s, node_id, scope='single', request_id=None, overrides=None):
+def enqueue_nodes(s, node_id, scope='single', request_id=None, overrides=None, intent=None):
     from research.kernel.graph import execution_edges
     node = get(s, Node, node_id)
     p = _lock_project(s, node.project_id)
@@ -559,4 +599,4 @@ def enqueue_nodes(s, node_id, scope='single', request_id=None, overrides=None):
                     if scope != 'affected' or nodes[other].get('needs_rerun') or nodes[other].get('deliverable_status') == 'needs_update':
                         selected.add(other)
                         pending.append(other)
-    return enqueue_selected(s, selected, request_id, overrides)
+    return enqueue_selected(s, selected, request_id, overrides, intent)
