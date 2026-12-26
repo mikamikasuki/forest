@@ -51,8 +51,13 @@ def acceptance_gate(session, run, sources):
         if not applicable['ready']: failures.append('Evidence requires a current goal-use decision: '+source.id)
         if observed['verification_status'] != 'accepted': failures.append('Independent source-bound verification is required: '+source.id)
         if contract.purpose == 'raw_data':
-            admitted = {check['source'] for check in observed['checks']
-                        if check.get('kind') == 'data_contract' and check.get('status') == 'accepted'}
+            # An individual check can still pass after its verifier's bound
+            # artifact has changed. Only an accepted current verifier grants scope.
+            admitted = {check['source'] for verdict in observed.get('verifications', [])
+                        if verdict.get('verification_status') == 'accepted'
+                        for check in verdict.get('checks', [])
+                        if check.get('kind') == 'data_contract' and check.get('status') == 'accepted'
+                        and check.get('source') in verdict.get('check_scope_paths', [])}
             for path in contract.artifact_paths:
                 if path not in admitted: failures.append('Raw-data schema, units and sample partition checks are missing: '+source.id+'/'+path)
         else:
