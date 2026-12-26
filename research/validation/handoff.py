@@ -18,9 +18,8 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 
-import numpy as np
-
-from research.validation.statistics import compare_result_files, numeric_difference, numeric_isclose, paired_csv
+from research.validation.statistics import (compare_result_files, numeric_difference, numeric_isclose,
+                                            paired_csv, paired_score, paired_unit_statistics)
 
 
 KINDS = {'numeric_compare', 'byte_compare', 'csv_integrity', 'csv_coverage', 'paired_recompute', 'data_contract'}
@@ -570,10 +569,7 @@ def _paired(check, producer, verifier):
         values = []
         for column in (check['baseline_column'], check['candidate_column']):
             try:
-                value = float(row[column])
-                if not math.isfinite(value):
-                    raise ValueError()
-                values.append(value)
+                values.append(paired_score(row[column]))
             except (KeyError, TypeError, ValueError):
                 issues.append({'row': index, 'column': column, 'problem': 'Missing or nonfinite actual paired score'})
         if len(values) == 2:
@@ -581,10 +577,9 @@ def _paired(check, producer, verifier):
     if issues or not grouped:
         return {'status': 'rejected', 'issues': issues or [{'problem': 'No actual paired observations'}],
                 'verification_scope': 'Arithmetic reanalysis of actual paired observations'}
-    means = np.array([np.mean(grouped[key], axis=0) for key in sorted(grouped)])
-    sign = 1 if check['direction'] == 'lower' else -1
+    means, differences = paired_unit_statistics(grouped, check['direction'])
     measured = {'baseline_mean': float(means[:, 0].mean()), 'candidate_mean': float(means[:, 1].mean()),
-                'improvement': float(((means[:, 0] - means[:, 1]) * sign).mean()),
+                'improvement': float(differences.mean()),
                 'unit_count': len(grouped), 'observation_count': sum(len(values) for values in grouped.values())}
     if check.get('sampling'):
         sampling = check['sampling']

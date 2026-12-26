@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from contextlib import nullcontext
+from decimal import Decimal
 from fractions import Fraction
 import io
 import json
@@ -12,6 +13,28 @@ from pathlib import Path
 import numpy as np
 
 from research.paper.evidence import _numbers
+
+
+def paired_score(value):
+    """Keep the decimal measurement exact until its paired effect is formed."""
+    approximate = float(value)
+    if not math.isfinite(approximate):
+        raise ValueError('Nonfinite observed scores cannot be silently omitted')
+    exact = Decimal(value)
+    if approximate == 0 and exact:
+        raise ValueError('Observed score is below the supported floating-point range')
+    return Fraction(exact)
+
+
+def paired_unit_statistics(groups, direction):
+    """Round the absolute means and the paired differences separately."""
+    means = [tuple(sum(values) / len(values) for values in zip(*groups[key]))
+             for key in sorted(groups)]
+    scores = np.array(means, dtype=float)
+    sign = 1 if direction == 'lower' else -1
+    differences = np.array([(baseline - candidate) * sign
+                            for baseline, candidate in means], dtype=float)
+    return scores, differences
 
 
 def paired_csv(path, *, unit_column, baseline_column, candidate_column,
@@ -44,14 +67,11 @@ def paired_csv(path, *, unit_column, baseline_column, candidate_column,
             unit = row[unit_column]
             if not unit:
                 raise ValueError('Every observation needs a pairing identity')
-            baseline, candidate = float(row[baseline_column]), float(row[candidate_column])
-            if not math.isfinite(baseline) or not math.isfinite(candidate):
-                raise ValueError('Nonfinite observed scores cannot be silently omitted')
+            baseline, candidate = paired_score(row[baseline_column]), paired_score(row[candidate_column])
             groups.setdefault(unit, []).append((baseline, candidate))
     if len(groups) < 2:
         raise ValueError('Paired cluster inference requires at least two distinct units')
-    scores = np.array([np.mean(groups[key], axis=0) for key in sorted(groups)])
-    differences = (scores[:, 0] - scores[:, 1]) * (1 if direction == 'lower' else -1)
+    scores, differences = paired_unit_statistics(groups, direction)
     rng = np.random.default_rng(seed)
     bootstrap = np.empty(bootstrap_samples)
     # Bounded batches keep resampling usable for large observed datasets.
