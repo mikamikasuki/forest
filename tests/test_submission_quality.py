@@ -63,6 +63,54 @@ def test_contradictory_secondary_analysis_is_not_independent_recomputation(tmp_p
     assert any(gap['code'] == 'statistics' and 'analysis-b reports' in gap['finding'] for gap in audit['gaps'])
 
 
+def test_boolean_analysis_artifacts_do_not_become_bound_statistics(tmp_path):
+    flagged = {'improvement': True, 'ci_low': False, 'ci_high': 2}
+    runs = analysis_runs(tmp_path, {'analysis-a': flagged, 'analysis-b': dict(flagged)})
+    manifest = {
+        'analysis_run_ids': ['analysis-a', 'analysis-b'],
+        'statistics': [{'analysis_run_id': 'analysis-a', 'effect': 1, 'ci_low': 0, 'ci_high': 2}],
+    }
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+
+    codes = {gap['code'] for gap in audit['gaps']}
+    assert 'unbound_statistics' in codes
+    assert any(gap['code'] == 'unbound_statistics'
+               and 'actual finite number' in gap['finding'] for gap in audit['gaps'])
+
+
+def test_numeric_string_analysis_artifacts_do_not_become_bound_statistics(tmp_path):
+    textual = {'improvement': '0.1', 'ci_low': '0.01', 'ci_high': '0.2'}
+    runs = analysis_runs(tmp_path, {'analysis-a': textual, 'analysis-b': dict(textual)})
+    manifest = {
+        'analysis_run_ids': ['analysis-a', 'analysis-b'],
+        'statistics': [{'analysis_run_id': 'analysis-a', 'effect': 0.1, 'ci_low': 0.01, 'ci_high': 0.2}],
+    }
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+
+    codes = {gap['code'] for gap in audit['gaps']}
+    assert 'unbound_statistics' in codes
+    assert any(gap['code'] == 'unbound_statistics'
+               and 'actual finite number' in gap['finding'] for gap in audit['gaps'])
+
+
+def test_actual_integer_analysis_measurements_bind_declared_statistics(tmp_path):
+    measured = {'improvement': 1, 'ci_low': 0, 'ci_high': 2}
+    runs = analysis_runs(tmp_path, {'analysis-a': measured, 'analysis-b': dict(measured)})
+    manifest = {
+        'analysis_run_ids': ['analysis-a', 'analysis-b'],
+        'statistics': [{'analysis_run_id': 'analysis-a', 'effect': 1, 'ci_low': 0, 'ci_high': 2}],
+    }
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+
+    codes = {gap['code'] for gap in audit['gaps']}
+    assert 'unbound_statistics' not in codes
+    assert 'independent_analysis' not in codes
+    assert 'statistics' not in codes
+
+
 def test_matched_reanalysis_control_satisfies_agreement(tmp_path):
     matched = {'improvement': 0.1, 'ci_low': 0.01, 'ci_high': 0.2}
     runs = analysis_runs(tmp_path, {'analysis-a': matched, 'analysis-b': matched})

@@ -44,10 +44,12 @@ def _analysis_values(run, pointers):
     actual=run.get('metrics',{}).get('observed_metrics',run.get('metrics',{}))
     values={}
     for key in ('effect','ci_low','ci_high'):
-        value=float(_pointer(actual,pointers[key]))
-        if not math.isfinite(value):
-            raise ValueError('Analysis metric is not finite')
-        values[key]=value
+        # Source values must already be actual finite numbers: a boolean flag or
+        # numeric-looking string is not a measured effect or interval endpoint.
+        value=_pointer(actual,pointers[key])
+        if not _number(value):
+            raise ValueError('Analysis metric must be an actual finite number, not a boolean or numeric string')
+        values[key]=float(value)
     return values
 
 
