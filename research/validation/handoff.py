@@ -476,14 +476,15 @@ def _csv(check, producer, verifier):
 def _data_contract(check, producer, verifier):
     """Check schema, literal units and sample partitioning of actual CSV/JSON."""
     path = _file(producer, check['source'])
-    if path.suffix.lower() == '.json':
+    is_csv = path.suffix.lower() != '.json'
+    if not is_csv:
         records = json.loads(path.read_text(), object_pairs_hook=_reject_duplicate_json_keys)
         if not isinstance(records, list): raise ValueError('Raw JSON data must be an array of records')
         columns = sorted({name for row in records if isinstance(row,dict) for name in row})
         handle = None; rows = iter(records)
     else:
         handle = path.open(newline='',encoding='utf-8-sig')
-        reader = csv.DictReader(handle); columns = reader.fieldnames or []; rows = iter(reader)
+        reader = csv.DictReader(handle, strict=True); columns = reader.fieldnames or []; rows = iter(reader)
     schemas = check['columns']; issues = []; issue_count = 0
     def issue(value):
         nonlocal issue_count
@@ -502,7 +503,8 @@ def _data_contract(check, producer, verifier):
         for index, row in enumerate(rows):
             row_count += 1
             if not isinstance(row,dict): issue({'check':'row_shape','row':index}); continue
-            if None in row or any(name not in row for name in schemas): issue({'check': 'row_shape', 'row': index})
+            if None in row or any(name not in row for name in schemas) or (is_csv and any(value is None for value in row.values())):
+                issue({'check': 'row_shape', 'row': index})
             normalized = {}
             for name, schema in schemas.items():
                 value = row.get(name)
