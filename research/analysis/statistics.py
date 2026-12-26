@@ -15,7 +15,17 @@ def _read_predictions(path):
     return frame
 
 
+def _validate_ece_bins(bins):
+    if isinstance(bins, bool) or not isinstance(bins, (int, np.integer)):
+        raise ValueError("ece_bins must be a positive integer")
+    count = int(bins)
+    if count <= 0:
+        raise ValueError("ece_bins must be a positive integer")
+    return count
+
+
 def scores(y, probability, bins=10):
+    bins = _validate_ece_bins(bins)
     y, p = np.asarray(y, dtype=float), np.asarray(probability, dtype=float)
     if len(y) == 0 or not np.isfinite(p).all() or not np.isin(y, [0, 1]).all() or np.any((p < 0) | (p > 1)):
         raise ValueError("Binary labels and finite probabilities in [0, 1] are required")
@@ -78,6 +88,7 @@ def analyze(predictions_path, output_dir, config=None):
     source_directory = Path(predictions_path).parent
     stored_config = json.loads((source_directory / "config.json").read_text()) if (source_directory / "config.json").is_file() else {}
     config = {**stored_config, **(config or {})}
+    ece_bins = _validate_ece_bins(config.get("ece_bins", 10))
     protocol_two = stored_config.get("protocol_version") == 2 or config.get("protocol_version") == 2
     frame = _read_predictions(predictions_path)
     required = {"dataset", "seed", "sample_id", "method", "y_true", "probability"}
@@ -132,7 +143,7 @@ def analyze(predictions_path, output_dir, config=None):
                     raise ValueError(f"Protocol 2 requires consistent test labels across seeds: {dataset}")
     per_seed = []
     for (dataset, seed, method), rows in frame.groupby(["dataset", "seed", "method"], sort=True):
-        per_seed.append({"dataset": dataset, "seed": int(seed), "method": method, **scores(rows.y_true, rows.probability, int(config.get("ece_bins", 10)))})
+        per_seed.append({"dataset": dataset, "seed": int(seed), "method": method, **scores(rows.y_true, rows.probability, ece_bins)})
     metrics = pd.DataFrame(per_seed)
     summaries = []
     for (dataset, method), rows in metrics.groupby(["dataset", "method"]):
