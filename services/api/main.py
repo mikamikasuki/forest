@@ -336,13 +336,13 @@ def context_rebuild(ident:str,body:dict=Body(default={})):
 @app.post('/api/nodes/{ident}/run')
 def run_node(ident:str,body:RunRequest):
     with Session.begin() as s:
-        runs=enqueue_nodes(s,ident,body.scope,body.request_id,body.config); return asdict(runs[0]) if len(runs)==1 else {'runs':[asdict(r) for r in runs],'run_ids':[r.id for r in runs]}
+        runs=enqueue_nodes(s,ident,body.scope,body.request_id,body.config,intent=body.config); return asdict(runs[0]) if len(runs)==1 else {'runs':[asdict(r) for r in runs],'run_ids':[r.id for r in runs]}
 @app.post('/api/branches/{ident}/run')
 def run_branch(ident:str,body:RunRequest):
     with Session.begin() as s:
         b=get(s,Branch,ident); nodes=list(s.scalars(select(Node).where(Node.branch_id==ident,Node.archived==False)))
         if not nodes: error('EMPTY_BRANCH','Add a node first')
-        return {'runs':[asdict(r) for r in enqueue_nodes(s,b.root_node_id or nodes[0].id,'descendants',body.request_id,body.config)]}
+        return {'runs':[asdict(r) for r in enqueue_nodes(s,b.root_node_id or nodes[0].id,'descendants',body.request_id,body.config,intent=body.config)]}
 @app.get('/api/branches/compare')
 def compare_branches(left:str,right:str):
     from research.kernel import BranchWorkspace
@@ -397,7 +397,8 @@ def run_action(ident:str,action:str,body:dict=Body(default={}),*,request:Request
             requested_timeout,_=requested_task_timeout(s,r)
             return asdict(enqueue(s,r.project_id,r.kind,r.config,body.get('request_id'),s.get(Node,r.node_id) if r.node_id else None,r.dependencies,
                                   requested_timeout_override=requested_timeout,
-                                  node_revision=r.node_revision if r.node_id else None, retry_source=r))
+                                  node_revision=r.node_revision if r.node_id else None, retry_source=r,
+                                  intent={'operation':'retry','run_id':r.id}))
         elif action=='skip':
             if r.status!='queued': error('INVALID_RUN_STATE','Only queued steps may be skipped',409)
             r.status='skipped'; r.finished_at=now()

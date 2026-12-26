@@ -227,7 +227,7 @@ def reindex(ident:str):
 @router.post('/api/research/ideas')
 def generate_ideas(body:dict=Body(...)):
     project_id=_require_project_id(body)
-    with Session.begin() as s: return asdict(enqueue(s,project_id,'ideas',body,body.get('request_id')))
+    with Session.begin() as s: return asdict(enqueue(s,project_id,'ideas',body,body.get('request_id'),intent={**body,'operation':'ideas'}))
 @router.post('/api/research/suggest-paths')
 def suggest_paths(body:dict=Body(...)):
     project_id=_require_project_id(body)
@@ -238,7 +238,7 @@ def suggest_paths(body:dict=Body(...)):
         node=get(s,Node,body['node_id']) if body.get('node_id') else None
         if node and node.project_id!=project.id: error('CROSS_PROJECT','Selected node belongs to another project',422)
         if scope in ('node','branch') and not node: error('NODE_REQUIRED','Select a node to choose node or branch scope',422)
-        return asdict(enqueue(s,project.id,'suggest_paths',body,body.get('request_id'),node))
+        return asdict(enqueue(s,project.id,'suggest_paths',body,body.get('request_id'),node,intent={**body,'operation':'suggest_paths'}))
 @router.post('/api/ideas/{ident}/adopt')
 def adopt(ident:str,body:dict=Body(default={})):
     from copy import deepcopy
@@ -407,7 +407,7 @@ def theory_check(body:dict=Body(...)):
 @router.post('/api/reviews')
 def review(body:dict=Body(...)):
     project_id=_require_project_id(body)
-    with Session.begin() as s: return asdict(enqueue(s,project_id,'review',body,body.get('request_id')))
+    with Session.begin() as s: return asdict(enqueue(s,project_id,'review',body,body.get('request_id'),intent={**body,'operation':'review'}))
 @router.post('/api/experiments/{ident}/launch')
 def launch(ident:str,body:dict=Body(default={})):
     with Session.begin() as s:
@@ -421,7 +421,8 @@ def launch(ident:str,body:dict=Body(default={})):
                                or effective.get('example')=='class_weight_calibration'):
             error('INVALID_EXPERIMENT_CONFIG',
                   'Saved code is reference source only; configure an execution command, entrypoint or supported example before launching.')
-        return asdict(enqueue(s,e.project_id,'experiment',config,body.get('request_id'),n))
+        return asdict(enqueue(s,e.project_id,'experiment',config,body.get('request_id'),n,
+                              intent={**body,'operation':'experiment_launch','experiment_id':ident}))
 @router.post('/api/experiments/compare')
 def compare_experiments(body:dict=Body(...)):
     from research.validation.comparability import assess_comparability
@@ -451,7 +452,7 @@ def analysis(body:dict=Body(...)):
             if any(run.status!='completed' for run in runs):
                 error('INELIGIBLE_RUNS','Only completed runs can be analyzed',422,
                       'Remove queued, running, failed, or cancelled runs from the selection.')
-        return asdict(enqueue(s,project_id,'analysis',body,body.get('request_id')))
+        return asdict(enqueue(s,project_id,'analysis',body,body.get('request_id'),intent={**body,'operation':'analysis'}))
 # The raw-data browser filters and sorts the whole table, unlike file previews.
 _DATA_ROWS_MAX_BYTES = 8 * 1024 * 1024
 _DATA_ROWS_MAX_PARQUET_VALUES = 1_000_000
@@ -507,13 +508,15 @@ def data_rows(ident:str,path:str|None=None,offset:int=0,limit:int=100,filter:str
 @router.post('/api/figures/{ident}/render')
 def render_figure(ident:str,body:dict=Body(default={})):
     with Session.begin() as s:
-        f=get(s,Figure,ident); return asdict(enqueue(s,f.project_id,'figure',{'figure_id':ident,'figure_revision':f.revision,'figure':f.data,**body},body.get('request_id')))
+        f=get(s,Figure,ident); return asdict(enqueue(s,f.project_id,'figure',{'figure_id':ident,'figure_revision':f.revision,'figure':f.data,**body},body.get('request_id'),
+                                         intent={**body,'operation':'figure_render','figure_id':ident}))
 @router.post('/api/figures/{ident}/revise')
 def revise_figure(ident:str,body:dict=Body(...)):
     with Session.begin() as s:
         f=get(s,Figure,ident)
         if body.get('expected_revision',f.revision)!=f.revision: error('REVISION_CONFLICT','Figure changed; select the region again',409)
-        return asdict(enqueue(s,f.project_id,'figure_revise',{'figure_id':ident,'figure_revision':f.revision,'figure':f.data,**body},body.get('request_id')))
+        return asdict(enqueue(s,f.project_id,'figure_revise',{'figure_id':ident,'figure_revision':f.revision,'figure':f.data,**body},body.get('request_id'),
+                              intent={**body,'operation':'figure_revise','figure_id':ident}))
 @router.get('/api/figures/{ident}/export')
 def export_figure(ident:str,format:str='svg'):
     with Session() as s: f=get(s,Figure,ident); p=f.data.get('outputs',{}).get(format); pid=f.project_id
@@ -549,7 +552,8 @@ def generate_manuscript(ident:str,body:dict=Body(...)):
                     run.config.get('metrics_file','metrics.json'),run_id=run.id)
             except (OSError,ValueError) as exc:
                 error('INVALID_EVIDENCE',str(exc),422,suggestion='Select a completed run with a readable metrics file containing finite numeric measurements.')
-        return asdict(enqueue(s,p.project_id,'paper_generate',{**body,'manuscript_type':body.get('manuscript_type','full_paper')},body.get('request_id')))
+        return asdict(enqueue(s,p.project_id,'paper_generate',{**body,'manuscript_type':body.get('manuscript_type','full_paper')},body.get('request_id'),
+                              intent={**body,'operation':'paper_generate','paper_id':p.id}))
 @router.post('/api/papers/{ident}/figures')
 def insert_paper_figure(ident:str,body:dict=Body(...)):
     from research.paper.insertion import insert_figure
@@ -601,7 +605,8 @@ def compile_paper(ident:str,body:dict=Body(default={})):
         p=s.get(PaperDocument,ident) or ensure_paper(s,ident)
         p=locked_paper(s,p.id)
         if body.get('expected_revision',p.revision)!=p.revision: error('REVISION_CONFLICT','Manuscript changed before compilation was requested',409)
-        return asdict(enqueue(s,p.project_id,'paper_compile',{'paper_id':p.id,'paper_revision':p.revision,'source':p.data['source'],'bibtex':p.data.get('bibtex','')},body.get('request_id')))
+        return asdict(enqueue(s,p.project_id,'paper_compile',{'paper_id':p.id,'paper_revision':p.revision,'source':p.data['source'],'bibtex':p.data.get('bibtex','')},body.get('request_id'),
+                              intent={**body,'operation':'paper_compile','paper_id':p.id}))
 @router.post('/api/papers/{ident}/layout')
 def layout_paper(ident:str,body:dict=Body(...)):
     from research.paper.layout import normalize_layout
@@ -641,7 +646,8 @@ def revise_paper(ident:str,body:dict=Body(...)):
         p=s.get(PaperDocument,ident) or ensure_paper(s,ident)
         p=locked_paper(s,p.id)
         if body.get('expected_revision',p.revision)!=p.revision: error('REVISION_CONFLICT','Manuscript changed before revision was requested',409)
-        return asdict(enqueue(s,p.project_id,'paper_revise',{**body,'paper_id':p.id,'paper_revision':p.revision,'source':p.data['source']},body.get('request_id')))
+        return asdict(enqueue(s,p.project_id,'paper_revise',{**body,'paper_id':p.id,'paper_revision':p.revision,'source':p.data['source']},body.get('request_id'),
+                              intent={**body,'operation':'paper_revise','paper_id':p.id}))
 @router.post('/api/papers/{ident}/export')
 def export_paper(ident:str,body:dict=Body(default={})):
     with Session() as s:
@@ -943,7 +949,8 @@ def run_selected(ident:str,body:dict=Body(...)):
         get(s,Project,ident)
         for nid in body.get('node_ids',[]):
             if get(s,Node,nid).project_id!=ident: error('CROSS_PROJECT','Selected node is outside this project')
-        runs=enqueue_selected(s,body.get('node_ids',[]),body.get('request_id'),body.get('config'))
+        runs=enqueue_selected(s,body.get('node_ids',[]),body.get('request_id'),body.get('config'),
+                              intent=body.get('config') or {})
         return {'runs':[asdict(r) for r in runs],'run_ids':[r.id for r in runs]}
 
 @router.post('/api/browser/read')

@@ -15348,7 +15348,7 @@
                 }
               }
             },
-            "description": "Submission/revision conflicts"
+            "description": "REQUEST_ID_CONFLICT or submission/revision conflicts"
           },
           "422": {
             "content": {
