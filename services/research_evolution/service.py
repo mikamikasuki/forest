@@ -162,13 +162,35 @@ def revise_protocol(session, project, body):
     return row
 
 
+def _known_feedback(session, row):
+    """Feedback recorded for the data of a protocol version, whichever version names it."""
+    feedback = list(row.feedback_run_ids)
+    scope = _evaluation_scope(row.definition)
+    for other in session.scalars(select(EvaluationProtocolVersion).where(
+            EvaluationProtocolVersion.project_id == row.project_id).order_by(
+            EvaluationProtocolVersion.created_at, EvaluationProtocolVersion.revision)):
+        other_scope = _evaluation_scope(other.definition)
+        if scope is None or other_scope is None:
+            # Without a complete declaration, only versions of one protocol
+            # are taken to use the same data, as in revise_protocol().
+            related = other.protocol_id == row.protocol_id
+        else:
+            related = _scopes_overlap(scope, other_scope)
+        if related:
+            feedback.extend(other.feedback_run_ids)
+    return list(dict.fromkeys(feedback))
+
+
 def bind_evaluation_context(session, project, config):
     version_id=config.get('evaluation_protocol_version_id')
     if not version_id: return config
     row=session.get(EvaluationProtocolVersion,version_id)
     if row is None or row.project_id!=project.id: error('INVALID_PROTOCOL','Evaluation protocol version belongs to another project or is missing',422)
+    # An older version stays selectable, but a new execution under it can no
+    # longer count as unseen once feedback on the same data is recorded.
+    feedback=_known_feedback(session,row)
     declaration=deepcopy(config.get('comparison_signature') or {})
     declaration['evaluation_protocol']={'id':row.protocol_id,'revision':row.revision,'definition':deepcopy(row.definition)}
     return {**config,'comparison_signature':declaration,'evaluation_context':{
         'protocol_version_id':row.id,'protocol_id':row.protocol_id,'protocol_revision':row.revision,
-        'classification':row.classification,'feedback_run_ids':deepcopy(row.feedback_run_ids)}}
+        'classification':'adaptive' if feedback else row.classification,'feedback_run_ids':feedback}}
