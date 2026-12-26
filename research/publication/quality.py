@@ -272,7 +272,12 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
             if raw not in raw_cache:
                 raw_cache[raw] = _rows(raw)
             matching = [row for row in raw_cache[raw] if all(str(row.get(name)) == str(value) for name, value in zip(('dataset', 'method', 'seed', 'study'), key))]
-            identity = {str(row.get('unit_id', row.get('sample_id'))) for row in matching if row.get('unit_id', row.get('sample_id')) is not None}
+            identity = {
+                str(raw_id)
+                for row in matching
+                if (raw_id := row.get('unit_id', row.get('sample_id'))) is not None
+                and str(raw_id).strip()
+            }
             if not matching or len(identity) != len(matching):
                 raise ValueError('Missing/duplicate independent observation identities for this measured cell')
             numeric_fields = [name for name in matching[0] if name not in ('dataset', 'method', 'seed', 'study', 'unit_id', 'sample_id')]
