@@ -120,6 +120,20 @@ def test_analysis_keeps_ids_that_differ_only_in_their_spelling(tmp_path):
     assert result["comparisons"][0]["unique_test_objects"] == 4
 
 
+def test_analysis_rejects_missing_explicit_candidate(tmp_path):
+    path = _run(tmp_path, _predictions())
+    with pytest.raises(ValueError, match="not_evaluated"):
+        analyze(path, tmp_path / "out", {"candidate": "not_evaluated"})
+    assert not (tmp_path / "out" / "metrics.json").exists()
+
+
+def test_analysis_rejects_missing_explicit_primary_baseline(tmp_path):
+    path = _run(tmp_path, _predictions())
+    with pytest.raises(ValueError, match="missing_baseline"):
+        analyze(path, tmp_path / "out", {"primary_baseline": "missing_baseline"})
+    assert not (tmp_path / "out" / "metrics.json").exists()
+
+
 def test_analysis_rejects_a_blank_sample_id(tmp_path):
     path = _write_predictions(tmp_path / "run", {"balanced_raw": ["1", ""], "prior_corrected": ["1", ""]})
     with pytest.raises(ValueError, match="missing sample_id"):

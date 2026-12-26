@@ -143,12 +143,20 @@ def analyze(predictions_path, output_dir, config=None):
             std = rows[metric].std(ddof=1) if len(rows) > 1 else 0.0
             summary[metric + "_std"] = float(std) if pd.notna(std) else None
         summaries.append(summary)
+    explicit_candidate = "candidate" in config
+    explicit_primary = "primary_baseline" in config
     candidate = config.get("candidate", "prior_corrected")
+    primary_baseline = config.get("primary_baseline", "balanced_raw")
     comparisons = []
-    baselines = config.get("comparison_baselines", [config.get("primary_baseline", "balanced_raw"), "sigmoid", "unweighted_lr", "hgb", "intercept_only"])
+    baselines = config.get("comparison_baselines", [primary_baseline, "sigmoid", "unweighted_lr", "hgb", "intercept_only"])
     for dataset, rows in frame.groupby("dataset"):
+        present = set(rows.method)
+        if explicit_candidate and candidate not in present:
+            raise ValueError(f"Requested candidate method {candidate!r} is missing for dataset {dataset!r}")
+        if explicit_primary and primary_baseline != candidate and primary_baseline not in present:
+            raise ValueError(f"Requested primary baseline {primary_baseline!r} is missing for dataset {dataset!r}")
         for baseline in dict.fromkeys(baselines):
-            if baseline == candidate or baseline not in set(rows.method) or candidate not in set(rows.method):
+            if baseline == candidate or baseline not in present or candidate not in present:
                 continue
             comparison = paired_comparison(
                 rows, candidate, baseline, int(config.get("bootstrap_samples", 1000)),
