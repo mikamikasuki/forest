@@ -453,6 +453,96 @@ def test_paired_expected_numerical_result_cannot_be_fabricated(workspaces):
     assert next(receipt for receipt in result['checks'][0]['comparisons'] if receipt['field'] == 'unit_count')['recomputed'] == 3
 
 
+def test_paired_recompute_rejects_false_sample_counts_with_absolute_tolerance(workspaces):
+    producer, verifier = workspaces
+    (producer / 'paired.csv').write_text('patient,baseline,candidate\na,10,9\nb,10,9\n')
+    actual = {'baseline_mean': 10, 'candidate_mean': 9, 'improvement': 1,
+              'unit_count': 3, 'observation_count': 3}
+    write_json(producer / 'metrics.json', actual)
+    check = contract(paired_check(absolute_tolerance=1))
+
+    result = check_contract(check, producer, verifier)
+    assert result['verification_status'] == 'rejected'
+    receipts = {receipt['field']: receipt for receipt in result['checks'][0]['comparisons']}
+    assert receipts['unit_count']['status'] == receipts['observation_count']['status'] == 'rejected'
+
+    actual.update(unit_count=2, observation_count=2)
+    write_json(producer / 'metrics.json', actual)
+    assert check_contract(check, producer, verifier)['verification_status'] == 'accepted'
+
+
+@pytest.mark.parametrize('field', ['unit_count', 'observation_count'])
+@pytest.mark.parametrize('claimed,absolute,relative', [
+    (3, 1, 0), (3, 0, .5), (2.5, 1, 0), (-1, 3, 0),
+    (True, 1, 0), (10**400, 1, 0),
+])
+def test_paired_recompute_counts_are_exact_even_with_score_tolerance(workspaces, field, claimed, absolute, relative):
+    producer, verifier = workspaces
+    (producer / 'paired.csv').write_text('patient,baseline,candidate\np1,10,8\np2,6,4\n')
+    actual = {'baseline_mean': 8, 'candidate_mean': 6, 'improvement': 2,
+              'unit_count': 2, 'observation_count': 2}
+    actual[field] = claimed
+    write_json(producer / 'metrics.json', actual)
+
+    result = check_contract(contract(paired_check(absolute_tolerance=absolute, relative_tolerance=relative)),
+                            producer, verifier)
+
+    assert result['verification_status'] == 'rejected'
+    receipts = {receipt['field']: receipt for receipt in result['checks'][0]['comparisons']}
+    assert receipts[field]['status'] == 'rejected'
+    assert receipts[field]['original'] == claimed
+    assert receipts[field]['recomputed'] == 2
+    assert receipts[field]['matches'] is False
+    assert receipts[field]['absolute_tolerance'] == receipts[field]['relative_tolerance'] == 0
+    assert all(receipt['status'] == 'accepted' for name, receipt in receipts.items() if name != field)
+
+
+@pytest.mark.parametrize('absolute,relative', [(0.1, 0), (0, .02)])
+def test_paired_recompute_exact_counts_preserve_score_tolerances(workspaces, absolute, relative):
+    producer, verifier = workspaces
+    (producer / 'paired.csv').write_text('patient,baseline,candidate\np1,10.1,7.1\np2,6.2,5.2\n')
+    write_json(producer / 'metrics.json', {'baseline_mean': 8.2, 'candidate_mean': 6.15,
+                                           'improvement': 2, 'unit_count': 2, 'observation_count': 2.0})
+    result = check_contract(contract(paired_check(absolute_tolerance=absolute, relative_tolerance=relative)),
+                            producer, verifier)
+
+    assert result['verification_status'] == 'accepted'
+    receipts = {receipt['field']: receipt for receipt in result['checks'][0]['comparisons']}
+    assert receipts['baseline_mean']['original'] != receipts['baseline_mean']['recomputed']
+    assert receipts['baseline_mean']['absolute_tolerance'] == absolute
+    assert receipts['baseline_mean']['relative_tolerance'] == relative
+    for field in ('unit_count', 'observation_count'):
+        assert receipts[field]['matches'] is True
+        assert receipts[field]['absolute_tolerance'] == receipts[field]['relative_tolerance'] == 0
+
+
+def test_paired_recompute_rejects_boolean_equal_to_actual_count(workspaces):
+    producer, verifier = workspaces
+    (producer / 'paired.csv').write_text('patient,baseline,candidate\np1,10,8\n')
+    write_json(producer / 'metrics.json', {'baseline_mean': 10, 'candidate_mean': 8, 'improvement': 2,
+                                           'unit_count': True, 'observation_count': 1})
+    result = check_contract(contract(paired_check()), producer, verifier)
+
+    assert result['verification_status'] == 'rejected'
+    receipt = next(entry for entry in result['checks'][0]['comparisons'] if entry['field'] == 'unit_count')
+    assert receipt['status'] == 'rejected'
+    assert receipt['matches'] is False
+
+
+def test_paired_recompute_missing_count_remains_inconclusive(workspaces):
+    producer, verifier = workspaces
+    actual = paired_files(producer)
+    del actual['unit_count']
+    write_json(producer / 'metrics.json', actual)
+
+    result = check_contract(contract(paired_check(absolute_tolerance=1)), producer, verifier)
+
+    assert result['verification_status'] == 'inconclusive'
+    receipt = next(entry for entry in result['checks'][0]['comparisons'] if entry['field'] == 'unit_count')
+    assert receipt['present'] is False
+    assert receipt['status'] == 'inconclusive'
+
+
 @pytest.mark.parametrize('label,record,expected_key', [
     ('conflicting selected metric', '{"baseline_mean":999,"baseline_mean":8,"candidate_mean":5.666666666666667,"improvement":2.3333333333333335,"unit_count":3,"observation_count":4}', 'baseline_mean'),
     ('equal selected metric', '{"baseline_mean":8,"baseline_mean":8,"candidate_mean":5.666666666666667,"improvement":2.3333333333333335,"unit_count":3,"observation_count":4}', 'baseline_mean'),
