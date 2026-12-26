@@ -142,3 +142,45 @@ def test_reproduction_compares_exact_sample_ids(tmp_path, repeated, status):
     result = verify_reproduction(tmp_path / "first", tmp_path / "second")
     assert result["status"] == status
     assert result["exact_predictions"] is (status == "VERIFIED")
+
+
+@pytest.mark.parametrize("header", ["probability", '"probability"'])
+def test_reanalysis_rejects_conflicting_duplicate_probability_headers(tmp_path, header):
+    frame = _predictions()
+    conflicting = frame.method.map({"prior_corrected": 0.01, "balanced_raw": 0.99})
+    path = _run(tmp_path, frame)
+    frame.insert(len(frame.columns), "second_probability", conflicting)
+    csv_text = frame.to_csv(index=False).replace("second_probability", header, 1)
+    path.write_text(csv_text, encoding="utf-8-sig")
+    with pytest.raises(ValueError, match=r"Duplicate prediction column names: .*probability"):
+        analyze(path, tmp_path / "out")
+    assert not (tmp_path / "out" / "metrics.json").exists()
+
+
+@pytest.mark.parametrize("ambiguous_run", ["first", "second"])
+def test_reproduction_rejects_duplicate_probability_in_either_run(tmp_path, ambiguous_run):
+    for run in ("first", "second"):
+        path = _write_predictions(tmp_path / run, {"balanced_raw": ["001", "1"]})
+        if run == ambiguous_run:
+            lines = path.read_text().splitlines()
+            lines[0] += ",probability"
+            path.write_text("\n".join([lines[0], *(line + ",0.99" for line in lines[1:])]) + "\n")
+    with pytest.raises(ValueError, match=r"Duplicate prediction column names: .*probability"):
+        verify_reproduction(tmp_path / "first", tmp_path / "second")
+
+
+def test_reanalysis_rejects_duplicate_literal_na_headers(tmp_path):
+    frame = _predictions()
+    frame.insert(len(frame.columns), "NA", "first")
+    frame.insert(len(frame.columns), "NA", "second", allow_duplicates=True)
+    path = _run(tmp_path, frame)
+    with pytest.raises(ValueError, match=r"Duplicate prediction column names: .*NA"):
+        analyze(path, tmp_path / "out")
+
+
+def test_reanalysis_accepts_distinct_extra_column_names(tmp_path):
+    frame = _predictions()
+    frame["probability.1"] = 0.99
+    frame["Probability"] = 0.01
+    result = analyze(_run(tmp_path, frame), tmp_path / "out")
+    assert result["comparisons"][0]["difference"] == pytest.approx(0.23333333)
