@@ -100,3 +100,49 @@ def test_declared_distinct_analysis_scope_is_not_treated_as_contradiction(tmp_pa
     assert 'unbound_statistics' not in codes
     assert any(gap['code'] == 'independent_analysis' and 'intentional separate scope' in gap['finding']
                and 'analysis-b' in gap['finding'] for gap in audit['gaps'])
+
+
+def _measured_cell_fixture(tmp_path, unit_ids):
+    output = tmp_path / 'runs' / 'exp-1'
+    workspace = output / 'workspace'
+    workspace.mkdir(parents=True)
+    attempt_id = 'exp-1-attempt'
+    (output / 'result.json').write_text(json.dumps({'status': 'completed', 'attempt_id': attempt_id}))
+    rows = ['dataset,method,seed,study,unit_id,score']
+    for method, score in (('A', '0.9'), ('B', '0.1')):
+        for uid in unit_ids:
+            rows.append(f'D,{method},1,S,{uid},{score}')
+    (workspace / 'raw.csv').write_text('\n'.join(rows) + '\n')
+    runs = [{
+        'id': 'exp-1', 'kind': 'experiment', 'status': 'completed',
+        'output_path': 'runs/exp-1',
+        'config': {'execution_attempt': {'id': attempt_id}},
+        'metrics': {},
+    }]
+    manifest = {
+        'datasets': [{'id': 'D', 'sample_size': len(unit_ids)}],
+        'baselines': [{'id': 'B'}],
+        'candidate': 'A',
+        'seeds': [1],
+        'studies': [{'id': 'S', 'argumentative_duty': 'effectiveness'}],
+        'measured_cells': [
+            {'dataset': 'D', 'method': method, 'seed': 1, 'study': 'S', 'run_id': 'exp-1', 'raw_path': 'raw.csv'}
+            for method in ('A', 'B')
+        ],
+    }
+    return runs, manifest
+
+
+@pytest.mark.parametrize('blank_id', ['', '   '])
+def test_blank_observation_identity_is_rejected(tmp_path, blank_id):
+    runs, manifest = _measured_cell_fixture(tmp_path, [blank_id, 's2'])
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+    assert any(gap['code'] == 'unmeasured_cell' for gap in audit['gaps'])
+    assert audit['counts']['measured_cells'] == 0
+
+
+def test_zero_and_padded_observation_identities_are_preserved(tmp_path):
+    runs, manifest = _measured_cell_fixture(tmp_path, ['0', '001'])
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+    assert not any(gap['code'] == 'unmeasured_cell' for gap in audit['gaps'])
+    assert audit['counts']['measured_cells'] == 2
