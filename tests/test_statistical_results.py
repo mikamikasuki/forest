@@ -99,6 +99,26 @@ def test_t_interval_matches_actual_units_and_t_quantile():
     assert row['ci_high'] == pytest.approx(7 + half)
 
 
+@pytest.mark.parametrize('confidence', [.95, .999999, .999999999999, math.nextafter(1., 0.)])
+@pytest.mark.parametrize('values', [[1, 2, 3], [2, 2, 2]])
+def test_t_interval_keeps_upper_tail_probability(confidence, values):
+    rows = observations(values, method='candidate') + observations([0, 0, 0], method='baseline')
+    result = build_statistical_results([explicit(rows, uncertainty={
+        'type': 't_ci', 'unit': 'seed', 'independent': True, 'confidence': confidence},
+        comparisons=[{'candidate': 'candidate', 'baseline': 'baseline'}])])
+    # Exact central quantile for Student t with two degrees of freedom.
+    quantile = confidence * math.sqrt(2 / ((1 - confidence) * (1 + confidence)))
+    half = quantile / math.sqrt(3) if values[0] != values[-1] else 0.
+    candidate = next(row for row in result['records'] if row['method'] == 'candidate')
+    baseline = next(row for row in result['records'] if row['method'] == 'baseline')
+    for row in (candidate, result['comparisons'][0]):
+        assert row['confidence'] == confidence
+        assert math.isfinite(row['ci_low']) and math.isfinite(row['ci_high'])
+        assert row['ci_low'] == pytest.approx(2 - half, rel=1e-12)
+        assert row['ci_high'] == pytest.approx(2 + half, rel=1e-12)
+    assert baseline['ci_low'] == baseline['ci_high'] == 0.
+
+
 def test_bootstrap_is_deterministic_and_bounded_by_actual_values():
     run = explicit(observations([1, 4, 7, 10]), uncertainty={
         'type': 'bootstrap', 'unit': 'seed', 'independent': True, 'seed': 42, 'samples': 500})
