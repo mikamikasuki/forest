@@ -237,6 +237,32 @@ def test_paired_comparison_refuses_unmatched_units():
         build_statistical_results([explicit(rows, comparisons=[{'candidate': 'candidate', 'baseline': 'baseline'}])])
 
 
+def _object_rows(method, seed, value):
+    return [{'dataset': 'D', 'method': method, 'metric': 'score', 'seed': seed,
+             'unit_id': unit, 'value': value} for unit in ('p1', 'p2', 'p3')]
+
+
+def test_paired_comparison_refuses_disjoint_within_object_seed_support():
+    rows = _object_rows('B', 0, 0) + _object_rows('A', 1, 10)
+    run = explicit(rows,
+        design={'datasets': ['D'], 'methods': ['A', 'B'], 'metrics': ['score'], 'units': ['p1', 'p2', 'p3']},
+        uncertainty={'type': 'bootstrap', 'unit': 'unit_id', 'independent': True, 'samples': 100},
+        comparisons=[{'candidate': 'A', 'baseline': 'B'}])
+    with pytest.raises(ValueError, match='seed support'):
+        build_statistical_results([run])
+
+
+def test_paired_comparison_with_matched_seed_object_grid_is_zero():
+    rows = []
+    for seed, value in ((0, 0), (1, 10)):
+        rows += _object_rows('A', seed, value) + _object_rows('B', seed, value)
+    run = explicit(rows,
+        uncertainty={'type': 'bootstrap', 'unit': 'unit_id', 'independent': True, 'samples': 100},
+        comparisons=[{'candidate': 'A', 'baseline': 'B'}])
+    contrast = build_statistical_results([run])['comparisons'][0]
+    assert contrast['improvement'] == 0
+    assert contrast['ci_low'] == contrast['ci_high'] == 0
+
 def test_permutation_p_value_is_null_based_not_percentile_tail():
     rows = observations([2, 5, 7], method='candidate') + observations([1, 3, 4], method='baseline')
     contrast = build_statistical_results([explicit(rows, uncertainty={'type': 'sd', 'independent': True},
