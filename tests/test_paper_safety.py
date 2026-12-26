@@ -369,6 +369,57 @@ def case_files_creates_protected_manuscript_before_studio(client):
     assert publish(pid, enqueue_generation(pid), bundle(pid, 'new', 'Generated. '))['publication'] == 'proposed'
 
 
+def case_uploaded_manuscript_source_replacements_compile_current_text(client):
+    from pypdf import PdfReader
+    from services.api.common import project_dir
+
+    pid = project(client)
+    file_url = '/api/projects/' + pid + '/file'
+    upload_url = '/api/projects/' + pid + '/upload'
+    old_source = '\\documentclass{article}\n\\begin{document}\nOld measurement 1.\n\\end{document}\n'
+    new_source = '\\documentclass{article}\n\\begin{document}\nNew measurement 99.\n\\end{document}\n'
+    ok(client.put(file_url, json={'path': 'paper/paper.tex', 'content': old_source,
+                                  'expected_revision': 0}))
+    initial = ok(client.get('/api/papers/' + pid))
+    assert initial['data']['source'] == old_source and initial['revision'] == 1
+
+    uploaded = ok(client.post(upload_url, params={'directory': 'paper'},
+                              files={'file': ('paper.tex', new_source.encode())}))
+    assert uploaded['path'] == 'paper/paper.tex'
+    working = project_dir(pid) / 'paper' / 'paper.tex'
+    assert working.read_text() == new_source
+    updated = ok(client.get('/api/papers/' + pid))
+    assert updated['data']['source'] == new_source
+    assert updated['revision'] == initial['revision'] + 1
+    assert updated['data']['manually_edited'] is True
+    assert updated['status'] == 'needs_update'
+    assert updated['data'].get('compiled_revision') != updated['revision']
+
+    # Unchanged uploaded bytes still keep the working file and database source aligned.
+    ok(client.post(upload_url, params={'directory': 'paper'},
+                   files={'file': ('paper.tex', new_source.encode())}))
+    unchanged = ok(client.get('/api/papers/' + pid))
+    assert working.read_text() == unchanged['data']['source'] == new_source
+
+    rejected = client.post(upload_url, params={'directory': 'paper'},
+                           files={'file': ('paper.tex', b'\xff\xfe')})
+    assert rejected.status_code == 422
+    assert rejected.json()['detail']['code'] == 'BINARY_MANUSCRIPT'
+    assert working.read_text() == new_source
+    assert ok(client.get('/api/papers/' + pid))['revision'] == unchanged['revision']
+
+    run = ok(client.post('/api/papers/' + pid + '/compile',
+                         json={'expected_revision': unchanged['revision']}))
+    assert run['config']['source'] == new_source
+    if shutil.which('pdflatex') or shutil.which('tectonic'):
+        receipt = execute_compilation(run)
+        assert receipt['compiled_revision'] == unchanged['revision']
+        exported = client.post('/api/papers/' + pid + '/export', json={'format': 'pdf'})
+        assert exported.status_code == 200, exported.text
+        text = PdfReader(io.BytesIO(exported.content)).pages[0].extract_text()
+        assert 'New measurement 99' in text and 'Old measurement 1' not in text
+
+
 def case_replacement_bundle_retires_only_unchanged_generated_assets(client):
     from services.api.common import project_dir
 

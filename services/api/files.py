@@ -222,7 +222,7 @@ def _publish_file(ident,relative,path,temporary,backup,origin,expected_revision=
                     temporary.replace(path); published=True
                     revision.revision=actual+1
                     revision.origin=origin
-                    if origin=='user_edited':
+                    if origin=='user_edited' or (origin=='user_import' and content is not None):
                         from .paper_state import sync_working_file_edit
                         sync_working_file_edit(s,ident,relative,content)
                     if origin=='user_import':
@@ -570,6 +570,7 @@ def download_file(ident:str,path:str):
 async def upload(ident:str,file:UploadFile=File(...),directory:str='uploads',overwrite:bool=True):
     root=validate_project(ident); p=safe_path(root,directory+'/'+Path(file.filename or 'upload').name)
     relative=str(p.relative_to(root.resolve()))
+    manuscript=relative in ('paper/paper.tex','paper/references.bib')
     total=0; temporary=root/('.forest-upload-'+uid()+'.tmp')
     backup=root/('.forest-upload-'+uid()+'.backup')
     out=temporary.open('xb')
@@ -579,8 +580,15 @@ async def upload(ident:str,file:UploadFile=File(...),directory:str='uploads',ove
                 total+=len(chunk)
                 if total>settings.max_upload_mb*1024*1024: error('UPLOAD_TOO_LARGE','Upload exceeds configured limit',413)
                 out.write(chunk)
+        content=None
+        if manuscript:
+            try:
+                content=temporary.read_text(encoding='utf-8')
+            except UnicodeDecodeError:
+                error('BINARY_MANUSCRIPT','Manuscript source and bibliography uploads must be UTF-8 text.',422,
+                      'Convert the file to UTF-8 or import it through the supported manuscript workflow.')
         await run_in_threadpool(
-            _publish_file,ident,relative,p,temporary,backup,'user_import',overwrite=overwrite
+            _publish_file,ident,relative,p,temporary,backup,'user_import',overwrite=overwrite,content=content
         )
     finally:
         temporary.unlink(missing_ok=True)
