@@ -172,7 +172,10 @@ def _describe(values, uncertainty):
     if kind in {'se', 't_ci', 'bootstrap'}:
         result['se'] = sd / math.sqrt(n)
     if kind == 't_ci':
-        half = float(stats.t.ppf((1 + uncertainty['confidence']) / 2, n - 1)) * result['se']
+        # Invert the upper-tail probability directly: (1 + confidence) / 2
+        # can round to one even for a valid confidence strictly below one.
+        alpha = (1 - uncertainty['confidence']) / 2
+        half = float(stats.t.isf(alpha, n - 1)) * result['se']
         result.update(ci_low=estimate - half, ci_high=estimate + half,
                       confidence=uncertainty['confidence'])
     elif kind == 'bootstrap':
