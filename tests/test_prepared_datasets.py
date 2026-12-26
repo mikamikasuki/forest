@@ -51,3 +51,21 @@ def test_train_requires_a_new_preparation_for_legacy_unverified_data(tmp_path, m
     with pytest.raises(ValueError, match='Prepared dataset adult has no recorded checksum.*prepare'):
         case.train(tmp_path)
     assert not (tmp_path / 'training.json').exists()
+
+
+def test_evaluate_rejects_tampered_saved_holdout_labels(tmp_path, monkeypatch):
+    rows = 400
+    frame = pd.DataFrame({'feature': np.arange(rows) / rows, 'target': np.arange(rows) % 2})
+    monkeypatch.setattr(case, '_download_dataset', lambda _name, _cache: (frame, rows))
+    options = {'datasets': ['adult'], 'seeds': [7], 'c_grid': [0.1], 'hgb_iterations': 3,
+               'calibration_budgets': [], 'n_threads': 1, 'bootstrap_samples': 10}
+    case.prepare(tmp_path, options)
+    case.train(tmp_path)
+    path = tmp_path / 'probabilities_adult_7.npz'
+    with np.load(path) as saved:
+        values = {key: saved[key] for key in saved.files}
+    values['y_true'] = 1 - values['y_true']
+    np.savez_compressed(path, **values)
+
+    with pytest.raises(ValueError, match='Saved holdout IDs or labels.*prepared dataset and split'):
+        case.evaluate(tmp_path)
