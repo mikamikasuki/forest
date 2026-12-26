@@ -159,6 +159,8 @@ def validate_contract(contract):
                 raise ValueError('Declare split column, disjoint sample identity_columns and expected_counts')
             if split['column'] not in columns or columns[split['column']]['nullable']: raise ValueError('Split requires a nonnullable schema column')
             split['identity_columns'] = _names(split['identity_columns'], 'Split identity columns')
+            if split['column'] in split['identity_columns']:
+                raise ValueError('Split identity columns must not include the split column')
             if not set(split['identity_columns']) <= columns.keys() or any(columns[name]['nullable'] for name in split['identity_columns']):
                 raise ValueError('Split identities must be nonnullable schema columns')
             counts = split['expected_counts']

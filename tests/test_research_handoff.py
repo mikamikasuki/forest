@@ -92,6 +92,47 @@ def _json_data_contract(source='data.json', units_file='units.json', **options):
         'split': {'column': 'split', 'identity_columns': ['id'], 'expected_counts': {'train': 1}}, **options}
 
 
+@pytest.mark.parametrize('source', ['data.csv', 'data.json'])
+@pytest.mark.parametrize('split_identity', [['split'], ['id', 'split'], ['split', 'id']])
+def test_data_contract_rejects_partition_column_in_disjoint_sample_identity(
+        workspaces, source, split_identity):
+    producer, verifier = workspaces
+    records = [
+        {'id': 's1', 'measurement': 0, 'split': 'train', 'value': 1},
+        {'id': 's1', 'measurement': 1, 'split': 'test', 'value': 2},
+    ]
+    path = producer / source
+    if source.endswith('.csv'):
+        path.write_text('id,measurement,split,value\ns1,0,train,1\ns1,1,test,2\n')
+    else:
+        write_json(path, records)
+    write_json(producer / 'units.json', {'units': {'measurement': 'dimensionless', 'value': 'kg'}})
+    check = _json_data_contract(source=source, split={
+        'column': 'split', 'identity_columns': split_identity,
+        'expected_counts': {'train': 1, 'test': 1}})
+    configured = contract(check)
+    snapshot = deepcopy(configured)
+    data_before = path.read_bytes()
+
+    with pytest.raises(ValueError, match='Split identity columns must not include the split column'):
+        check_contract(configured, producer, verifier)
+    assert configured == snapshot
+    assert path.read_bytes() == data_before
+
+    # The declared sample identity, independent of the partition, still detects
+    # the same sample in both partitions despite distinct measurement IDs.
+    valid = deepcopy(configured)
+    valid['checks'][0]['split']['identity_columns'] = ['id']
+    result = check_contract(valid, producer, verifier)
+    assert result['verification_status'] == 'rejected'
+    assert 'split_leakage' in {issue['check'] for issue in result['checks'][0]['issues']}
+
+    # Composite identities independent of partition remain legitimate: these
+    # two measurements are distinct units when the contract declares them so.
+    valid['checks'][0]['split']['identity_columns'] = ['id', 'measurement']
+    assert check_contract(valid, producer, verifier)['verification_status'] == 'accepted'
+
+
 @pytest.mark.parametrize('label,record,expected_key', [
     ('conflicting identity', '{"id":"s1","id":"s2","measurement":0,"split":"train","value":1}', 'id'),
     ('equal measurement', '{"id":"s1","measurement":0,"measurement":0,"split":"train","value":1}', 'measurement'),

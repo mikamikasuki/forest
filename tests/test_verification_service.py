@@ -42,6 +42,49 @@ def waiting(h,run):
     return wait_until(lambda:(value if (value:=h.run(run))['status']=='waiting_input' else None))
 
 
+def test_raw_data_verification_refuses_partition_dependent_identity(verification_worker):
+    h = verification_worker
+    p = project(h)
+    script = (
+        "from pathlib import Path; import json; "
+        "Path('data.csv').write_text('id,measurement,split,value\\ns1,0,train,1\\ns1,1,test,2\\n'); "
+        "Path('units.json').write_text(json.dumps({'units': {'measurement': 'dimensionless', 'value': 'kg'}})); "
+        "Path('metrics.json').write_text(json.dumps({'score': 3}))"
+    )
+    producer = add_node(h, p, type='experiment', title='Actual split rows',
+                        config={'kind': 'experiment', 'command': [sys.executable, '-c', script]})
+    source = h.launch(producer)
+    assert h.terminal(source)['status'] == 'completed'
+    body = {
+        'project_id': p['id'], 'request_id': 'invalid-split-identity',
+        'verification': {'producer_node_id': producer['id'], 'checks': [{
+            'id': 'raw', 'kind': 'data_contract', 'source': 'data.csv', 'units_file': 'units.json',
+            'columns': {'id': {'type': 'string', 'nullable': False},
+                        'measurement': {'type': 'integer', 'nullable': False, 'unit': 'dimensionless'},
+                        'split': {'type': 'string', 'nullable': False},
+                        'value': {'type': 'number', 'nullable': False, 'unit': 'kg'}},
+            'identity_columns': ['id', 'measurement'],
+            'split': {'column': 'split', 'identity_columns': ['id', 'split'],
+                      'expected_counts': {'train': 1, 'test': 1}},
+        }]},
+    }
+    response = h.client.post('/api/verification/run', json=body)
+    assert response.status_code == 422, response.text
+    assert 'Split identity columns must not include the split column' in response.text
+
+    # Correcting the editable configuration permits verification but does not
+    # authorize the leaking observations: the actual worker rejects the data.
+    body['request_id'] = 'valid-split-identity'
+    body['verification']['checks'][0]['split']['identity_columns'] = ['id']
+    run = h.request('POST', '/api/verification/run', json=body)
+    assert h.terminal(run)['status'] == 'completed'
+    state = h.request('GET', f"/api/runs/{source['id']}/verification")
+    assert state['verification_status'] == 'rejected', state
+    assert any(issue['check'] == 'split_leakage'
+               for verification in state['verifications']
+               for check in verification['checks'] for issue in check.get('issues', []))
+
+
 def test_both_artifacts_edited_cannot_reuse_execution(verification_worker):
     h=verification_worker; p=project(h); node,source=produced(h,p); verifier,checked=verified(h,p,node)
     for run in (source,checked):
