@@ -601,6 +601,19 @@ def _without_task_environment(value,config=False):
     return {key:_without_task_environment(item,key in ('config','remote','launch_arguments'))
             for key,item in value.items() if not (launches_task and key in ('env','env_json'))}
 
+# The import refuses more than this, so an export stops at it as well.
+_ARCHIVE_MAX_UNCOMPRESSED_BYTES=500*1024*1024
+
+def _require_importable(archive):
+    """Stop an export that the import of the same server would refuse."""
+    members=archive.infolist()
+    if len(members)>settings.max_project_archive_members:
+        error('EXPORT_ARCHIVE_TOO_LARGE',
+              f'The export has more than the {settings.max_project_archive_members} files an import accepts. Select fewer files to export.',413)
+    if sum(x.file_size for x in members)>_ARCHIVE_MAX_UNCOMPRESSED_BYTES:
+        error('EXPORT_ARCHIVE_TOO_LARGE',
+              'The exported files exceed the 500 MiB uncompressed import limit. Select fewer files to export.',413)
+
 def project_export(s,p,selection=None):
     root=project_dir(p.id); out=io.BytesIO(); project=asdict(p); project.pop('graph_meta',None)
     project['config']={k:v for k,v in project.get('config',{}).items() if k!='host_id'}
@@ -650,6 +663,7 @@ def project_export(s,p,selection=None):
                     )
                 if isinstance(value,dict): value.pop('provider_snapshot',None); value.pop('credential_ref',None)
                 z.writestr('files/'+rel,json.dumps(value))
+    _require_importable(z)
     return out.getvalue()
 @router.post('/api/projects/{ident}/export')
 def export_project(ident:str,body:dict=Body(default={})):
@@ -718,7 +732,7 @@ async def import_project(file:UploadFile=File(...)):
     mode=orig.get('mode','assisted')
     if mode not in ('auto','assisted','manual'):
         error('INVALID_ARCHIVE','Project mode must be auto, assisted, or manual')
-    if sum(x.file_size for x in member_infos)>500*1024*1024: error('ARCHIVE_TOO_LARGE','Uncompressed archive exceeds 500 MB',413)
+    if sum(x.file_size for x in member_infos)>_ARCHIVE_MAX_UNCOMPRESSED_BYTES: error('ARCHIVE_TOO_LARGE','Uncompressed archive exceeds 500 MB',413)
     for info in member_infos:
         if info.filename.startswith('/') or '..' in Path(info.filename).parts or (info.external_attr>>16)&0o170000==0o120000: error('UNSAFE_ARCHIVE','Archive contains unsafe paths or symbolic links')
     # Multiple archive members must not resolve to one destination; the later
