@@ -387,9 +387,20 @@ class GraphCommandService:
                 for key in ("verification", "verification_status", "latest_verification_run_id"):
                     fields.pop(key, None)
                 fields["results_current"] = False
-                for ref in fields["inputs"]:
-                    if isinstance(ref, dict) and ref.get("node_id") in mapping.values() and "branch_id" in ref:
+                for original, ref in zip(source.get("inputs", []), fields["inputs"]):
+                    if not isinstance(ref, dict) or ref.get("node_id") not in mapping.values():
+                        continue
+                    if "branch_id" in ref:
                         ref["branch_id"] = branch_id
+                    if "revision" in ref:
+                        # The cloned producer starts over at revision zero. A
+                        # pin its original had already outgrown stays a
+                        # question for the user, not a current input.
+                        if ref["revision"] != nodes[original["node_id"]].get("revision", 0):
+                            ref["needs_rebinding"] = True
+                            missing.append({"node_id": mapping[nid], "reference": deepcopy(ref),
+                                            "reason": "The input was already bound to an earlier revision of its producer"})
+                        ref["revision"] = 0
                 if copy_results == "exclude":
                     fields["outputs"] = []
                 else:
