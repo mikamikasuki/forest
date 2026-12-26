@@ -589,6 +589,10 @@ class GraphCommandService:
                 else:
                     edge(fresh["id"], neighbor)
             edge(fresh["id"], pivot["id"]) if before_insert else edge(pivot["id"], fresh["id"])
+            if before_insert:
+                for b in graph["branches"]:
+                    if b.get("root_node_id") == pivot["id"]:
+                        b["root_node_id"] = fresh["id"]
             changed(pivot)
         elif operation == "reparent_subtree":
             pivot = require()

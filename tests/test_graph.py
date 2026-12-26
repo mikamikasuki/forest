@@ -466,6 +466,25 @@ def test_merge_local_file_and_reference_to_it_preserves_reference(tmp_path):
     assert (tmp_path / bindings[0]["source_path"]).read_text() == "shared observations"
 
 
+def test_insert_before_moves_the_branch_root_to_the_new_step(tmp_path):
+    g = graph()
+    g["nodes"].append(node("z", branch="side"))
+    g["branches"].append({"id": "side", "name": "Side", "workspace": ".", "status": "active", "root_node_id": "z", "config": {}})
+
+    def roots(value):
+        return {branch["id"]: branch["root_node_id"] for branch in value["branches"]}
+
+    for operation, target in [("insert_before", "b"), ("insert_after", "a")]:
+        inner = apply(g, tmp_path, operation, [target], node={"id": "new"})["graph"]
+        assert roots(inner) == {"main": "a", "side": "z"}
+    inserted = apply(g, tmp_path, "insert_before", ["a"], node={"id": "first"})["graph"]
+    assert roots(inserted) == {"main": "first", "side": "z"}
+    undone = apply(inserted, tmp_path, "undo")["graph"]
+    assert roots(undone) == {"main": "a", "side": "z"}
+    redone = apply(undone, tmp_path, "redo")["graph"]
+    assert roots(redone) == {"main": "first", "side": "z"}
+
+
 def test_insert_before_and_after_change_execution_order(tmp_path):
     g = graph()
     g = apply(g, tmp_path, "insert_before", ["b"], node={"id": "first", "title": "First"})["graph"]
