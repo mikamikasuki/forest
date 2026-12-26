@@ -548,6 +548,29 @@ def test_split_preserves_original_results_and_reconnects(tmp_path):
     assert order.index("a") < order.index("b1") < order.index("b2") < order.index("c")
 
 
+def test_split_points_the_verifier_at_the_final_step(tmp_path):
+    g = graph()
+    checks = [{"id": "score", "kind": "numeric_compare", "source": "metrics.json"}]
+    get(g, "b")["config"] = {"kind": "verification", "verification": {"producer_node_id": "a", "checks": checks}}
+    get(g, "c")["config"] = {"kind": "verification", "verification": {"producer_node_id": "other", "checks": checks}}
+    g["edges"] = []
+
+    result = apply(g, tmp_path, "split_node", ["a"], parts=[{"id": "a1"}, {"id": "a2"}])
+
+    updated = result["graph"]
+    assert get(updated, "b")["config"]["verification"] == {"producer_node_id": "a2", "checks": checks}
+    assert get(updated, "b")["revision"] == 1
+    review, = result["impact"]["input_bindings_required"]
+    assert review["node_id"] == "b"
+    assert review["reference"] == {"producer_node_id": "a2", "previous_node_id": "a"}
+    order = topological_order(updated)
+    assert order.index("a1") < order.index("a2") < order.index("b")
+    # A verifier of another step is not affected.
+    assert get(updated, "c") == get(g, "c")
+    undone = apply(updated, tmp_path, "undo")["graph"]
+    assert get(undone, "b")["config"]["verification"]["producer_node_id"] == "a"
+
+
 def test_split_moves_the_branch_root_to_the_first_step(tmp_path):
     g = graph()
     g["nodes"].append(node("z", branch="side"))
