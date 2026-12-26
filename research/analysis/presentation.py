@@ -435,6 +435,12 @@ def _reported_results(protocols, definitions):
                 uncertainty = row.get('uncertainty')
                 if not isinstance(uncertainty, dict) or not isinstance(uncertainty.get('unit'), str) or not isinstance(uncertainty.get('scope'), str):
                     raise ValueError('Computed uncertainty requires its statistical unit and scope')
+                nested_confidence = uncertainty.get('confidence')
+                if nested_confidence is not None:
+                    if isinstance(nested_confidence, bool) or not isinstance(nested_confidence, (int, float)) or not math.isfinite(nested_confidence):
+                        raise ValueError('Computed nested uncertainty confidence must be a finite number')
+                    if row['confidence'] is not None and not math.isclose(float(nested_confidence), row['confidence'], rel_tol=1e-10, abs_tol=1e-12):
+                        raise ValueError('Computed nested uncertainty confidence disagrees with the interval confidence')
                 if row['n_units'] == 1 and any(row.get(field) is not None for field in ('sd', 'se', 'ci_low', 'ci_high')):
                     raise ValueError('A single statistical unit cannot supply estimated uncertainty')
                 for field in ('p_value', 'adjusted_p'):
