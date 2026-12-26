@@ -34,9 +34,17 @@ def redact(value: Any) -> Any:
     return value
 
 
+def _marker(preferred: str, fallback: str) -> str:
+    try:
+        preferred.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
+    except UnicodeEncodeError:
+        return fallback
+    return preferred
+
+
 def _text(value: Any) -> str:
     if value is None:
-        return "—"
+        return _marker("—", "-")
     if isinstance(value, bool):
         return "yes" if value else "no"
     if isinstance(value, (dict, list)):
@@ -51,7 +59,8 @@ def _table(rows: list[dict[str, Any]]) -> None:
     cells = [[_text(row.get(key)).replace("\n", " ") for key in keys] for row in rows]
     # Bound wide fields while retaining the IDs needed for follow-up commands.
     limits = [48 if key.endswith("id") or key == "id" else 60 for key in keys]
-    cells = [[cell if len(cell) <= limit else cell[:limit - 1] + "…"
+    ellipsis = _marker("…", "...")
+    cells = [[cell if len(cell) <= limit else cell[:limit - len(ellipsis)] + ellipsis
               for cell, limit in zip(row, limits)] for row in cells]
     widths = [max(len(str(key)), *(len(row[index]) for row in cells))
               for index, key in enumerate(keys)]
