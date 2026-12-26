@@ -561,11 +561,20 @@ def rename_file(ident:str,body:dict=Body(...)):
         touch_dependents(s,ident,relative)
         managed_change(s,ident,relative,'owner_editor');managed_change(s,ident,new_relative,'owner_editor')
     return {'path':body['new_path'],'revision':destination_revision}
+# No scripts and an opaque origin; a report keeps its own styles and images.
+_INERT_DOCUMENT="sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:"
+
 @router.get('/api/projects/{ident}/download')
 def download_file(ident:str,path:str):
     p=safe_path(validate_project(ident),path,True)
     if not p.is_file(): error('NOT_FILE','Choose a file')
-    return FileResponse(p,filename=p.name,content_disposition_type='inline')
+    response=FileResponse(p,filename=p.name,content_disposition_type='inline')
+    # A task or an imported project can write any file here, and HTML, SVG or
+    # XML opened in a tab would run its scripts with the owner's session.
+    # Browsers show PDFs in a viewer of their own, which a sandbox blocks.
+    if response.media_type!='application/pdf':
+        response.headers['Content-Security-Policy']=_INERT_DOCUMENT
+    return response
 @router.post('/api/projects/{ident}/upload')
 async def upload(ident:str,file:UploadFile=File(...),directory:str='uploads',overwrite:bool=True):
     root=validate_project(ident); p=safe_path(root,directory+'/'+Path(file.filename or 'upload').name)
