@@ -669,6 +669,16 @@ class GraphCommandService:
                 ref["node_id"] = fresh[-1]["id"]
                 ref["needs_rebinding"] = True
                 missing.append({"node_id": consumer["id"], "reference": deepcopy(ref), "reason": "Confirm the final split step's output binding"})
+            for verifier in nodes.values():
+                contract = (verifier.get("config") or {}).get("verification")
+                if not isinstance(contract, dict) or contract.get("producer_node_id") != original["id"]:
+                    continue
+                contract["producer_node_id"] = fresh[-1]["id"]
+                missing.append({"node_id": verifier["id"], "reference": {"producer_node_id": fresh[-1]["id"], "previous_node_id": original["id"]},
+                                "reason": "Confirm that the verification checks fit the final split step"})
+                # The new revision keeps a verdict on the original step from
+                # counting as one on its replacement.
+                changed(verifier, "semantic", "The verified producer was split")
             original["archived"] = True
             original["split_into"] = [n["id"] for n in fresh]
             for b in graph["branches"]:

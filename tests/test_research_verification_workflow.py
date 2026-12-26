@@ -115,6 +115,38 @@ def test_wrong_real_rerun_does_not_authorize_consumer(research_worker):
         (h.output(checked)/'workspace'/'metrics.json').read_text())
 
 
+def test_split_producer_needs_and_can_get_a_new_verdict(research_worker):
+    h = research_worker
+    project, producer = h.project_node(seconds=.1)
+    h.request('PATCH', f"/api/nodes/{producer['id']}", json={
+        'config': {'kind': 'experiment', 'command': arithmetic_command(500)}})
+    verifier = add_node(h, project, type='verification', title='Independent closed-form check',
+                        config=verification_config(producer))
+    produced = h.launch(producer)
+    assert h.terminal(produced)['status'] == 'completed'
+    assert h.terminal(h.launch(verifier))['status'] == 'completed'
+    assert h.request('GET', f"/api/runs/{produced['id']}/verification")['verification_status'] == 'accepted'
+
+    graph = h.request('GET', f"/api/projects/{project['id']}/graph")
+    split = h.request('POST', f"/api/projects/{project['id']}/graph/commands", json={
+        'expected_revision': graph['revision'], 'request_id': str(uuid.uuid4()),
+        'operation': 'split_node', 'targets': [producer['id']], 'params': {'parts': [
+            {'title': 'Prepare', 'type': 'experiment', 'config': {'kind': 'command', 'command': [sys.executable, '-c', 'pass']}},
+            {'title': 'New producer', 'type': 'experiment',
+             'config': {'kind': 'experiment', 'command': arithmetic_command(500)}}]}})
+    nodes = {node['title']: node for node in split['graph']['nodes']}
+    assert h.request('GET', f"/api/runs/{produced['id']}/verification")['verification_status'] != 'accepted'
+
+    assert h.terminal(h.launch(nodes['Prepare']))['status'] == 'completed'
+    replacement = h.launch(nodes['New producer'])
+    assert h.terminal(replacement)['status'] == 'completed'
+    assert h.request('GET', f"/api/runs/{replacement['id']}/verification")['verification_status'] == 'unverified'
+
+    assert h.terminal(h.launch(verifier))['status'] == 'completed'
+    verdict = h.request('GET', f"/api/runs/{replacement['id']}/verification")
+    assert verdict['verification_status'] == 'accepted', verdict
+
+
 def test_counterexample_guard_uses_real_runs(research_worker):
     h = research_worker
     project, node = h.project_node(seconds=.05)
