@@ -80,6 +80,32 @@ def _official(url, kind):
     return bool(marker and marker in parsed.path and parsed.path.strip('/'))
 
 
+_ACCEPTED = re.compile(r'\baccept(?:ed)?\b')
+# Words that, ahead of "accept", make it a refusal, a possibility or a reviewer's rating.
+_NOT_A_DECISION = re.compile(
+    r"\b(?:not|never|neither|nor|no|non|cannot|unable|fail(?:s|ed)?|declined?|denied|"
+    r"may|might|can|could|would|should|will|whether|"
+    r"weak|borderline|rating|score|recommend(?:s|ed|ation)?)\b|n['’]t\b")
+_CONDITIONAL = re.compile(r'\b(?:if|unless|until|conditional(?:ly)?|provisional(?:ly)?|provided|pending|subject to|withdrawn)\b')
+
+
+def _accepted_decision(text):
+    """Require a plain acceptance; negated, conditional or unclear text stays unverified."""
+    text = text.lower()
+    if 'reject' in text:
+        return False
+    # A whole OpenReview page also holds reviews, so its labelled decision decides.
+    labelled = re.findall(r'\bdecision\s*:\s*([^.;!?]*)', text)
+    clauses = [re.split(r'\b\w+\s*:', value)[0] for value in labelled] or [
+        clause for clause in re.split(r'[.;!?]|\n\s*\n', text) if _ACCEPTED.search(clause)]
+    return bool(clauses) and all(
+        (match := _ACCEPTED.search(clause)) is not None
+        and not _NOT_A_DECISION.search(clause[:match.start()])
+        and not re.match(r'\s*[:=]?\s*(?:no|not|false)\b', clause[match.end():])
+        and not _CONDITIONAL.search(clause)
+        for clause in clauses)
+
+
 def _rows(path):
     if path.suffix.lower() == '.csv':
         with path.open(encoding='utf-8', newline='') as stream:
@@ -169,8 +195,8 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
         source_urls.update(p.get('source_url') for p in passages.values())
         valid = valid and peer.get('acceptance_url') in source_urls
         if peer.get('acceptance_kind') == 'official_decision':
-            decision = passages.get(peer.get('acceptance_passage_id'), {}).get('text', '').lower()
-            valid = valid and ('accept' in decision and 'reject' not in decision)
+            decision = passages.get(peer.get('acceptance_passage_id'), {}).get('text', '')
+            valid = valid and _accepted_decision(decision)
         for field in ('relevance', 'experiment_design', 'figures', 'tables', 'adopted_changes'):
             detail = peer.get(field)
             valid = valid and isinstance(detail, dict) and bool(detail.get('finding')) and isinstance(detail.get('passage_ids'),list) and bool(detail.get('passage_ids'))

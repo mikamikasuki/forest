@@ -143,6 +143,47 @@ def test_rss_url_does_not_count_a_droid_peer_without_observed_full_text(tmp_path
     assert any(gap['code'] == 'unverified_peer' and 'droid' in gap['finding'] for gap in audit['gaps'])
 
 
+@pytest.mark.parametrize('decision,accepted', [
+    ('Accept (Poster)', True),
+    ('Decision: Accept (oral)', True),
+    ('This submission was accepted for this conference.', True),
+    ('The reviewers did not all agree. The paper is accepted as a poster.', True),
+    ('Accepted with no further changes.', True),
+    ('Accepted at the conference, May 2024.', True),
+    ('Paper Decision\nDecision: Accept (poster)\nComment: Results on D would improve if repeated.\n'
+     'Review: I could not accept the first proof. Rating: 6: weak accept', True),
+    ('This submission was not accepted for this conference.', False),
+    ('This submission was not\naccepted for this conference.', False),
+    ("The paper wasn't accepted.", False),
+    ('The committee was unable to accept this paper.', False),
+    ('The committee declined to accept this paper.', False),
+    ('Accepted: no', False),
+    ('Decision: Reject', False),
+    ('Decision: Withdrawn. Review: I accept this paper.', False),
+    ('Decision: Accept if the proof is corrected', False),
+    ('The paper is conditionally accepted.', False),
+    ('Accepted subject to minor revision.', False),
+    ('This paper should be accepted.', False),
+    ('Recommendation: accept', False),
+    ('The acceptance decision is pending.', False),
+    ('The writing is of acceptable quality.', False),
+    ('', False),
+])
+def test_official_decision_requires_a_plain_acceptance(tmp_path, decision, accepted):
+    # Synthetic decision text; no actual paper or venue record is represented.
+    url = 'https://openreview.net/forum?id=synthetic-test'
+    detail = {'finding': 'Synthetic finding', 'passage_ids': ['m']}
+    peer = {'source_id': 's', 'acceptance_url': url, 'acceptance_kind': 'official_decision', 'acceptance_passage_id': 'd',
+            **dict.fromkeys(('relevance', 'experiment_design', 'figures', 'tables', 'adopted_changes'), detail),
+            'scale': dict.fromkeys(('datasets', 'baselines', 'seeds', 'independent_units'), 3)}
+    source = {'id': 's', 'data': {'url': url, 'read_scope': 'full_text', 'passages': [
+        {'id': 'd', 'page': 1, 'text': decision},
+        {'id': 'm', 'page': 1, 'text': 'This is a synthetic document for testing only.'}]}}
+    audit = assess_submission(tmp_path, sources=[source], manifest={'comparable_papers': [peer]})
+    assert audit['counts']['accepted_papers'] == int(accepted)
+    assert any(gap['code'] == 'unverified_peer' for gap in audit['gaps']) is not accepted
+
+
 def actual_cells(tmp_path):
     workspace=tmp_path/'runs'/'actual-calculation'/'workspace'
     workspace.mkdir(parents=True)
