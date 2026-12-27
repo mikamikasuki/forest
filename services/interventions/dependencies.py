@@ -111,21 +111,44 @@ def invalidate_dependents(session, project_id, origin, *, removed_file_tree=None
         if workspace is None:
             return ()
         return (_file_identity(os.path.join(workspace, path)),)
-    matched=[]
+    def file_changed(path):
+        return path==changed_file or (removed_tree is not None and (
+            path==removed_tree or path.startswith(removed_tree + os.sep)))
+
+    matched=set()
+    runs=set()
     for node in session.scalars(select(Node).where(Node.project_id==project_id)):
-        if any(path==changed_file or (removed_tree is not None and (
-                path==removed_tree or path.startswith(removed_tree + os.sep)))
-               for ref in (node.inputs or []) for path in node_ref_paths(node, ref)):
-            matched.append(node)
+        if any(file_changed(path) for ref in (node.inputs or []) for path in node_ref_paths(node, ref)):
+            matched.add(node.id)
+        for key in ('last_run_id','latest_run_id'):
+            run_id=(node.extra or {}).get(key)
+            if isinstance(run_id,str):
+                runs.add((node.id,run_id))
+
+    # Use the worker's actual bindings, not every mapping on the branch:
+    # a local file shadows a reference and explicit inputs are staged last.
+    # Check both the promoted result and a possible replacement in flight.
+    if runs:
+        bindings=select(TaskRun.id,TaskRun.node_id,TaskRun.config['resolved_branch_references'],
+                        TaskRun.config['resolved_inputs']).where(
+            TaskRun.project_id==project_id,TaskRun.id.in_([rid for _,rid in runs]))
+        for run_id,node_id,inherited,explicit in session.execute(bindings):
+            if not inherited or (node_id,run_id) not in runs:
+                continue
+            sources={_file_identity(ref['destination']): ref['source_path'] for ref in inherited}
+            for ref in explicit or []:
+                sources.pop(_file_identity(ref['destination']),None)
+            if any(file_changed(_file_identity(path)) for path in sources.values()):
+                matched.add(node_id)
     if matched:
         from research.kernel.graph import ImpactAnalyzer
         from services.api.common import graph_from_db
         project=session.get(Project,project_id)
         graph=graph_from_db(session,project)
         impact=ImpactAnalyzer(graph).resolve([{
-            'id': node.id, 'category': 'semantic',
-            'reason': 'Explicit input file changed: ' + origin,
-        } for node in matched])
+            'id': node_id, 'category': 'semantic',
+            'reason': 'Input file changed: ' + origin,
+        } for node_id in matched])
         rerun_nodes=set(impact['rerun_nodes'])
         refresh_nodes=set(impact['refresh_nodes'])
         for node_id in rerun_nodes | refresh_nodes:
