@@ -604,6 +604,12 @@ async def upload(ident:str,file:UploadFile=File(...),directory:str='uploads',ove
         backup.unlink(missing_ok=True)
     return {'path':relative,'size':total,'origin':'user_import'}
 
+def _branch_merge_base_paths(graph):
+    return {
+        ('.forest-bases', branch['id']) for branch in graph['branches']
+        if branch.get('base_workspace') == f".forest-bases/{branch['id']}"
+    }
+
 def _without_task_environment(value,config=False):
     """Copy an exported record without the environments that start its tasks.
 
@@ -647,14 +653,26 @@ def project_export(s,p,selection=None):
              'resources':resources,'papers':papers,'runs':_without_task_environment(runs),
              'workspace_origins':export_origins(root),'workspace_origin_root':str(root.resolve()),
              **_without_task_environment(export_history(s,p.id)),**export_evolution(s,p.id)}
+    # Full backups need the ancestor files referenced by the exported graph.
+    # Keep path-filtered exports and other hidden workspace content unchanged.
+    bases=_branch_merge_base_paths(graph) if not selection else set()
     # Saved by the worker beside a run's outputs; both repeat task environments.
     task_records={f"{run['output_path']}/{name}" for run in runs if run.get('output_path')
                   for name in ('task_config.json','agent_job_bindings.json')}
     with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
         z.writestr('forest-project.json',json.dumps(payload,ensure_ascii=False,indent=2))
+        for parts in sorted(bases):
+            base=root.joinpath(*parts)
+            if not base.parent.is_symlink() and not base.is_symlink() and base.is_dir() and not any(base.iterdir()):
+                z.writestr('files/'+'/'.join(parts)+'/', b'')
         for f in root.rglob('*'):
-            rel=str(f.relative_to(root))
-            if f.is_file() and not f.is_symlink() and f.name not in ('config.json','secrets.json','.env','owner-token') and not any(part.startswith('.') for part in f.relative_to(root).parts):
+            relative=f.relative_to(root)
+            rel=str(relative)
+            parts=relative.parts
+            export_parts=parts[2:] if parts[:2] in bases else parts
+            if any(part.startswith('.') for part in export_parts):
+                continue
+            if f.is_file() and not f.is_symlink() and f.name not in ('config.json','secrets.json','.env','owner-token'):
                 if selection and not any(rel.startswith(x) for x in selection): continue
                 size=f.stat().st_size
                 if size>_EXPORT_MAX_FILE_BYTES:
@@ -667,7 +685,7 @@ def project_export(s,p,selection=None):
                                                        ensure_ascii=False,indent=2))
                     continue
                 z.write(f,'files/'+rel)
-            elif f.is_file() and not f.is_symlink() and f.name=='config.json' and not any(part.startswith('.') for part in f.relative_to(root).parts):
+            elif f.is_file() and not f.is_symlink() and f.name=='config.json':
                 if selection and not any(rel.startswith(x) for x in selection): continue
                 try:
                     value=json.loads(f.read_text(encoding='utf-8'))
@@ -827,13 +845,22 @@ async def import_project(file:UploadFile=File(...)):
                     RuntimeError, ValueError, zlib.error):
                 error('INVALID_ARCHIVE','Archive contains a corrupt or unreadable file member')
             dest=safe_path(root,remap(info.filename[6:])); dest.parent.mkdir(parents=True,exist_ok=True); dest.write_bytes(contents)
+        # Only an explicit directory member for a graph-owned merge base
+        # can restore an empty ancestor. Older ZIPs without one stay two-way.
+        base_markers={'files/'+'/'.join(parts)+'/': '/'.join(parts)
+                      for parts in _branch_merge_base_paths(manifest['graph'])}
+        for info in member_infos:
+            if info.is_dir() and info.file_size==0 and info.filename in base_markers:
+                base=safe_path(root,remap(base_markers[info.filename]))
+                if not base.exists():
+                    base.mkdir(parents=True,exist_ok=True)
         for key,rows in manifest.get('resources',{}).items():
             model=RESOURCE_MODELS.get(key)
             if model:
                 for r in rows:
                     data=remap_resource_data(key,r['data'],manifest.get('workspace_origin_root'),remap)
                     s.add(model(id=mapping[r['id']],project_id=p.id,title=r['title'],data=data,status=r['status']))
-        for r in manifest.get('papers',[]): s.add(PaperDocument(id=mapping[r['id']],project_id=p.id,title=r['title'],data=remap(r['data']),status=r['status']))
+        for r in manifest.get('papers',[]): s.add(PaperDocument(id=mapping[r['id']],project_id=p.id,title=r['title'],data=remap(r['data']),status=r['status'],revision=r.get('revision',0)))
         for r in manifest.get('runs',[]):
             # Imported measurements retain their original run identifiers inside source data; execution is not replayed.
             ident=mapping[r['id']]

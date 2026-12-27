@@ -452,6 +452,40 @@ def case_replacement_bundle_retires_only_unchanged_generated_assets(client):
         assert archive.read('assets/current.csv') == b'new generated data'
 
 
+def case_project_copies_preserve_pdf_freshness(client):
+    from services.api.common import project_dir
+    from services.api.db import PaperDocument, Session
+    pid = project(client)
+    pdf = b'%PDF-1.4\ncompiled manuscript\n%%EOF'
+    path = 'runs/compiled/paper/paper.pdf'
+    data = bundle(pid, 'compiled', 'Original text. ')
+    (project_dir(pid) / path).write_bytes(pdf)
+    data.update(pdf_path=path, compiled_revision=1)
+    with Session.begin() as session:
+        session.add(PaperDocument(project_id=pid, title='Draft', status='ready_for_review',
+                                  data=data, revision=1))
+
+    for revision in (1, 2):
+        if revision == 2:
+            ok(client.patch(f'/api/papers/{pid}', json={
+                'expected_revision': 1, 'data': {'source': document('Edited text. ')}}))
+        duplicate = ok(client.post(f'/api/projects/{pid}/duplicate'))
+        archive = client.post(f'/api/projects/{pid}/export', json={})
+        assert archive.status_code == 200, archive.text
+        restored = ok(client.post('/api/projects/import', files={
+            'file': ('project.zip', archive.content, 'application/zip')}))
+        for project_id in (pid, duplicate['id'], restored['id']):
+            paper = ok(client.get(f'/api/papers/{project_id}'))
+            assert paper['revision'] == revision
+            assert paper['data']['compiled_revision'] == 1
+            response = client.post(f'/api/papers/{project_id}/export', json={'format': 'pdf'})
+            if revision == 1:
+                assert response.status_code == 200 and response.content == pdf
+            else:
+                assert response.status_code == 409
+                assert response.json()['detail']['code'] == 'STALE_PDF'
+
+
 def case_standalone_source_zip_compiles(client):
     from services.api.common import project_dir
     from research.paper.manuscript import compile_paper

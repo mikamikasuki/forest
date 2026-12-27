@@ -89,7 +89,13 @@ def analyze(predictions_path, output_dir, config=None):
     stored_config = json.loads((source_directory / "config.json").read_text()) if (source_directory / "config.json").is_file() else {}
     config = {**stored_config, **(config or {})}
     ece_bins = _validate_ece_bins(config.get("ece_bins", 10))
-    protocol_two = stored_config.get("protocol_version") == 2 or config.get("protocol_version") == 2
+    stored_protocol_two = stored_config.get("protocol_version") == 2
+    protocol_two = stored_protocol_two or config.get("protocol_version") == 2
+    if stored_protocol_two:
+        # The stored execution grid cannot be narrowed or expanded by reanalysis options.
+        for key in ("datasets", "seeds"):
+            if key in stored_config:
+                config[key] = stored_config[key]
     frame = _read_predictions(predictions_path)
     required = {"dataset", "seed", "sample_id", "method", "y_true", "probability"}
     if not required <= set(frame.columns):

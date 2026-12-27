@@ -279,7 +279,7 @@ def duplicate_project(ident:str):
             for row in rows:
                 data=remap_resource_data(key,row['data'],source_root,remap)
                 s.add(model(id=mapping[row['id']],project_id=new.id,title=row['title'],status=row['status'],data=data))
-        for row in papers: s.add(PaperDocument(id=mapping[row['id']],project_id=new.id,title=row['title'],status=row['status'],data=remap(row['data'])))
+        for row in papers: s.add(PaperDocument(id=mapping[row['id']],project_id=new.id,title=row['title'],status=row['status'],revision=row['revision'],data=remap(row['data'])))
         for row in runs:
             run_id=mapping[row['id']]
             s.add(TaskRun(id=run_id,project_id=new.id,node_id=remap(row.get('node_id')),branch_id=remap(row.get('branch_id')),
