@@ -814,9 +814,18 @@ def _paired(request, left, right, base_config):
     return output
 
 
-def _comparisons(requests, unit_records, records, definitions):
+def _comparisons(requests, unit_records, records, definitions, observations):
     output, seen, declarations = [], {}, set()
     record_index = {_key(record): record for record in records}
+    # A legacy paired Brier contrast is an object-weighted mean of paired
+    # differences. Preserve its own run's seed support instead of comparing
+    # against the equal-seed mean pooled across unrelated runs.
+    legacy_brier_seeds = defaultdict(dict)
+    for row in observations:
+        if row['metric'] == 'brier':
+            for location in row['source_locations']:
+                if location['pointer'].startswith('/per_seed/'):
+                    legacy_brier_seeds[(location['run_id'], _key(row))][_canonical(row['seed'])] = row['value']
     group_keys = ('dataset', 'metric', 'condition', 'x')
     for item in requests:
         request = item['request']
@@ -850,6 +859,22 @@ def _comparisons(requests, unit_records, records, definitions):
             baseline_key = _key({**request, 'method': baseline})
             if candidate_key not in record_index or baseline_key not in record_index:
                 raise ValueError('A reported comparison requires supplied candidate and baseline records')
+            if metric == 'brier':
+                left = legacy_brier_seeds.get((item['run_id'], candidate_key), {})
+                right = legacy_brier_seeds.get((item['run_id'], baseline_key), {})
+                if left and left.keys() == right.keys():
+                    deltas = [left[seed] - right[seed] for seed in left]
+                    # Unknown prediction counts preclude exact reconstruction.
+                    # A common nonnegative weighting cannot reverse a unanimous
+                    # direction, even if some seeds are ties. Leave mixed or
+                    # indeterminate directions, and rounding-scale zeros, alone.
+                    tol = 1e-12
+                    if ((min(deltas) >= -tol and max(deltas) > tol and difference < -tol)
+                            or (max(deltas) <= tol and min(deltas) < -tol and difference > tol)):
+                        raise ValueError(
+                            'Reported paired Brier difference contradicts matched per-seed differences '
+                            'under common nonnegative weights; object-level scope or weighting is unresolved'
+                        )
             locations = [{'run_id': item['run_id'], 'pointer': _pointer(*item['prefix'], field)}
                          for field in ('difference', *interval_fields, 'unique_test_objects', 'paired_predictions')
                          if isinstance(request.get(field), (int, float)) and not isinstance(request.get(field), bool)]
@@ -975,7 +1000,7 @@ def build_statistical_results(runs):
     for record in records:
         record['x_label'] = axes.get('x', {}).get('label')
         record['x_unit'] = axes.get('x', {}).get('unit')
-    comparisons = _comparisons(requests, unit_records, records, definitions)
+    comparisons = _comparisons(requests, unit_records, records, definitions, observations)
     comparisons = _merge_reported(comparisons, reported_comparisons, comparison=True)
     _reconcile_families(comparisons)
     grouped = defaultdict(list)
