@@ -57,7 +57,10 @@ def test_equal_protocol_definitions_compare_directly_across_administrative_versi
     first['config']['comparison_signature']['evaluation_protocol']={'id':'initial','revision':1,'definition':definition}
     second['config']['comparison_signature']['evaluation_protocol']={'id':'renamed','revision':20,'definition':definition}
     assert assess_comparability([first,second])['directly_comparable']
-    for run in (first,second):run['config']['evaluation_context']={'classification':'independent_confirmation'}
+    for run in (first,second):
+        run['config']['evaluation_protocol_version_id']='bound-version'
+        run['config']['evaluation_context']={'protocol_version_id':'bound-version',
+            'classification':'independent_confirmation'}
     claimed=assess_comparability([first,second])
     assert claimed['held_out_confirmation_eligible'] and not claimed['independent_held_out_confirmation']
     for run in (first,second):
@@ -67,6 +70,20 @@ def test_equal_protocol_definitions_compare_directly_across_administrative_versi
     adaptive=assess_comparability([first,second])
     assert adaptive['directly_comparable'] and adaptive['evaluation_classification']=='adaptive'
     assert not adaptive['independent_held_out_confirmation']
+
+
+def test_unbound_caller_evaluation_context_is_only_exploratory(tmp_path):
+    first,second=measured(tmp_path,'a'),measured(tmp_path,'b',True)
+    for run in (first,second):
+        run['config']['evaluation_context']={'classification':'independent_confirmation','feedback_run_ids':[]}
+        run.update(verification_status='accepted',numerical_verification={'ready':True})
+    report=assess_comparability([first,second])
+    assert report['directly_comparable']
+    assert report['evaluation_classification']=='exploratory'
+    assert not report['held_out_confirmation_eligible']
+    assert not report['independent_held_out_confirmation']
+    first['config']['evaluation_protocol_version_id']='unrelated-version'
+    assert assess_comparability([first,second])['evaluation_classification']=='exploratory'
 
 
 @pytest.mark.parametrize('field',REQUIRED_FIELDS)

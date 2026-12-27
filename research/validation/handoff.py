@@ -18,9 +18,8 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 
-import numpy as np
-
-from research.validation.statistics import compare_result_files, numeric_difference, numeric_isclose, paired_csv
+from research.validation.statistics import (compare_result_files, numeric_difference, numeric_isclose,
+                                            paired_csv, paired_score, paired_unit_statistics)
 
 
 KINDS = {'numeric_compare', 'byte_compare', 'csv_integrity', 'csv_coverage', 'paired_recompute', 'data_contract'}
@@ -92,7 +91,8 @@ def validate_contract(contract):
       unique_by column and can assert additional labels or numeric values.
     * paired_recompute: source CSV, results producer JSON, unit/baseline/candidate
       columns, direction, fields={computed_field: JSON_pointer}, tolerances.
-      Five mean/improvement/count fields are required. Optional sampling declares
+      Five mean/improvement/count fields are required. Counts must match exactly;
+      tolerances apply only to continuous measurements. Optional sampling declares
       confidence, bootstrap_samples, seed, independent_units=true and requires
       ci_low/ci_high bindings. Without sampling, no CI is computed or accepted.
     """
@@ -477,14 +477,15 @@ def _csv(check, producer, verifier):
 def _data_contract(check, producer, verifier):
     """Check schema, literal units and sample partitioning of actual CSV/JSON."""
     path = _file(producer, check['source'])
-    if path.suffix.lower() == '.json':
+    is_csv = path.suffix.lower() != '.json'
+    if not is_csv:
         records = json.loads(path.read_text(), object_pairs_hook=_reject_duplicate_json_keys)
         if not isinstance(records, list): raise ValueError('Raw JSON data must be an array of records')
         columns = sorted({name for row in records if isinstance(row,dict) for name in row})
         handle = None; rows = iter(records)
     else:
         handle = path.open(newline='',encoding='utf-8-sig')
-        reader = csv.DictReader(handle); columns = reader.fieldnames or []; rows = iter(reader)
+        reader = csv.DictReader(handle, strict=True); columns = reader.fieldnames or []; rows = iter(reader)
     schemas = check['columns']; issues = []; issue_count = 0
     def issue(value):
         nonlocal issue_count
@@ -503,7 +504,8 @@ def _data_contract(check, producer, verifier):
         for index, row in enumerate(rows):
             row_count += 1
             if not isinstance(row,dict): issue({'check':'row_shape','row':index}); continue
-            if None in row or any(name not in row for name in schemas): issue({'check': 'row_shape', 'row': index})
+            if None in row or any(name not in row for name in schemas) or (is_csv and any(value is None for value in row.values())):
+                issue({'check': 'row_shape', 'row': index})
             normalized = {}
             for name, schema in schemas.items():
                 value = row.get(name)
@@ -570,10 +572,7 @@ def _paired(check, producer, verifier):
         values = []
         for column in (check['baseline_column'], check['candidate_column']):
             try:
-                value = float(row[column])
-                if not math.isfinite(value):
-                    raise ValueError()
-                values.append(value)
+                values.append(paired_score(row[column]))
             except (KeyError, TypeError, ValueError):
                 issues.append({'row': index, 'column': column, 'problem': 'Missing or nonfinite actual paired score'})
         if len(values) == 2:
@@ -581,10 +580,9 @@ def _paired(check, producer, verifier):
     if issues or not grouped:
         return {'status': 'rejected', 'issues': issues or [{'problem': 'No actual paired observations'}],
                 'verification_scope': 'Arithmetic reanalysis of actual paired observations'}
-    means = np.array([np.mean(grouped[key], axis=0) for key in sorted(grouped)])
-    sign = 1 if check['direction'] == 'lower' else -1
+    means, differences = paired_unit_statistics(grouped, check['direction'])
     measured = {'baseline_mean': float(means[:, 0].mean()), 'candidate_mean': float(means[:, 1].mean()),
-                'improvement': float(((means[:, 0] - means[:, 1]) * sign).mean()),
+                'improvement': float(differences.mean()),
                 'unit_count': len(grouped), 'observation_count': sum(len(values) for values in grouped.values())}
     if check.get('sampling'):
         sampling = check['sampling']
@@ -600,18 +598,26 @@ def _paired(check, producer, verifier):
                 'verification_scope': 'Paired recomputation result objects must not contain duplicate keys after JSON escape decoding'}
     receipts = []
     for field, pointer in check['fields'].items():
+        is_count = field in ('unit_count', 'observation_count')
         try:
             value = _resolve(expected, pointer)
-            present = isinstance(value, (int, float)) and not isinstance(value, bool)
+            present = isinstance(value, (int, float)) and (is_count or not isinstance(value, bool))
         except (KeyError, IndexError, TypeError, ValueError):
             value, present = None, False
-        finite = present and math.isfinite(value)
-        matches = finite and numeric_isclose(measured[field], value,
-            absolute_tolerance=check['absolute_tolerance'], relative_tolerance=check['relative_tolerance'])
+        absolute_tolerance = 0 if is_count else check['absolute_tolerance']
+        relative_tolerance = 0 if is_count else check['relative_tolerance']
+        if is_count:
+            # Recomputed counts are nonnegative integers. Exact equality also
+            # rejects fractional and nonfinite values without float conversion.
+            matches = present and not isinstance(value, bool) and value == measured[field]
+        else:
+            finite = present and math.isfinite(value)
+            matches = finite and numeric_isclose(measured[field], value,
+                absolute_tolerance=absolute_tolerance, relative_tolerance=relative_tolerance)
         status = 'accepted' if matches else 'rejected' if present else 'inconclusive'
         receipts.append({'field': field, 'pointer': pointer, 'original': _safe_value(value) if present else None,
                          'recomputed': measured[field], 'present': present, 'matches': matches, 'status': status,
-                         'absolute_tolerance': check['absolute_tolerance'], 'relative_tolerance': check['relative_tolerance']})
+                         'absolute_tolerance': absolute_tolerance, 'relative_tolerance': relative_tolerance})
     return {'status': _status([entry['status'] for entry in receipts]), 'source': check['source'], 'results': check['results'],
             'measured': measured, 'comparisons': receipts,
             'sampling': deepcopy(check.get('sampling')), 'unit_column': check['unit_column'],

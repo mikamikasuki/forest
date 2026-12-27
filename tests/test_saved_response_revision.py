@@ -234,6 +234,8 @@ def test_saved_response_rejects_changed_cited_source(tmp_path, citation, changed
 
     current = deepcopy(evidence)
     current['sources'][1]['title'] = 'Revised uncited notes'
+    # Evidence saved before publication details were recorded names the same source.
+    current['sources'][0]['journal'] = 'Journal of Numerical Methods'
     accepted, _, _ = draft_from_saved_response(response_path, current, tmp_path / 'accepted', **options)
     assert accepted == draft
 

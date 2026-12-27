@@ -6,9 +6,12 @@ def metric_value(metrics,path):
     value=metrics
     for part in path.strip('/').replace('/','.').split('.'):
         value=value[int(part)] if isinstance(value,list) else value[part]
-    if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value):
+    if isinstance(value,bool) or not isinstance(value,(int,float)):
         raise ValueError('Objective must resolve to a finite measured number')
-    return float(value)
+    if isinstance(value,float) and not math.isfinite(value):
+        raise ValueError('Objective must resolve to a finite measured number')
+    # Preserve exact integer counts, including values beyond binary64 precision.
+    return value
 
 def compare_trials(runs,objective):
     if not objective or not objective.get('metric'):return []

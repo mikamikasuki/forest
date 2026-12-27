@@ -39,6 +39,11 @@ state_dir = Path(os.environ["FOREST_FAKE_DOCKER_STATE"])
 args = sys.argv[1:]
 action = args[0]
 
+failing = state_dir / "failing-actions"
+if failing.exists() and action in failing.read_text().split():
+    print("Error: injected daemon stall", file=sys.stderr)
+    sys.exit(1)
+
 def state_path(ref):
     for path in state_dir.glob("*.json"):
         state = json.loads(path.read_text())
@@ -100,7 +105,7 @@ elif action == "start":
     state["State"].update(Status="running", Running=True, Paused=False, StartedAt=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
     path.write_text(json.dumps(state))
 elif action in ("pause", "unpause", "stop"):
-    path, state = state_path(args[1])
+    path, state = state_path(args[-1])
     if not state:
         print("Error: No such object", file=sys.stderr)
         sys.exit(1)
@@ -738,6 +743,59 @@ def test_live_container_executor_uses_recalculated_timeout_after_resume(tmp_path
         assert (output / "workspace" / "starts.txt").read_text() == "1"
         assert json.loads(handle_path.read_text())["container_id"] == job["container_id"]
     finally:
+        h.cleanup()
+
+
+def test_failed_log_read_stops_the_live_container_before_the_run_ends(tmp_path):
+    h = Harness(tmp_path)
+    binary_dir, state_dir = install_fake_docker(tmp_path)
+    h.env = {**h.env, "PATH": str(binary_dir) + os.pathsep + h.env["PATH"],
+             "FOREST_FAKE_DOCKER_STATE": str(state_dir)}
+    failing = state_dir / "failing-actions"
+    task = None
+
+    def task_running():
+        return psutil.pid_exists(task) and psutil.Process(task).status() != psutil.STATUS_ZOMBIE
+
+    try:
+        h.start_api()
+        h.start_worker()
+        _, node = h.project_node(seconds=4, timeout=60)
+        script = "import os,pathlib,time; pathlib.Path('task.pid').write_text(str(os.getpid())); time.sleep(60)"
+        h.request("PATCH", f"/api/nodes/{node['id']}", json={"config": {
+            "kind": "command", "command": [sys.executable, "-c", script],
+            "execution_backend": "container", "container": {"memory": "256m"}, "timeout": 60}})
+        run = h.launch(node)
+        h.running(run)
+        output = h.output(run)
+        pid_file = output / "workspace" / "task.pid"
+        task = int(wait_until(lambda: pid_file.read_text().strip() if pid_file.exists() else ""))
+
+        # The executor fails on a log read while Docker also refuses to stop the task.
+        failing.write_text("logs stop")
+        result_path = output / "container_result.json"
+        receipt = wait_until(lambda: json.loads(result_path.read_text()) if result_path.exists() else None)
+        assert (receipt["status"], receipt["stop_confirmed"]) == ("unknown", False)
+        unconfirmed = wait_until(lambda: next(
+            (r for r in [h.run(run)] if r["resource"].get("container_stop_confirmed") is False), None))
+        assert unconfirmed["status"] == "running"
+        assert "could not be confirmed stopped" in unconfirmed["error"]
+        assert json.loads((output / "result.json").read_text())["status"] == "failed"
+        assert task_running()
+
+        # The run ends once a later attempt confirms that the container stopped.
+        failing.write_text("logs")
+        ended = h.terminal(run, timeout=15)
+        assert ended["status"] == "failed", ended
+        assert "Container log read failed" in ended["error"]
+        assert ended["resource"]["container_stop_confirmed"] is True
+        receipt = json.loads(result_path.read_text())
+        assert (receipt["status"], receipt["stop_confirmed"]) == ("failed", True)
+        wait_until(lambda: not task_running())
+        assert h.worker.poll() is None
+    finally:
+        if task and psutil.pid_exists(task):
+            os.kill(task, signal.SIGKILL)
         h.cleanup()
 
 
@@ -1397,7 +1455,9 @@ def test_same_revision_retry_remains_current(actual_worker):
 
 def test_idempotent_run_budget_timeout_and_measured_resources(actual_worker):
     h = actual_worker
-    _, node = h.project_node(seconds=12, timeout=1.7, budget={"max_runs": 1, "seconds": 4, "allow_paid": False})
+    # Two timeouts must add up to more than the budget. Otherwise the last check
+    # passes only when the worker itself is slow enough to use up the rest.
+    _, node = h.project_node(seconds=12, timeout=2.2, budget={"max_runs": 1, "seconds": 4, "allow_paid": False})
     request_id = str(uuid.uuid4())
     run = h.launch(node, request_id)
     duplicate = h.launch(node, request_id)
@@ -1909,3 +1969,48 @@ def test_lineage_keeps_a_saved_file_visible_after_working_file_is_removed(actual
     assert {"path": "input.csv", "current": False, "status": "missing_from_working_workspace"} in missing["source_freshness"]
     assert any(item["path"].endswith("/workspace/input.csv") for item in missing["files"])
     assert saved.read_text() == original_content
+
+
+def test_split_preserves_explicit_first_input_actual_worker(actual_worker):
+    h = actual_worker
+    project = h.request("POST", "/api/projects", json={
+        "name": "Split output rebinding",
+        "goal": "Keep file inputs connected after splitting a producer",
+        "budget": {"max_runs": 8, "seconds": 120, "allow_paid": False},
+    })
+    graph_path = f"/api/projects/{project['id']}/graph"
+
+    def graph_command(operation, params, targets=()):
+        graph = h.request("GET", graph_path)
+        return h.request("POST", graph_path + "/commands", json={
+            "request_id": str(uuid.uuid4()), "expected_revision": graph["revision"],
+            "operation": operation, "targets": list(targets), "params": params,
+        })
+
+    def step(title, source, **fields):
+        return {"id": str(uuid.uuid4()), "type": "experiment", "title": title,
+                "config": {"kind": "command", "command": [sys.executable, "-c", source]},
+                **fields}
+
+    def run(node):
+        result = h.terminal(h.launch(node))
+        assert result["status"] == "completed", result
+        return h.output(result) / "workspace"
+
+    old = step("Old", "from pathlib import Path; Path('sample.csv').write_text('7')")
+    new = step("New", "from pathlib import Path; Path('sample.csv').write_text('99')")
+    script = "from pathlib import Path; Path('checked.txt').write_text(Path('input.csv').read_text())"
+    binding = {"node_id": old["id"], "path": "sample.csv", "destination": "input.csv"}
+    original = step("Original", script, inputs=[binding])
+    for node in (old, new, original):
+        graph_command("add_node", node)
+    run(old)
+    run(new)
+    assert (run(original) / "checked.txt").read_text() == "7"
+    replacement = {**binding, "node_id": new["id"]}
+    first, last = [step(title, script, inputs=[replacement]) for title in ("First", "Last")]
+    result = graph_command("split_node", {"parts": [first, last]}, [original["id"]])
+    nodes = {node["id"]: node for node in result["graph"]["nodes"]}
+    for node in (first, last):
+        assert nodes[node["id"]]["inputs"] == [replacement]
+        assert (run(node) / "checked.txt").read_text() == "99"

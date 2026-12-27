@@ -319,3 +319,35 @@ def test_provider_complete_and_truncation_growth_use_same_schema(monkeypatch, na
     assert result['text'] == '{"ok":true}'
     assert [request['max_output_tokens'] for request in requests] == [1000, 1500]
     assert all(request.get('tools') == tools for request in requests)
+
+
+@pytest.mark.parametrize('total', [257, 10**12])
+def test_oversized_chunk_total_is_rejected_before_it_is_recorded(tmp_path, total):
+    class Provider:
+        api = 'chat_completions'
+        native_tools = False
+        config = {'working_context_chars': 2500, 'adaptive_output_fallback_tokens': 256}
+
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise ProviderError('provider truncated JSON', code='incomplete_response',
+                    incomplete_reason='max_output_tokens', usage=None, requested_output_tokens=256)
+            index, count = (0, total) if self.calls == 2 else (self.calls - 3, 2)
+            envelope = {'_forest_chunk': {'index': index, 'total': count},
+                        'content': {'ideas': [{'id': str(index)}]}}
+            text = json.dumps({'tool': 'submit_result', 'arguments': {'result_json': json.dumps(envelope)}})
+            return {'text': text, 'usage': None, 'model': 'contract-model',
+                    'request_id': f'req-{self.calls}', 'elapsed': 0.01}
+
+    provider = Provider()
+    proposal, aggregate = context_model_json(provider,
+        [{'role': 'system', 'content': 'Return the complete ideas JSON.'},
+         {'role': 'user', 'content': 'x' * 5000}], tmp_path / 'planner', char_hint=2500)
+    assert proposal == {'ideas': [{'id': '0'}, {'id': '1'}]}
+    saved = json.loads((Path(aggregate['context_session_path']) / 'session.json').read_text(encoding='utf-8'))
+    assert 'must not exceed 256' in saved['format_errors'][0]['error']
+    assert saved['output_split_recovery']['total'] == 2

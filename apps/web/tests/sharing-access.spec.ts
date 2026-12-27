@@ -131,3 +131,65 @@ test("actual cross-origin permission rejection shows a durable error instead of 
   ).toHaveCount(0);
   await expect(page.locator(".project-card")).toHaveCount(0);
 });
+
+test("owner manages a share after reloading", async ({
+  page,
+  browser,
+  request,
+}) => {
+  const created = await request.post("/api/projects", {
+    data: {
+      name: `Anonymous share ${Date.now()}`,
+      mode: "manual",
+      budget: { allow_paid: false },
+    },
+  });
+  expect(created.ok()).toBeTruthy();
+  const project = await created.json();
+  try {
+    const graph = await (
+      await request.get(`/api/projects/${project.id}/graph`)
+    ).json();
+    const added = await request.post(
+      `/api/projects/${project.id}/graph/commands`,
+      {
+        data: {
+          request_id: crypto.randomUUID(),
+          expected_revision: graph.revision,
+          operation: "add_node",
+          params: { type: "idea", title: "Explicit public node", config: {} },
+        },
+      },
+    );
+    expect(added.ok()).toBeTruthy();
+    const node = (await added.json()).graph.nodes.find(
+      (item: any) => item.title === "Explicit public node",
+    );
+    await page.goto(`/projects/${project.id}/overview`);
+    const open = page.getByRole("button", { name: "Read-only share" });
+    await open.click();
+    await page.getByRole("checkbox", { name: node.title }).check();
+    await page.getByRole("button", { name: "Create read-only link" }).click();
+    const url = page.getByLabel("Read-only share URL");
+    await expect(url).toBeVisible();
+    const publicUrl = await url.inputValue();
+    await page.reload();
+    await open.click();
+    await expect(url).toHaveCount(0);
+    const visitor = await browser.newPage();
+    await visitor.setExtraHTTPHeaders({ "x-forwarded-for": "192.0.2.10" });
+    await visitor.goto(publicUrl);
+    await expect(
+      visitor.getByRole("heading", { name: node.title }),
+    ).toBeVisible();
+    await page
+      .getByRole("button", { name: "Revoke share", exact: true })
+      .click({ timeout: 6000 });
+    await expect(page.getByText("Revoked", { exact: true })).toBeVisible();
+    await visitor.reload();
+    await expect(visitor.getByRole("alert")).toContainText("Share unavailable");
+    await visitor.close();
+  } finally {
+    await request.delete(`/api/projects/${project.id}`);
+  }
+});

@@ -18,6 +18,7 @@ def assert_admission_blocks_worker(h, run):
 @pytest.mark.parametrize(('purpose', 'confirmation'), [
     ('raw_data', None), ('comparison', None), ('major_claim', 'independent_confirmation'),
     ('major_claim', 'adaptive'), ('major_claim', 'legacy'),
+    ('major_claim', 'unbound_context'),
 ])
 def test_actual_purpose_handoff_and_changed_evidence(intervention_harness, purpose, confirmation):
     h = intervention_harness
@@ -39,6 +40,8 @@ def test_actual_purpose_handoff_and_changed_evidence(intervention_harness, purpo
                   'comparison': signature, 'research_phase': 'confirmation' if index == 2 else 'selection'}
         if confirmation and index < 2:
             config['evaluation_protocol_version_id'] = selection['id']
+        elif confirmation == 'unbound_context':
+            config['evaluation_context'] = {'classification': 'independent_confirmation', 'feedback_run_ids': []}
         elif confirmation and confirmation != 'legacy':
             protocol = {'definition': definition, 'classification': 'independent_confirmation'}
             if confirmation == 'adaptive':
@@ -73,6 +76,10 @@ Path('metrics.json').write_text(json.dumps({'score':sum(i*i for i in range(500))
             context = source['config'].get('evaluation_context')
             if confirmation == 'legacy':
                 assert context is None
+            elif confirmation == 'unbound_context':
+                assert context['classification'] == 'independent_confirmation'
+                assert context['feedback_run_ids'] == []
+                assert 'protocol_version_id' not in context
             else:
                 assert context['classification'] == confirmation
                 assert context['feedback_run_ids'] == ([sources[0]['id']] if confirmation == 'adaptive' else [])
@@ -93,7 +100,7 @@ Path('metrics.json').write_text(json.dumps({'score':sum(i*i for i in range(500))
         assert current['verification_status'] == 'accepted' and current['numerical_coverage']['ready'], current
         assert current['goal_applicability']['ready'], current
         assert admitted['comparison']['evaluation_classification'] == 'exploratory'
-    if confirmation in ('adaptive', 'legacy'):
+    if confirmation in ('adaptive', 'legacy', 'unbound_context'):
         assert not admitted['ready'], admitted
         assert 'independent held-out evaluation' in admitted['failures'][0]
         assert_admission_blocks_worker(h, consumed)

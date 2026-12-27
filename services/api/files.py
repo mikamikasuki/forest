@@ -135,6 +135,25 @@ def _restore_file_publication(path, backup, existed):
     if existed: backup.replace(path)
     else: path.unlink(missing_ok=True)
 
+@contextmanager
+def _session_with_moves():
+    """Undo recorded workspace moves when their transaction does not commit."""
+    moves=[]; flush_completed=False
+    try:
+        with Session.begin() as s:
+            yield s,moves
+            s.flush()
+            flush_completed=True
+    except Exception as exc:
+        if not flush_completed or _is_definite_commit_abort(exc):
+            try:
+                for original,current in moves: current.rename(original)
+            except OSError as restore_error:
+                raise RuntimeError(
+                    'File transaction aborted and file compensation failed'
+                ) from restore_error
+        raise
+
 def _invalidate_library_sources_for_file(s, project_id, path, *, include_descendants=False):
     """Invalidate extracted text when a backing PDF changes or disappears."""
     root=project_dir(project_id).resolve()
@@ -203,7 +222,7 @@ def _publish_file(ident,relative,path,temporary,backup,origin,expected_revision=
                     temporary.replace(path); published=True
                     revision.revision=actual+1
                     revision.origin=origin
-                    if origin=='user_edited':
+                    if origin=='user_edited' or (origin=='user_import' and content is not None):
                         from .paper_state import sync_working_file_edit
                         sync_working_file_edit(s,ident,relative,content)
                     if origin=='user_import':
@@ -430,7 +449,8 @@ def write_file(ident:str,body:FileWrite):
 def delete_file(ident:str,path:str):
     root=validate_project(ident); p=safe_path(root,path,True)
     if p==root: error('INVALID_PATH','Cannot remove the project root with a file operation')
-    with file_publication_lock(ident,path), Session.begin() as s:
+    trash=root/('.forest-delete-'+uid())
+    with file_publication_lock(ident,path), _session_with_moves() as (s,moves):
         from services.worker.scheduler import _lock_project
         _lock_project(s,ident);editable_workspace(s,ident,p)
         # FileRevision paths use the same native relative spelling as read/write.
@@ -443,8 +463,7 @@ def delete_file(ident:str,path:str):
         else:
             removed_paths={relative}
         _invalidate_library_sources_for_file(s,ident,p,include_descendants=is_directory)
-        if is_directory: shutil.rmtree(p)
-        else: p.unlink()
+        p.rename(trash);moves.append((p,trash))
         prefix=relative.rstrip(os.sep)+os.sep
         revisions={rev.path:rev for rev in s.scalars(
             select(FileRevision).where(FileRevision.project_id==ident).with_for_update()
@@ -466,11 +485,14 @@ def delete_file(ident:str,path:str):
         for removed_path in sorted(removed_paths | {relative}):
             touch_dependents(s,ident,removed_path)
         managed_change(s,ident,relative,'owner_editor')
+    # Reached only after commit; a failed or uncertain commit keeps the data.
+    if is_directory: shutil.rmtree(trash)
+    else: trash.unlink()
     return {'deleted':path}
 @router.post('/api/projects/{ident}/file/rename')
 def rename_file(ident:str,body:dict=Body(...)):
     root=validate_project(ident); src=safe_path(root,body['path'],True); dst=safe_path(root,body['new_path'])
-    with file_publication_lock(ident,body["path"]), Session.begin() as s:
+    with file_publication_lock(ident,body["path"]), _session_with_moves() as (s,moves):
         from services.worker.scheduler import _lock_project
         _lock_project(s,ident);editable_workspace(s,ident,src);editable_workspace(s,ident,dst)
         if dst.exists(): error('FILE_EXISTS','Destination already exists',409)
@@ -535,19 +557,29 @@ def rename_file(ident:str,body:dict=Body(...)):
         destination_revision=s.scalar(select(FileRevision.revision).where(
             FileRevision.project_id==ident,FileRevision.path==new_relative
         )) or 0
-        dst.parent.mkdir(parents=True,exist_ok=True);src.rename(dst)
+        dst.parent.mkdir(parents=True,exist_ok=True);src.rename(dst);moves.append((src,dst))
         touch_dependents(s,ident,relative)
         managed_change(s,ident,relative,'owner_editor');managed_change(s,ident,new_relative,'owner_editor')
     return {'path':body['new_path'],'revision':destination_revision}
+# No scripts and an opaque origin; a report keeps its own styles and images.
+_INERT_DOCUMENT="sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:"
+
 @router.get('/api/projects/{ident}/download')
 def download_file(ident:str,path:str):
     p=safe_path(validate_project(ident),path,True)
     if not p.is_file(): error('NOT_FILE','Choose a file')
-    return FileResponse(p,filename=p.name,content_disposition_type='inline')
+    response=FileResponse(p,filename=p.name,content_disposition_type='inline')
+    # A task or an imported project can write any file here, and HTML, SVG or
+    # XML opened in a tab would run its scripts with the owner's session.
+    # Browsers show PDFs in a viewer of their own, which a sandbox blocks.
+    if response.media_type!='application/pdf':
+        response.headers['Content-Security-Policy']=_INERT_DOCUMENT
+    return response
 @router.post('/api/projects/{ident}/upload')
 async def upload(ident:str,file:UploadFile=File(...),directory:str='uploads',overwrite:bool=True):
     root=validate_project(ident); p=safe_path(root,directory+'/'+Path(file.filename or 'upload').name)
     relative=str(p.relative_to(root.resolve()))
+    manuscript=relative in ('paper/paper.tex','paper/references.bib')
     total=0; temporary=root/('.forest-upload-'+uid()+'.tmp')
     backup=root/('.forest-upload-'+uid()+'.backup')
     out=temporary.open('xb')
@@ -557,13 +589,47 @@ async def upload(ident:str,file:UploadFile=File(...),directory:str='uploads',ove
                 total+=len(chunk)
                 if total>settings.max_upload_mb*1024*1024: error('UPLOAD_TOO_LARGE','Upload exceeds configured limit',413)
                 out.write(chunk)
+        content=None
+        if manuscript:
+            try:
+                content=temporary.read_text(encoding='utf-8')
+            except UnicodeDecodeError:
+                error('BINARY_MANUSCRIPT','Manuscript source and bibliography uploads must be UTF-8 text.',422,
+                      'Convert the file to UTF-8 or import it through the supported manuscript workflow.')
         await run_in_threadpool(
-            _publish_file,ident,relative,p,temporary,backup,'user_import',overwrite=overwrite
+            _publish_file,ident,relative,p,temporary,backup,'user_import',overwrite=overwrite,content=content
         )
     finally:
         temporary.unlink(missing_ok=True)
         backup.unlink(missing_ok=True)
     return {'path':relative,'size':total,'origin':'user_import'}
+
+def _without_task_environment(value,config=False):
+    """Copy an exported record without the environments that start its tasks.
+
+    Task environments may hold API tokens. They are stored as `env` in run and
+    node configurations (also under `remote`) and beside the command of an agent
+    process. Any other `env` key, such as a setting inside an experiment
+    configuration, is research data and stays.
+    """
+    if isinstance(value,list): return [_without_task_environment(item) for item in value]
+    if not isinstance(value,dict): return value
+    launches_task=config or 'command' in value
+    return {key:_without_task_environment(item,key in ('config','remote','launch_arguments'))
+            for key,item in value.items() if not (launches_task and key in ('env','env_json'))}
+
+# The import refuses more than this, so an export stops at it as well.
+_ARCHIVE_MAX_UNCOMPRESSED_BYTES=500*1024*1024
+
+def _require_importable(archive):
+    """Stop an export that the import of the same server would refuse."""
+    members=archive.infolist()
+    if len(members)>settings.max_project_archive_members:
+        error('EXPORT_ARCHIVE_TOO_LARGE',
+              f'The export has more than the {settings.max_project_archive_members} files an import accepts. Select fewer files to export.',413)
+    if sum(x.file_size for x in members)>_ARCHIVE_MAX_UNCOMPRESSED_BYTES:
+        error('EXPORT_ARCHIVE_TOO_LARGE',
+              'The exported files exceed the 500 MiB uncompressed import limit. Select fewer files to export.',413)
 
 def project_export(s,p,selection=None):
     root=project_dir(p.id); out=io.BytesIO(); project=asdict(p); project.pop('graph_meta',None)
@@ -577,9 +643,13 @@ def project_export(s,p,selection=None):
     from services.interventions.history import export_history
     from services.research_evolution.history import export_evolution
     from services.interventions.origin_history import export_origins
-    payload={'format':'forest-project-v1','project':project,'graph':graph,'resources':resources,'papers':papers,'runs':runs,
+    payload={'format':'forest-project-v1',**_without_task_environment({'project':project,'graph':graph}),
+             'resources':resources,'papers':papers,'runs':_without_task_environment(runs),
              'workspace_origins':export_origins(root),'workspace_origin_root':str(root.resolve()),
-             **export_history(s,p.id),**export_evolution(s,p.id)}
+             **_without_task_environment(export_history(s,p.id)),**export_evolution(s,p.id)}
+    # Saved by the worker beside a run's outputs; both repeat task environments.
+    task_records={f"{run['output_path']}/{name}" for run in runs if run.get('output_path')
+                  for name in ('task_config.json','agent_job_bindings.json')}
     with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
         z.writestr('forest-project.json',json.dumps(payload,ensure_ascii=False,indent=2))
         for f in root.rglob('*'):
@@ -589,12 +659,28 @@ def project_export(s,p,selection=None):
                 size=f.stat().st_size
                 if size>_EXPORT_MAX_FILE_BYTES:
                     error('EXPORT_FILE_TOO_LARGE',f'Cannot export {rel}: file exceeds 100 MiB limit',413)
+                if f.relative_to(root).as_posix() in task_records:
+                    # An unreadable record is left out.
+                    try: record=json.loads(f.read_text())
+                    except (ValueError,UnicodeDecodeError): continue
+                    z.writestr('files/'+rel,json.dumps(_without_task_environment(record,f.name=='task_config.json'),
+                                                       ensure_ascii=False,indent=2))
+                    continue
                 z.write(f,'files/'+rel)
             elif f.is_file() and not f.is_symlink() and f.name=='config.json' and not any(part.startswith('.') for part in f.relative_to(root).parts):
                 if selection and not any(rel.startswith(x) for x in selection): continue
                 try:
-                    value=json.loads(f.read_text()); value.pop('provider_snapshot',None); value.pop('credential_ref',None); z.writestr('files/'+rel,json.dumps(value))
-                except (ValueError,UnicodeDecodeError): pass
+                    value=json.loads(f.read_text(encoding='utf-8'))
+                except (ValueError,UnicodeDecodeError):
+                    error(
+                        'EXPORT_INVALID_CONFIG_JSON',
+                        f'Cannot export {f.relative_to(root).as_posix()}: config.json must be valid UTF-8 JSON so credentials can be sanitized.',
+                        422,
+                        'Repair or remove this file, or select other paths to export.',
+                    )
+                if isinstance(value,dict): value.pop('provider_snapshot',None); value.pop('credential_ref',None)
+                z.writestr('files/'+rel,json.dumps(value))
+    _require_importable(z)
     return out.getvalue()
 @router.post('/api/projects/{ident}/export')
 def export_project(ident:str,body:dict=Body(default={})):
@@ -607,6 +693,9 @@ def export_project(ident:str,body:dict=Body(default={})):
     with file_publication_lock(ident,''), Session() as s:
         p=get(s,Project,ident)
         data=project_export(s,p,paths)
+    if len(data)>settings.max_upload_mb*1024*1024:
+        error('EXPORT_ARCHIVE_TOO_LARGE',
+              f'Exported ZIP exceeds the {settings.max_upload_mb} MiB import limit. Select fewer files to export.',413)
     return Response(data,media_type='application/zip',headers={'Content-Disposition':'attachment; filename="forest-project.zip"'})
 
 def imported_run_timestamp(value, fallback=None):
@@ -660,7 +749,7 @@ async def import_project(file:UploadFile=File(...)):
     mode=orig.get('mode','assisted')
     if mode not in ('auto','assisted','manual'):
         error('INVALID_ARCHIVE','Project mode must be auto, assisted, or manual')
-    if sum(x.file_size for x in member_infos)>500*1024*1024: error('ARCHIVE_TOO_LARGE','Uncompressed archive exceeds 500 MB',413)
+    if sum(x.file_size for x in member_infos)>_ARCHIVE_MAX_UNCOMPRESSED_BYTES: error('ARCHIVE_TOO_LARGE','Uncompressed archive exceeds 500 MB',413)
     for info in member_infos:
         if info.filename.startswith('/') or '..' in Path(info.filename).parts or (info.external_attr>>16)&0o170000==0o120000: error('UNSAFE_ARCHIVE','Archive contains unsafe paths or symbolic links')
     # Multiple archive members must not resolve to one destination; the later

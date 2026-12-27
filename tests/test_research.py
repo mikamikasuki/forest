@@ -224,6 +224,18 @@ def test_manuscript_checker_finds_missing_and_stale_bindings(tmp_path):
     assert codes == {"missing_citation", "missing_figure", "placeholder", "stale_metric"}
 
 
+@pytest.mark.parametrize("citation", [
+    r"\citep[p.~3]{present,absent}", r"\citep[see][p.~3]{present, absent}", r"\citep[see][]{absent}",
+    r"\citet*{absent}", r"\citealp*[e.g.,][]{absent}", "\\citep[see]\n[p.~3]{absent}",
+])
+def test_manuscript_checker_reads_citations_with_notes_and_stars(tmp_path, citation):
+    (tmp_path / "references.bib").write_text("@article{present,title={Example}}")
+    (tmp_path / "paper.tex").write_text(citation)
+    assert check_paper(tmp_path)["issues"] == [{"code": "missing_citation", "message": "absent"}]
+    (tmp_path / "paper.tex").write_text(citation.replace("absent", "present"))
+    assert check_paper(tmp_path)["issues"] == []
+
+
 def test_bibliography_nested_braces_and_ris():
     imported = import_bibliography('@article{k, title={A {nested} title}, author={Smith, Jane}, year={2024}}')
     assert imported[0]["citation_key"] == "k"

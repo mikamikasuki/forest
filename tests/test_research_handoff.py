@@ -453,6 +453,96 @@ def test_paired_expected_numerical_result_cannot_be_fabricated(workspaces):
     assert next(receipt for receipt in result['checks'][0]['comparisons'] if receipt['field'] == 'unit_count')['recomputed'] == 3
 
 
+def test_paired_recompute_rejects_false_sample_counts_with_absolute_tolerance(workspaces):
+    producer, verifier = workspaces
+    (producer / 'paired.csv').write_text('patient,baseline,candidate\na,10,9\nb,10,9\n')
+    actual = {'baseline_mean': 10, 'candidate_mean': 9, 'improvement': 1,
+              'unit_count': 3, 'observation_count': 3}
+    write_json(producer / 'metrics.json', actual)
+    check = contract(paired_check(absolute_tolerance=1))
+
+    result = check_contract(check, producer, verifier)
+    assert result['verification_status'] == 'rejected'
+    receipts = {receipt['field']: receipt for receipt in result['checks'][0]['comparisons']}
+    assert receipts['unit_count']['status'] == receipts['observation_count']['status'] == 'rejected'
+
+    actual.update(unit_count=2, observation_count=2)
+    write_json(producer / 'metrics.json', actual)
+    assert check_contract(check, producer, verifier)['verification_status'] == 'accepted'
+
+
+@pytest.mark.parametrize('field', ['unit_count', 'observation_count'])
+@pytest.mark.parametrize('claimed,absolute,relative', [
+    (3, 1, 0), (3, 0, .5), (2.5, 1, 0), (-1, 3, 0),
+    (True, 1, 0), (10**400, 1, 0),
+])
+def test_paired_recompute_counts_are_exact_even_with_score_tolerance(workspaces, field, claimed, absolute, relative):
+    producer, verifier = workspaces
+    (producer / 'paired.csv').write_text('patient,baseline,candidate\np1,10,8\np2,6,4\n')
+    actual = {'baseline_mean': 8, 'candidate_mean': 6, 'improvement': 2,
+              'unit_count': 2, 'observation_count': 2}
+    actual[field] = claimed
+    write_json(producer / 'metrics.json', actual)
+
+    result = check_contract(contract(paired_check(absolute_tolerance=absolute, relative_tolerance=relative)),
+                            producer, verifier)
+
+    assert result['verification_status'] == 'rejected'
+    receipts = {receipt['field']: receipt for receipt in result['checks'][0]['comparisons']}
+    assert receipts[field]['status'] == 'rejected'
+    assert receipts[field]['original'] == claimed
+    assert receipts[field]['recomputed'] == 2
+    assert receipts[field]['matches'] is False
+    assert receipts[field]['absolute_tolerance'] == receipts[field]['relative_tolerance'] == 0
+    assert all(receipt['status'] == 'accepted' for name, receipt in receipts.items() if name != field)
+
+
+@pytest.mark.parametrize('absolute,relative', [(0.1, 0), (0, .02)])
+def test_paired_recompute_exact_counts_preserve_score_tolerances(workspaces, absolute, relative):
+    producer, verifier = workspaces
+    (producer / 'paired.csv').write_text('patient,baseline,candidate\np1,10.1,7.1\np2,6.2,5.2\n')
+    write_json(producer / 'metrics.json', {'baseline_mean': 8.2, 'candidate_mean': 6.15,
+                                           'improvement': 2, 'unit_count': 2, 'observation_count': 2.0})
+    result = check_contract(contract(paired_check(absolute_tolerance=absolute, relative_tolerance=relative)),
+                            producer, verifier)
+
+    assert result['verification_status'] == 'accepted'
+    receipts = {receipt['field']: receipt for receipt in result['checks'][0]['comparisons']}
+    assert receipts['baseline_mean']['original'] != receipts['baseline_mean']['recomputed']
+    assert receipts['baseline_mean']['absolute_tolerance'] == absolute
+    assert receipts['baseline_mean']['relative_tolerance'] == relative
+    for field in ('unit_count', 'observation_count'):
+        assert receipts[field]['matches'] is True
+        assert receipts[field]['absolute_tolerance'] == receipts[field]['relative_tolerance'] == 0
+
+
+def test_paired_recompute_rejects_boolean_equal_to_actual_count(workspaces):
+    producer, verifier = workspaces
+    (producer / 'paired.csv').write_text('patient,baseline,candidate\np1,10,8\n')
+    write_json(producer / 'metrics.json', {'baseline_mean': 10, 'candidate_mean': 8, 'improvement': 2,
+                                           'unit_count': True, 'observation_count': 1})
+    result = check_contract(contract(paired_check()), producer, verifier)
+
+    assert result['verification_status'] == 'rejected'
+    receipt = next(entry for entry in result['checks'][0]['comparisons'] if entry['field'] == 'unit_count')
+    assert receipt['status'] == 'rejected'
+    assert receipt['matches'] is False
+
+
+def test_paired_recompute_missing_count_remains_inconclusive(workspaces):
+    producer, verifier = workspaces
+    actual = paired_files(producer)
+    del actual['unit_count']
+    write_json(producer / 'metrics.json', actual)
+
+    result = check_contract(contract(paired_check(absolute_tolerance=1)), producer, verifier)
+
+    assert result['verification_status'] == 'inconclusive'
+    receipt = next(entry for entry in result['checks'][0]['comparisons'] if entry['field'] == 'unit_count')
+    assert receipt['present'] is False
+    assert receipt['status'] == 'inconclusive'
+
+
 @pytest.mark.parametrize('label,record,expected_key', [
     ('conflicting selected metric', '{"baseline_mean":999,"baseline_mean":8,"candidate_mean":5.666666666666667,"improvement":2.3333333333333335,"unit_count":3,"observation_count":4}', 'baseline_mean'),
     ('equal selected metric', '{"baseline_mean":8,"baseline_mean":8,"candidate_mean":5.666666666666667,"improvement":2.3333333333333335,"unit_count":3,"observation_count":4}', 'baseline_mean'),
@@ -637,3 +727,45 @@ def test_csv_coverage_still_requires_nonempty_expected_matrix(workspaces, expect
     producer, verifier = workspaces
     with pytest.raises(ValueError, match='nonempty expected matrix'):
         check_contract(contract(csv_check(expected=expected)), producer, verifier)
+
+
+def _nullable_csv_data_contract():
+    return {
+        'id': 'raw-data-csv', 'kind': 'data_contract', 'source': 'data.csv', 'units_file': 'units.json',
+        'identity_columns': ['id', 'measurement'],
+        'columns': {
+            'id': {'type': 'string', 'nullable': False},
+            'measurement': {'type': 'integer', 'nullable': False, 'unit': 'dimensionless'},
+            'split': {'type': 'string', 'nullable': False},
+            'value': {'type': 'number', 'nullable': True, 'unit': 'kg'},
+        },
+        'split': {'column': 'split', 'identity_columns': ['id'], 'expected_counts': {'train': 1, 'test': 1}},
+    }
+
+
+def test_raw_data_csv_contract_rejects_short_rows_and_unterminated_quotes(workspaces):
+    producer, verifier = workspaces
+    write_json(producer / 'units.json', {'units': {'measurement': 'dimensionless', 'value': 'kg'}})
+    check = _nullable_csv_data_contract()
+
+    # Short row omitting a trailing nullable field must be rejected as row_shape.
+    (producer / 'data.csv').write_text('id,measurement,split,value\ns1,0,train,1\ns2,0,test\n')
+    short_result = check_contract(contract(check), producer, verifier)
+    assert short_result['verification_status'] == 'rejected'
+    assert 'row_shape' in {entry['check'] for entry in short_result['checks'][0]['issues']}
+
+    # Unterminated quoted field must not be accepted as a valid measurement.
+    (producer / 'data.csv').write_text('id,measurement,split,value\ns1,0,train,1\ns2,0,test,"2')
+    malformed_result = check_contract(contract(check), producer, verifier)
+    assert malformed_result['verification_status'] in ('rejected', 'inconclusive')
+
+    # Explicitly delimited empty nullable cell remains legal.
+    (producer / 'data.csv').write_text('id,measurement,split,value\ns1,0,train,1\ns2,0,test,\n')
+    empty_cell_result = check_contract(contract(check), producer, verifier)
+    assert empty_cell_result['verification_status'] == 'accepted', empty_cell_result
+    assert empty_cell_result['checks'][0]['nullable_counts'] == {'value': 1}
+
+    # Properly closed quoted multiline field remains legal.
+    (producer / 'data.csv').write_text('id,measurement,split,value\n"s1\nline2",0,train,1\ns2,0,test,2\n')
+    multiline_result = check_contract(contract(check), producer, verifier)
+    assert multiline_result['verification_status'] == 'accepted', multiline_result

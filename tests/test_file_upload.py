@@ -800,6 +800,43 @@ def case_rename_and_delete_wait_for_failed_publication_recovery(client):
     assert not list(root.rglob('.forest-upload-*'))
 
 
+def case_aborted_delete_and_rename_keep_files(client):
+    from sqlalchemy import event
+    from services.api.db import Session
+
+    _, root, upload_endpoint = project_files(client)
+    project_url = upload_endpoint.removesuffix('/upload')
+    endpoint = project_url + '/file'
+    paths = ['uploads/single.txt', 'uploads/folder/nested.txt']
+    saved = {path: ok(client.put(endpoint, json={'path': path, 'content': path, 'expected_revision': 0}))
+             for path in paths}
+
+    def fail_commit(session):
+        raise sqlite3.IntegrityError('injected definite commit abort')
+
+    operations = [
+        lambda target: client.delete(endpoint, params={'path': target}),
+        lambda target: client.post(endpoint + '/rename', json={'path': target, 'new_path': 'uploads/moved'}),
+    ]
+    for operation in operations:
+        for target in ('uploads/single.txt', 'uploads/folder'):
+            event.listen(Session.class_, 'before_commit', fail_commit)
+            try:
+                with pytest.raises(sqlite3.IntegrityError, match='injected definite commit'):
+                    operation(target)
+            finally:
+                event.remove(Session.class_, 'before_commit', fail_commit)
+            assert not (root / 'uploads/moved').exists()
+            for path in paths:
+                current = ok(client.get(endpoint, params={'path': path}))
+                assert (current['content'], current['revision']) == (path, saved[path]['revision'])
+            assert not list(root.rglob('.forest-delete-*'))
+
+    ok(client.delete(endpoint, params={'path': 'uploads/folder'}))
+    assert not (root / 'uploads/folder').exists()
+    assert not list(root.rglob('.forest-delete-*'))
+
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 

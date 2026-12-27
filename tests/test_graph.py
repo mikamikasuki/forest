@@ -150,6 +150,30 @@ def test_readding_dependency_keeps_completed_results_current(tmp_path):
     assert get(new_dependency["graph"], "c")["results_current"] is False
 
 
+@pytest.mark.parametrize("params", [
+    {"source": "other", "target": "b"},
+    {"source": "a", "target": "b", "relation": "consumes"},
+])
+def test_removing_missing_dependency_keeps_completed_results_current(tmp_path, params):
+    g = graph()
+    for nid in ("b", "c"):
+        get(g, nid).update(execution_status="completed", deliverable_status="available",
+                           results_current=True, needs_rerun=False,
+                           outputs=[{"path": f"results/{nid}.json", "revision": 0}])
+
+    cmd = {**command(g, "remove_dependency", **params), "run": True}
+    result = GraphCommandService(g, tmp_path).apply(cmd)
+    assert result["graph"]["edges"] == g["edges"]
+    assert result["graph"]["nodes"] == g["nodes"]
+    assert result["impact"]["affected_nodes"] == []
+    assert result["run_nodes"] == []
+
+    removed = apply(g, tmp_path, "remove_dependency", source="a", target="b")
+    assert "b" in removed["impact"]["rerun_nodes"]
+    assert get(removed["graph"], "b")["results_current"] is False
+    assert get(removed["graph"], "c")["results_current"] is False
+
+
 def test_canvas_and_title_do_not_run_experiments(tmp_path):
     g = graph()
     for patch in ({"position": {"x": 42, "y": 6}}, {"title": "A clear name"}):
@@ -214,6 +238,61 @@ def test_forks_are_independent_with_data_references(tmp_path):
     (candidate / "model.py").write_text("candidate")
     assert (tmp_path / "model.py").read_text() == "baseline"
     assert (tmp_path / fork["base_workspace"] / "model.py").read_text() == "baseline"
+
+
+def cloned_input(result):
+    clones = {n["forked_from"]: n for n in result["graph"]["nodes"] if n.get("forked_from")}
+    reference, = clones["b"]["inputs"]
+    assert reference["node_id"] == clones["a"]["id"]
+    assert clones["a"]["revision"] == 0
+    return clones, reference
+
+
+@pytest.mark.parametrize("operation, params", [
+    ("fork_branch", {"include_descendants": True}),
+    ("clone_subtree", {"destination_branch_id": "main"}),
+])
+def test_a_clone_pins_its_input_to_the_cloned_producer(tmp_path, operation, params):
+    (tmp_path / "score.csv").write_text("score\n1\n")
+    g = graph()
+    get(g, "a")["revision"] = 3
+    pin = {"node_id": "a", "branch_id": "main", "revision": 3, "path": "score.csv"}
+    get(g, "b")["inputs"] = [pin]
+
+    result = apply(g, tmp_path, operation, ["a"], **params)
+
+    clones, reference = cloned_input(result)
+    branch_id = clones["b"]["branch_id"]
+    assert reference == {"node_id": clones["a"]["id"], "branch_id": branch_id, "revision": 0, "path": "score.csv"}
+    resolved = ArtifactResolver(tmp_path, result["graph"]).resolve(reference, branch_id)
+    assert resolved["available"] and not resolved["stale"]
+    assert not result["impact"]["input_bindings_required"]
+    assert get(result["graph"], "b")["inputs"] == [pin]
+
+
+@pytest.mark.parametrize("pinned", [0, 2])
+def test_a_clone_of_an_outdated_input_needs_review(tmp_path, pinned):
+    g = graph()
+    get(g, "a")["revision"] = 3
+    get(g, "b")["inputs"] = [{"node_id": "a", "branch_id": "main", "revision": pinned, "path": "score.csv"}]
+
+    result = apply(g, tmp_path, "fork_branch", ["a"], include_descendants=True)
+
+    clones, reference = cloned_input(result)
+    assert reference["needs_rebinding"]
+    assert [item["node_id"] for item in result["impact"]["input_bindings_required"]] == [clones["b"]["id"]]
+
+
+def test_a_fork_keeps_the_pin_of_a_producer_outside_it(tmp_path):
+    g = graph()
+    get(g, "a")["revision"] = 3
+    pin = {"node_id": "a", "branch_id": "main", "revision": 3, "path": "score.csv"}
+    get(g, "b")["inputs"] = [pin]
+
+    updated = apply(g, tmp_path, "fork_branch", ["b"])["graph"]
+
+    fork = next(n for n in updated["nodes"] if n.get("forked_from") == "b")
+    assert fork["inputs"] == [pin]
 
 
 def test_nested_fork_keeps_inherited_data_references(tmp_path):
@@ -442,6 +521,25 @@ def test_merge_local_file_and_reference_to_it_preserves_reference(tmp_path):
     assert (tmp_path / bindings[0]["source_path"]).read_text() == "shared observations"
 
 
+def test_insert_before_moves_the_branch_root_to_the_new_step(tmp_path):
+    g = graph()
+    g["nodes"].append(node("z", branch="side"))
+    g["branches"].append({"id": "side", "name": "Side", "workspace": ".", "status": "active", "root_node_id": "z", "config": {}})
+
+    def roots(value):
+        return {branch["id"]: branch["root_node_id"] for branch in value["branches"]}
+
+    for operation, target in [("insert_before", "b"), ("insert_after", "a")]:
+        inner = apply(g, tmp_path, operation, [target], node={"id": "new"})["graph"]
+        assert roots(inner) == {"main": "a", "side": "z"}
+    inserted = apply(g, tmp_path, "insert_before", ["a"], node={"id": "first"})["graph"]
+    assert roots(inserted) == {"main": "first", "side": "z"}
+    undone = apply(inserted, tmp_path, "undo")["graph"]
+    assert roots(undone) == {"main": "a", "side": "z"}
+    redone = apply(undone, tmp_path, "redo")["graph"]
+    assert roots(redone) == {"main": "first", "side": "z"}
+
+
 def test_insert_before_and_after_change_execution_order(tmp_path):
     g = graph()
     g = apply(g, tmp_path, "insert_before", ["b"], node={"id": "first", "title": "First"})["graph"]
@@ -476,6 +574,45 @@ def test_reparent_marks_or_rebinds_input(tmp_path):
     fixed = apply(g, tmp_path, "reparent_subtree", ["b"], parent_id="other", input_map={"a": "other"})
     assert get(fixed["graph"], "b")["inputs"][0]["node_id"] == "other"
     assert topological_order(fixed["graph"]).index("other") < topological_order(fixed["graph"]).index("b")
+
+
+def graph_with_destination(tmp_path):
+    g = graph()
+    g["branches"].append({"id": "dest", "name": "Dest", "workspace": "branches/dest", "is_main": False,
+                          "status": "active", "root_node_id": "dest-parent", "config": {}})
+    g["nodes"].append(node("dest-parent", branch="dest"))
+    (tmp_path / "branches" / "dest").mkdir(parents=True)
+    (tmp_path / "branches" / "dest" / "score.csv").write_text("score\n1\n")
+    return g
+
+
+def test_moving_a_subtree_keeps_its_internal_file_bindings(tmp_path):
+    g = graph_with_destination(tmp_path)
+    (tmp_path / "raw.csv").write_text("raw\n")
+    outside = {"node_id": "other", "branch_id": "main", "path": "raw.csv"}
+    get(g, "c")["inputs"] = [{"node_id": "b", "branch_id": "main", "path": "score.csv"}, outside]
+
+    result = apply(g, tmp_path, "reparent_subtree", ["b"], new_parent_id="dest-parent", move_to_branch=True)
+
+    updated = result["graph"]
+    assert {get(updated, nid)["branch_id"] for nid in "bc"} == {"dest"}
+    internal, external = get(updated, "c")["inputs"]
+    assert internal == {"node_id": "b", "branch_id": "dest", "path": "score.csv"}
+    assert external == outside
+    resolver = ArtifactResolver(tmp_path, updated)
+    assert resolver.resolve(internal, "dest")["available"]
+    assert resolver.resolve(external, "dest")["available"]
+    assert not result["impact"]["input_bindings_required"]
+
+
+def test_reparenting_within_a_branch_leaves_internal_file_bindings(tmp_path):
+    g = graph()
+    reference = {"node_id": "b", "branch_id": "main", "path": "score.csv"}
+    get(g, "c")["inputs"] = [reference]
+
+    updated = apply(g, tmp_path, "reparent_subtree", ["b"], new_parent_id="other")["graph"]
+
+    assert get(updated, "c")["inputs"] == [reference]
 
 
 def test_delete_requires_strategy_and_preserves_missing_material(tmp_path):
@@ -522,6 +659,50 @@ def test_split_preserves_original_results_and_reconnects(tmp_path):
     assert get(result, "b")["archived"] and get(result, "b")["outputs"] == [{"path": "old.json"}]
     order = topological_order(result)
     assert order.index("a") < order.index("b1") < order.index("b2") < order.index("c")
+
+
+def test_split_points_the_verifier_at_the_final_step(tmp_path):
+    g = graph()
+    checks = [{"id": "score", "kind": "numeric_compare", "source": "metrics.json"}]
+    get(g, "b")["config"] = {"kind": "verification", "verification": {"producer_node_id": "a", "checks": checks}}
+    get(g, "c")["config"] = {"kind": "verification", "verification": {"producer_node_id": "other", "checks": checks}}
+    g["edges"] = []
+
+    result = apply(g, tmp_path, "split_node", ["a"], parts=[{"id": "a1"}, {"id": "a2"}])
+
+    updated = result["graph"]
+    assert get(updated, "b")["config"]["verification"] == {"producer_node_id": "a2", "checks": checks}
+    assert get(updated, "b")["revision"] == 1
+    review, = result["impact"]["input_bindings_required"]
+    assert review["node_id"] == "b"
+    assert review["reference"] == {"producer_node_id": "a2", "previous_node_id": "a"}
+    order = topological_order(updated)
+    assert order.index("a1") < order.index("a2") < order.index("b")
+    # A verifier of another step is not affected.
+    assert get(updated, "c") == get(g, "c")
+    undone = apply(updated, tmp_path, "undo")["graph"]
+    assert get(undone, "b")["config"]["verification"]["producer_node_id"] == "a"
+
+
+def test_split_moves_the_branch_root_to_the_first_step(tmp_path):
+    g = graph()
+    g["nodes"].append(node("z", branch="side"))
+    g["branches"].append({"id": "side", "name": "Side", "workspace": ".", "status": "active", "root_node_id": "z", "config": {}})
+
+    def roots(value):
+        return {branch["id"]: branch["root_node_id"] for branch in value["branches"]}
+
+    inner = apply(g, tmp_path, "split_node", ["b"], parts=[{"id": "b1"}, {"id": "b2"}])["graph"]
+    assert roots(inner) == {"main": "a", "side": "z"}
+    split = apply(inner, tmp_path, "split_node", ["a"], parts=[{"id": "a1"}, {"id": "a2"}])["graph"]
+    assert roots(split) == {"main": "a1", "side": "z"}
+    assert get(split, "a")["archived"] and get(split, "a")["split_into"] == ["a1", "a2"]
+    undone = apply(split, tmp_path, "undo")["graph"]
+    assert roots(undone) == {"main": "a", "side": "z"} and not get(undone, "a").get("archived")
+    redone = apply(undone, tmp_path, "redo")["graph"]
+    assert roots(redone) == {"main": "a1", "side": "z"}
+    again = apply(redone, tmp_path, "split_node", ["a1"], parts=[{"id": "a3"}, {"id": "a4"}])["graph"]
+    assert roots(again) == {"main": "a3", "side": "z"}
 
 
 def test_prune_restore_and_main_change_do_not_delete_data(tmp_path):
@@ -813,3 +994,21 @@ def test_reparent_explicit_confirmation_clears_prior_review(tmp_path, mapping, r
     assert bool(ref.get("needs_rebinding")) is not resolved
     assert bool(fixed["impact"]["input_bindings_required"]) is not resolved
     assert ref["node_id"] == ("other" if resolved else "a")
+
+
+@pytest.mark.parametrize("mode", ["omitted", "explicit", "empty"])
+def test_split_first_step_respects_input_presence(tmp_path, mode):
+    g = graph()
+    original = [{"node_id": "a"}]
+    get(g, "b")["inputs"] = original
+    first = {"id": "b1", "title": "First"}
+    expected = original
+    if mode != "omitted":
+        expected = [{"node_id": "other"}] if mode == "explicit" else []
+        first["inputs"] = expected
+    result = apply(g, tmp_path, "split_node", ["b"], parts=[first, {"id": "b2", "title": "Last"}])["graph"]
+    assert get(result, "b1")["inputs"] == expected
+    assert get(result, "b")["inputs"] == original
+    assert get(result, "b")["archived"]
+    order = topological_order(result)
+    assert order.index("b1") < order.index("b2") < order.index("c")

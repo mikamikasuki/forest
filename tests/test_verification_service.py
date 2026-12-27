@@ -238,3 +238,58 @@ def test_post_execution_source_configuration_change_requires_new_run(verificatio
     stopped=waiting(h,rechecked)
     assert stopped['resource']['blocked_reason']=='verification_source_changed',stopped
     h.request('POST',f"/api/runs/{rechecked['id']}/cancel",json={})
+
+
+def test_historical_verifier_completion_preserves_current_producer_verdict(verification_worker):
+    h = verification_worker
+    p = h.request('POST', '/api/projects', json={
+        'name': 'Verification completion ordering', 'mode': 'manual',
+        'budget': {'max_runs': 10, 'allow_paid': False},
+        'config': {'publication_profile': {'id': 'operational'},
+                   'verification_policy': 'optional'},
+    })
+    producer, first = produced(h, p)
+    release = h.directory / ('release-verifier-' + p['id'])
+    slow_config = verification_config(producer)
+    # Synchronize the real subprocess on a test-owned file rather than
+    # relying on a fixed sleep to establish completion order.
+    slow_config['command'][2] = (
+        "import time\nfrom pathlib import Path\n"
+        "Path('verifier-started').touch()\n"
+        "deadline = time.monotonic() + 60\n"
+        f"while not Path({str(release)!r}).exists():\n"
+        "    if time.monotonic() > deadline: raise RuntimeError('release timeout')\n"
+        "    time.sleep(0.05)\n"
+        + slow_config['command'][2]
+    )
+    slow_node = add_node(h, p, type='verification', title='Older independent check',
+                         config=slow_config)
+    slow = h.launch(slow_node)
+    try:
+        h.running(slow)
+        wait_until(lambda: (h.output(slow) / 'workspace/verifier-started').exists())
+        second = h.launch(producer)
+        assert second['id'] != first['id']
+        assert h.terminal(second)['status'] == 'completed'
+        _, fast = verified(h, p, producer)
+
+        def current_node():
+            graph = h.request('GET', f"/api/projects/{p['id']}/graph")
+            return next(node for node in graph['nodes'] if node['id'] == producer['id'])
+
+        before = current_node()
+        assert before['verification_status'] == 'accepted', before
+        assert before['latest_verification_run_id'] == fast['id']
+    finally:
+        release.touch()
+
+    assert h.terminal(slow)['status'] == 'completed'
+    historical = h.request('GET', f"/api/runs/{slow['id']}/verification")
+    assert historical['producer_run_id'] == first['id']
+    assert historical['verification_status'] == 'inconclusive'
+    authoritative = h.request('GET', f"/api/runs/{second['id']}/verification")
+    assert authoritative['verification_status'] == 'accepted'
+    after = current_node()
+    assert after['latest_run_id'] == second['id']
+    assert after['verification_status'] == 'accepted', after
+    assert after['latest_verification_run_id'] == fast['id']

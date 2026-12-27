@@ -372,7 +372,9 @@ def prepare_task_workspace(root, source_workspace, output, config):
         destination.parent.mkdir(parents=True,exist_ok=True)
         copy_task_file(origin,destination)
         source_origins[Path(binding['destination']).as_posix()]=copy_origins(root,origin,catalog)
-    for binding in [*config.get('resolved_inputs',[]),*config.get('resolved_branch_references',[])]:
+    # Match copy precedence: the nearest inherited reference wins among
+    # branch references, then an explicit input overrides that destination.
+    for binding in [*config.get('resolved_branch_references',[]),*config.get('resolved_inputs',[])]:
         destination=safe_path(workspace,binding['destination'])
         from research.agents.processes import file_metadata
         references[binding['destination']]={'input_record_id':uid(),
@@ -1003,7 +1005,9 @@ def execute(run_id):
         with Session.begin() as s:
             p=locked_paper(s,config['paper_id'])
             if p.revision==config['paper_revision']:
-                p.data={**p.data,'log':compiled['log'],'errors':compiled.get('errors',[]),'layout_preflight':compiled.get('preflight'),'compiled_revision':p.revision,'pdf_path':str((folder/'paper.pdf').relative_to(root)) if compiled.get('pdf_path') else None}; p.status='ready_for_review' if compiled['status']=='completed' else 'compile_failed'
+                p.data={**p.data,'log':compiled['log'],'errors':compiled.get('errors',[]),'layout_preflight':compiled.get('preflight'),'compiled_revision':p.revision,'pdf_path':str((folder/'paper.pdf').relative_to(root)) if compiled.get('pdf_path') else None}
+                if compiled['status']!='completed': p.status='compile_failed'
+                else: p.status='needs_update' if p.data.get('stale_dependencies') else 'ready_for_review'
             emit(s,pid,'compile_finished',{'paper_id':p.id,'status':compiled['status'],'run_id':run_id})
         if compiled['status']!='completed': raise RuntimeError(compiled['log'][-12000:])
         return {**relative_paths(compiled['compile_evidence'],root.resolve()),'compiled_revision':config['paper_revision']}

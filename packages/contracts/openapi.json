@@ -6201,8 +6201,12 @@
             "type": "integer"
           },
           "priority": {
-            "description": "Used by priority, default 0; handler converts with int().",
-            "type": "integer"
+            "default": 0,
+            "description": "Used by priority. Accepts integer-valued JSON numbers and integer strings accepted by int(), including signed values. Defaults to 0 when omitted.",
+            "type": [
+              "integer",
+              "string"
+            ]
           },
           "request_id": {
             "description": "Used by retry; other run actions ignore it.",
@@ -13979,7 +13983,7 @@
     },
     "/api/library/import": {
       "post": {
-        "description": "Supply project_id and an identifier (DOI/arXiv/public PDF) or paper metadata as an object or list. Save records and passages. Within a project, a matching publication reuses its saved record during concurrent imports. Returns one RecordItem or {records:[...]}. Source metadata remains extensible.",
+        "description": "Supply a nonblank project_id string and an identifier (DOI/arXiv/public PDF) or paper metadata as an object or list. Save records and passages. Within a project, a matching publication reuses its saved record during concurrent imports. Returns one RecordItem or {records:[...]}. Source metadata remains extensible.",
         "operationId": "import_library_api_library_import_post",
         "requestBody": {
           "content": {
@@ -14069,7 +14073,7 @@
                 }
               }
             },
-            "description": "IMPORT_FAILED"
+            "description": "INVALID_PROJECT_ID or IMPORT_FAILED"
           },
           "500": {
             "content": {
@@ -17310,7 +17314,7 @@
     },
     "/api/projects/{ident}/download": {
       "get": {
-        "description": "FileResponse with inline Content-Disposition and the file's basename. Content type depends on its filename; use the response bytes/blob, not JSON. No text-size limit is applied here.",
+        "description": "FileResponse with inline Content-Disposition and the file's basename. Content type depends on its filename; use the response bytes/blob, not JSON. Anything but a PDF carries a sandboxing Content-Security-Policy, so an HTML or SVG file opened in a tab runs no scripts and loads nothing. No text-size limit is applied here.",
         "operationId": "download_file_api_projects__ident__download_get",
         "parameters": [
           {
@@ -17681,7 +17685,7 @@
     },
     "/api/projects/{ident}/export": {
       "post": {
-        "description": "ZIP contains forest-project.json and eligible workspace files. Optional paths selects included file prefixes, not a smaller graph/resource/run manifest. Export omits private graph history and machine fields while preserving the nonsecret project provider ID; credentials remain excluded. An included ordinary file above 100 MiB is rejected with a structured 413 EXPORT_FILE_TOO_LARGE error naming its relative path; symlinks and hidden paths are skipped. Do not treat the archive as an encrypted secret store.",
+        "description": "ZIP contains forest-project.json and eligible workspace files. Optional paths selects included file prefixes, not a smaller graph/resource/run manifest. Export omits private graph history and machine fields while preserving the nonsecret project provider ID; credentials remain excluded. An included ordinary file above 100 MiB is rejected with a structured 413 EXPORT_FILE_TOO_LARGE error naming its relative path. An archive the import of the same server would refuse for its ZIP size, number of members or uncompressed size is rejected with 413 EXPORT_ARCHIVE_TOO_LARGE; symlinks and hidden paths are skipped. Do not treat the archive as an encrypted secret store.",
         "operationId": "export_project_api_projects__ident__export_post",
         "parameters": [
           {
@@ -22890,9 +22894,229 @@
         }
       }
     },
+    "/api/projects/{ident}/shares": {
+      "get": {
+        "description": "Owner only. List active and revoked shares newest first without tokens, URLs or selection data.",
+        "operationId": "list_project_shares_api_projects__ident__shares_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ident",
+            "required": true,
+            "schema": {
+              "title": "Ident",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "additionalProperties": true,
+                    "properties": {
+                      "created_at": {
+                        "type": "string"
+                      },
+                      "enabled": {
+                        "type": "boolean"
+                      },
+                      "id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "created_at",
+                      "enabled"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful response; queued work may still be incomplete."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "ORIGIN_DENIED"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "NOT_FOUND"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Request validation or documented domain field validation failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "INTERNAL_ERROR: unexpected handler, transport or persistence failure."
+          }
+        },
+        "security": [
+          {
+            "ForestOwnerBearer": []
+          },
+          {
+            "ForestOwnerCookie": []
+          }
+        ],
+        "summary": "List project shares",
+        "tags": [
+          "Sharing"
+        ]
+      }
+    },
+    "/api/projects/{ident}/shares/{share_id}": {
+      "delete": {
+        "description": "Owner only. Disable the project's share by its management ID. Repeating a revocation succeeds.",
+        "operationId": "revoke_project_share_api_projects__ident__shares__share_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ident",
+            "required": true,
+            "schema": {
+              "title": "Ident",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "share_id",
+            "required": true,
+            "schema": {
+              "title": "Share Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "properties": {
+                    "revoked": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "revoked"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful response; queued work may still be incomplete."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "ORIGIN_DENIED"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "NOT_FOUND"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Request validation or documented domain field validation failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "INTERNAL_ERROR: unexpected handler, transport or persistence failure."
+          }
+        },
+        "security": [
+          {
+            "ForestOwnerBearer": []
+          },
+          {
+            "ForestOwnerCookie": []
+          }
+        ],
+        "summary": "Revoke a project share by ID",
+        "tags": [
+          "Sharing"
+        ]
+      }
+    },
     "/api/projects/{ident}/statistics/paired": {
       "post": {
-        "description": "Require project-relative existing path and unit_column/baseline_column/candidate_column. Worker analysis_type=paired uses independent unit clusters; optional direction lower/higher, confidence, bootstrap_samples, seed and meaningful_effect configure the analysis. When required policy or an explicit verifier guard applies, path must select the uniquely admitted source-bound checked artifact or its verified graph input copy. Optional unguarded requests remain available. Return Run, not a confidence interval immediately.",
+        "description": "Require project-relative existing path and three different columns as unit_column/baseline_column/candidate_column. Worker analysis_type=paired uses independent unit clusters; optional direction lower/higher, confidence, bootstrap_samples, seed and meaningful_effect configure the analysis. When required policy or an explicit verifier guard applies, path must select the uniquely admitted source-bound checked artifact or its verified graph input copy. Optional unguarded requests remain available. Return Run, not a confidence interval immediately.",
         "operationId": "paired_statistics_api_projects__ident__statistics_paired_post",
         "parameters": [
           {
@@ -22964,7 +23188,7 @@
                 }
               }
             },
-            "description": "MISSING_FIELD"
+            "description": "MISSING_FIELD or DUPLICATE_COLUMN"
           },
           "500": {
             "content": {
@@ -23123,7 +23347,7 @@
     },
     "/api/projects/{ident}/upload": {
       "post": {
-        "description": "multipart/form-data field file; directory is a QUERY parameter, default uploads. Only the uploaded filename basename is used. Publish the file, increment its file revision (including identical-byte replacements), set user_import origin, mark consumers stale and return path/size/origin. Older editor expected_revision values then return REVISION_CONFLICT. Exceeding configured max_upload_mb preserves an existing destination and removes only the temporary file.",
+        "description": "multipart/form-data field file; directory is a QUERY parameter, default uploads. Only the uploaded filename basename is used. Publish the file, increment its file revision (including identical-byte replacements), set user_import origin, mark consumers stale and return path/size/origin. Uploads of paper/paper.tex or paper/references.bib must be UTF-8 and synchronize PaperDocument as a manual manuscript revision. Older editor expected_revision values then return REVISION_CONFLICT. Exceeding configured max_upload_mb preserves an existing destination and removes only the temporary file.",
         "operationId": "upload_api_projects__ident__upload_post",
         "parameters": [
           {
@@ -23235,7 +23459,7 @@
                 }
               }
             },
-            "description": "Request validation or documented domain field validation failed."
+            "description": "BINARY_MANUSCRIPT"
           },
           "500": {
             "content": {
@@ -27739,7 +27963,7 @@
     },
     "/api/runs/{ident}/{action}": {
       "post": {
-        "description": "Actions: cancel, pause, resume, retry, skip, priority. retry requires a terminal run and returns a NEW Run. cancel is idempotent for terminal runs. pause accepts queued/waiting/budget_exhausted/running; resume accepts paused/waiting_input/waiting/budget_exhausted plus the documented legacy Agent context failure. skip accepts queued only. priority converts body.priority with int(). Resume can merge Agent budget and context_char_budget (integer >=1000). Return the persisted Run; process actions can fail with 409.",
+        "description": "Actions: cancel, pause, resume, retry, skip, priority. retry requires a terminal run and returns a NEW Run. cancel is idempotent for terminal runs. pause accepts queued/waiting/budget_exhausted/running; resume accepts paused/waiting_input/waiting/budget_exhausted plus the documented legacy Agent context failure. skip accepts queued only. priority requires an integer-valued number or an integer string, defaults to 0 when omitted, and rejects invalid values without changing the run. Resume can merge Agent budget and context_char_budget (integer >=1000). Return the persisted Run; process actions can fail with 409.",
         "operationId": "run_action_api_runs__ident___action__post",
         "parameters": [
           {
@@ -27837,7 +28061,7 @@
                 }
               }
             },
-            "description": "INVALID_RUN_KIND, INVALID_CONTEXT_BUDGET or INVALID_AGENT_BUDGET"
+            "description": "INVALID_RUN_KIND, INVALID_CONTEXT_BUDGET, INVALID_AGENT_BUDGET or INVALID_PRIORITY"
           },
           "500": {
             "content": {

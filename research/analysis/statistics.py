@@ -7,7 +7,25 @@ import pandas as pd
 from sklearn.metrics import roc_auc_score
 
 
+def _read_predictions(path):
+    """Read saved predictions with sample_id as text, so that 001 and 1 stay different objects."""
+    frame = pd.read_csv(path, float_precision="round_trip", converters={"sample_id": str})
+    if "sample_id" in frame:
+        frame["sample_id"] = frame.sample_id.replace("", np.nan)
+    return frame
+
+
+def _validate_ece_bins(bins):
+    if isinstance(bins, bool) or not isinstance(bins, (int, np.integer)):
+        raise ValueError("ece_bins must be a positive integer")
+    count = int(bins)
+    if count <= 0:
+        raise ValueError("ece_bins must be a positive integer")
+    return count
+
+
 def scores(y, probability, bins=10):
+    bins = _validate_ece_bins(bins)
     y, p = np.asarray(y, dtype=float), np.asarray(probability, dtype=float)
     if len(y) == 0 or not np.isfinite(p).all() or not np.isin(y, [0, 1]).all() or np.any((p < 0) | (p > 1)):
         raise ValueError("Binary labels and finite probabilities in [0, 1] are required")
@@ -30,6 +48,10 @@ def paired_comparison(frame, candidate, baseline, samples=1000, seed=0, confiden
     pair["difference"] = (pair.probability_candidate - pair.y_true_candidate) ** 2 - (pair.probability_baseline - pair.y_true_baseline) ** 2
     # Repeated holdouts can contain the same person. Resample whole identities.
     clusters = pair.groupby("sample_id").difference.agg(["sum", "count"])
+    # Text IDs sort as 1, 10, 2. Keep numeric order, which the seeded draws depend on.
+    numeric_ids = pd.to_numeric(clusters.index, errors="coerce")
+    if not numeric_ids.hasnans:
+        clusters = clusters.iloc[np.argsort(numeric_ids, kind="stable")]
     n_objects = len(clusters)
     lo = hi = interval_confidence = None
     draws = 0
@@ -66,8 +88,9 @@ def analyze(predictions_path, output_dir, config=None):
     source_directory = Path(predictions_path).parent
     stored_config = json.loads((source_directory / "config.json").read_text()) if (source_directory / "config.json").is_file() else {}
     config = {**stored_config, **(config or {})}
+    ece_bins = _validate_ece_bins(config.get("ece_bins", 10))
     protocol_two = stored_config.get("protocol_version") == 2 or config.get("protocol_version") == 2
-    frame = pd.read_csv(predictions_path, float_precision="round_trip")
+    frame = _read_predictions(predictions_path)
     required = {"dataset", "seed", "sample_id", "method", "y_true", "probability"}
     if not required <= set(frame.columns):
         raise ValueError(f"Missing prediction columns: {sorted(required - set(frame.columns))}")
@@ -120,7 +143,7 @@ def analyze(predictions_path, output_dir, config=None):
                     raise ValueError(f"Protocol 2 requires consistent test labels across seeds: {dataset}")
     per_seed = []
     for (dataset, seed, method), rows in frame.groupby(["dataset", "seed", "method"], sort=True):
-        per_seed.append({"dataset": dataset, "seed": int(seed), "method": method, **scores(rows.y_true, rows.probability, int(config.get("ece_bins", 10)))})
+        per_seed.append({"dataset": dataset, "seed": int(seed), "method": method, **scores(rows.y_true, rows.probability, ece_bins)})
     metrics = pd.DataFrame(per_seed)
     summaries = []
     for (dataset, method), rows in metrics.groupby(["dataset", "method"]):
@@ -131,12 +154,20 @@ def analyze(predictions_path, output_dir, config=None):
             std = rows[metric].std(ddof=1) if len(rows) > 1 else 0.0
             summary[metric + "_std"] = float(std) if pd.notna(std) else None
         summaries.append(summary)
+    explicit_candidate = "candidate" in config
+    explicit_primary = "primary_baseline" in config
     candidate = config.get("candidate", "prior_corrected")
+    primary_baseline = config.get("primary_baseline", "balanced_raw")
     comparisons = []
-    baselines = config.get("comparison_baselines", [config.get("primary_baseline", "balanced_raw"), "sigmoid", "unweighted_lr", "hgb", "intercept_only"])
+    baselines = config.get("comparison_baselines", [primary_baseline, "sigmoid", "unweighted_lr", "hgb", "intercept_only"])
     for dataset, rows in frame.groupby("dataset"):
+        present = set(rows.method)
+        if explicit_candidate and candidate not in present:
+            raise ValueError(f"Requested candidate method {candidate!r} is missing for dataset {dataset!r}")
+        if explicit_primary and primary_baseline != candidate and primary_baseline not in present:
+            raise ValueError(f"Requested primary baseline {primary_baseline!r} is missing for dataset {dataset!r}")
         for baseline in dict.fromkeys(baselines):
-            if baseline == candidate or baseline not in set(rows.method) or candidate not in set(rows.method):
+            if baseline == candidate or baseline not in present or candidate not in present:
                 continue
             comparison = paired_comparison(
                 rows, candidate, baseline, int(config.get("bootstrap_samples", 1000)),
@@ -179,8 +210,8 @@ def analyze(predictions_path, output_dir, config=None):
 
 
 def verify_reproduction(original_dir, repeated_dir):
-    original = pd.read_csv(Path(original_dir) / "predictions.csv", float_precision="round_trip")
-    repeated = pd.read_csv(Path(repeated_dir) / "predictions.csv", float_precision="round_trip")
+    original = _read_predictions(Path(original_dir) / "predictions.csv")
+    repeated = _read_predictions(Path(repeated_dir) / "predictions.csv")
     columns = ["dataset", "seed", "sample_id", "method", "y_true", "probability"]
     first = original[columns].sort_values(columns[:-1]).reset_index(drop=True)
     second = repeated[columns].sort_values(columns[:-1]).reset_index(drop=True)

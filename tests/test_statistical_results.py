@@ -237,6 +237,32 @@ def test_paired_comparison_refuses_unmatched_units():
         build_statistical_results([explicit(rows, comparisons=[{'candidate': 'candidate', 'baseline': 'baseline'}])])
 
 
+def _object_rows(method, seed, value):
+    return [{'dataset': 'D', 'method': method, 'metric': 'score', 'seed': seed,
+             'unit_id': unit, 'value': value} for unit in ('p1', 'p2', 'p3')]
+
+
+def test_paired_comparison_refuses_disjoint_within_object_seed_support():
+    rows = _object_rows('B', 0, 0) + _object_rows('A', 1, 10)
+    run = explicit(rows,
+        design={'datasets': ['D'], 'methods': ['A', 'B'], 'metrics': ['score'], 'units': ['p1', 'p2', 'p3']},
+        uncertainty={'type': 'bootstrap', 'unit': 'unit_id', 'independent': True, 'samples': 100},
+        comparisons=[{'candidate': 'A', 'baseline': 'B'}])
+    with pytest.raises(ValueError, match='seed support'):
+        build_statistical_results([run])
+
+
+def test_paired_comparison_with_matched_seed_object_grid_is_zero():
+    rows = []
+    for seed, value in ((0, 0), (1, 10)):
+        rows += _object_rows('A', seed, value) + _object_rows('B', seed, value)
+    run = explicit(rows,
+        uncertainty={'type': 'bootstrap', 'unit': 'unit_id', 'independent': True, 'samples': 100},
+        comparisons=[{'candidate': 'A', 'baseline': 'B'}])
+    contrast = build_statistical_results([run])['comparisons'][0]
+    assert contrast['improvement'] == 0
+    assert contrast['ci_low'] == contrast['ci_high'] == 0
+
 def test_permutation_p_value_is_null_based_not_percentile_tail():
     rows = observations([2, 5, 7], method='candidate') + observations([1, 3, 4], method='baseline')
     contrast = build_statistical_results([explicit(rows, uncertainty={'type': 'sd', 'independent': True},
@@ -404,6 +430,21 @@ def test_computed_conflicting_interval_is_rejected():
         build_statistical_results([raw, analysis])
 
 
+def test_computed_conflicting_nested_confidence_is_rejected():
+    raw = explicit(observations([1, 2, 3]), uncertainty={'type': 't_ci', 'unit': 'seed', 'independent': True, 'confidence': .95})
+    analysis = publication_analysis([raw])
+    original = analysis['metrics']['statistical_results']['records'][0]
+    assert original['confidence'] == .95
+    analysis['metrics']['statistical_results']['records'][0]['uncertainty']['confidence'] = .99
+    with pytest.raises(ValueError, match='nested uncertainty confidence'):
+        build_statistical_results([analysis])
+    # A consistent editable artifact keeps its actual interval and renders 95%.
+    from research.figures.statistical import uncertainty_notes
+    consistent = publication_analysis([raw])
+    assert any(note.startswith('95% CI (Student-t, across seed)') for note in uncertainty_notes(
+        [build_statistical_results([consistent])['records'][0]]))
+
+
 def test_computed_original_sources_are_rebound_to_actual_analysis_artifact():
     raw = explicit(observations([2, 5, 11]), uncertainty={'type': 't_ci', 'independent': True})
     analysis = publication_analysis([raw])
@@ -442,6 +483,47 @@ def test_computed_paired_contrasts_preserve_actual_ci_and_holm_adjustment():
     merged = build_statistical_results([raw, analysis])
     assert len(merged['comparisons']) == 1
     assert merged['comparisons'][0]['n_pairs'] == 3
+
+
+def declared_family_runs():
+    def run(run_id, x):
+        rows = []
+        for method, value in (('A', 1), ('B', 0)):
+            rows += observations([value] * 6, method=method, x=x)
+        return explicit(rows, run_id=run_id,
+                        uncertainty={'type': 'sd', 'unit': 'seed', 'independent': True},
+                        comparisons=[{'candidate': 'A', 'baseline': 'B', 'test': 'permutation',
+                                      'exchangeable_signs': True, 'family': 'samefamily'}])
+    return run('a', 1), run('b', 2)
+
+
+def test_combined_computed_family_recomputes_holm_over_declared_union():
+    run_a, run_b = declared_family_runs()
+    raw = build_statistical_results([run_a, run_b])
+    expected = sorted((row['p_value'], row['adjusted_p'], row['multiplicity']['size'], row['multiplicity']['family'])
+                      for row in raw['comparisons'])
+    assert expected == [(1 / 32, 1 / 16, 2, 'samefamily')] * 2
+    analyses = publication_analysis([run_a]), publication_analysis([run_b])
+    analyses[0]['id'], analyses[1]['id'] = 'analysis-a', 'analysis-b'
+    for analysis in analyses:
+        single = analysis['metrics']['statistical_results']['comparisons'][0]
+        assert single['adjusted_p'] == single['p_value'] == 1 / 32
+        assert single['multiplicity']['size'] == 1
+    combined = build_statistical_results(list(analyses))['comparisons']
+    actual = sorted((row['p_value'], row['adjusted_p'], row['multiplicity']['size'], row['multiplicity']['family'])
+                    for row in combined)
+    assert actual == expected
+    # The stale corrected value is no longer bound to the source artifact.
+    assert all(location['pointer'].rsplit('/', 1)[-1] != 'adjusted_p'
+               for row in combined for location in row['source_locations'])
+
+
+def test_combined_computed_family_requires_complete_membership():
+    run_a, run_b = declared_family_runs()
+    analysis = publication_analysis([run_a, run_b])
+    analysis['metrics']['statistical_results']['comparisons'].pop(1)
+    with pytest.raises(ValueError, match='family'):
+        build_statistical_results([analysis])
 
 
 def test_computed_result_does_not_replace_known_sd_with_new_estimate():
@@ -484,3 +566,54 @@ def test_original_metric_tokens_must_match_actual_run_values():
     with pytest.raises(ValueError, match='binding disagrees'):
         attach_statistical_evidence(supplied)
     assert supplied == before
+
+
+def comparison_context(version, **overrides):
+    return {'comparison_signature': {
+        'dataset': 'D', 'dataset_version': version, 'split': 'heldout', 'metric': 'score',
+        'evaluation_protocol': 'fixed', 'statistical_unit': 'seed',
+        'budget': {'evaluations': 10}, **overrides}}
+
+
+def test_incompatible_declared_dataset_versions_are_not_pooled():
+    first = explicit(observations([0, 2]), run_id='a')
+    first['method_context'] = comparison_context('v1')
+    second = explicit([{**observations([10])[0], 'seed': 2}], run_id='b')
+    second['method_context'] = comparison_context('v2')
+    result = build_statistical_results([first, second])
+    assert len(result['records']) == 2
+    by_version = {row['condition']['comparison_scope']['dataset_version']: row
+                  for row in result['records']}
+    assert set(by_version) == {'v1', 'v2'}
+    assert by_version['v1']['estimate'] == 1 and by_version['v1']['n_units'] == 2
+    assert by_version['v2']['estimate'] == 10 and by_version['v2']['n_units'] == 1
+    assert {location['run_id'] for location in by_version['v1']['source_locations']} == {'a'}
+    assert {location['run_id'] for location in by_version['v2']['source_locations']} == {'b'}
+    assert len(result['groups']) == 2 and result['coverage']['complete']
+
+
+def test_matching_declared_dataset_versions_still_pool_repetitions():
+    first = explicit(observations([0, 2]), run_id='a')
+    first['method_context'] = comparison_context('v1')
+    second = explicit([{**observations([10])[0], 'seed': 2}], run_id='b')
+    second['method_context'] = comparison_context('v1')
+    result = build_statistical_results([first, second])
+    assert len(result['records']) == 1
+    row = result['records'][0]
+    assert row['estimate'] == 4 and row['n_units'] == 3
+    assert row['condition']['comparison_scope']['dataset_version'] == 'v1'
+    assert {location['run_id'] for location in row['source_locations']} == {'a', 'b'}
+
+
+@pytest.mark.parametrize('field,left,right', [
+    ('split', 'heldout', 'test'),
+    ('evaluation_protocol', 'fixed', 'adaptive'),
+    ('statistical_unit', 'seed', 'unit_id'),
+    ('budget', {'evaluations': 10}, {'evaluations': 20}),
+])
+def test_other_declared_comparison_scope_differences_are_not_pooled(field, left, right):
+    first = explicit(observations([0, 2]), run_id='a')
+    first['method_context'] = comparison_context('v1', **{field: left})
+    second = explicit([{**observations([10])[0], 'seed': 2}], run_id='b')
+    second['method_context'] = comparison_context('v1', **{field: right})
+    assert len(build_statistical_results([first, second])['records']) == 2

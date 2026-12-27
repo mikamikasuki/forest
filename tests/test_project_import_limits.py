@@ -193,3 +193,76 @@ def test_destination_collisions_are_rejected_before_project_creation(api, collis
     assert rejected.json()['detail']['code'] == 'INVALID_ARCHIVE'
     assert _project_ids() == before_ids
     assert {path.name for path in projects_root.iterdir() if path.is_dir()} == before_dirs
+
+
+def test_export_refuses_zip_over_import_size_limit_and_keeps_smaller_selection(api, monkeypatch):
+    import random
+    from services.api.config import settings
+
+    monkeypatch.setattr(settings, 'max_upload_mb', 1)
+    project = api.post('/api/projects', json={'name': 'Project backup size limit'}).json()
+    base = f"/api/projects/{project['id']}"
+    rng = random.Random(619)
+    for name in ('first.bin', 'second.bin'):
+        # Each upload fits; their incompressible contents together do not.
+        response = api.post(f'{base}/upload', files={'file': (name, rng.randbytes(600_000))})
+        assert response.status_code == 200, response.text
+
+    rejected = api.post(f'{base}/export', json={})
+    assert rejected.status_code == 413
+    assert rejected.json()['detail']['code'] == 'EXPORT_ARCHIVE_TOO_LARGE'
+    assert 'content-disposition' not in rejected.headers
+
+    selected = api.post(f'{base}/export', json={'paths': ['uploads/first.bin']})
+    assert selected.status_code == 200, selected.text
+    restored = api.post('/api/projects/import', files={'file': ('selected.zip', selected.content)})
+    assert restored.status_code == 200, restored.text
+
+
+def test_export_refuses_more_members_than_import_accepts(api, archive_member_cap):
+    project = api.post('/api/projects', json={'name': 'Backup member limit'}).json()
+    base = f"/api/projects/{project['id']}"
+    for index in range(5):
+        response = api.post(f'{base}/upload', files={'file': (f'{index}.csv', b'value\n1\n')})
+        assert response.status_code == 200, response.text
+
+    complete = api.post(f'{base}/export', json={})
+    assert complete.status_code == 200, complete.text
+    # The manifest is a member too: at exactly the limit the backup is still good.
+    archive_member_cap.max_project_archive_members = len(_archive_entries(complete.content))
+    assert api.post(f'{base}/export', json={}).status_code == 200
+    archive_member_cap.max_project_archive_members -= 1
+
+    rejected = api.post(f'{base}/export', json={})
+    assert rejected.status_code == 413, rejected.text
+    assert rejected.json()['detail']['code'] == 'EXPORT_ARCHIVE_TOO_LARGE'
+
+    selected = api.post(f'{base}/export', json={'paths': ['uploads/0.csv']})
+    assert selected.status_code == 200, selected.text
+    restored = api.post('/api/projects/import', files={'file': ('selected.zip', selected.content)})
+    assert restored.status_code == 200, restored.text
+
+
+def test_export_refuses_more_uncompressed_bytes_than_import_accepts(api, monkeypatch):
+    from services.api import files
+
+    project = api.post('/api/projects', json={'name': 'Backup uncompressed limit'}).json()
+    base = f"/api/projects/{project['id']}"
+    for name in ('first.bin', 'second.bin'):
+        response = api.post(f'{base}/upload', files={'file': (name, bytes(600_000))})
+        assert response.status_code == 200, response.text
+    complete = api.post(f'{base}/export', json={})
+    assert complete.status_code == 200, complete.text
+    # Zeros compress to almost nothing, so only the uncompressed size is over.
+    monkeypatch.setattr(files, '_ARCHIVE_MAX_UNCOMPRESSED_BYTES', 1_000_000)
+    refused = api.post('/api/projects/import', files={'file': ('complete.zip', complete.content)})
+    assert refused.status_code == 413 and refused.json()['detail']['code'] == 'ARCHIVE_TOO_LARGE'
+
+    rejected = api.post(f'{base}/export', json={})
+    assert rejected.status_code == 413, rejected.text
+    assert rejected.json()['detail']['code'] == 'EXPORT_ARCHIVE_TOO_LARGE'
+
+    selected = api.post(f'{base}/export', json={'paths': ['uploads/first.bin']})
+    assert selected.status_code == 200, selected.text
+    restored = api.post('/api/projects/import', files={'file': ('selected.zip', selected.content)})
+    assert restored.status_code == 200, restored.text

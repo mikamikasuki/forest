@@ -387,9 +387,20 @@ class GraphCommandService:
                 for key in ("verification", "verification_status", "latest_verification_run_id"):
                     fields.pop(key, None)
                 fields["results_current"] = False
-                for ref in fields["inputs"]:
-                    if isinstance(ref, dict) and ref.get("node_id") in mapping.values() and "branch_id" in ref:
+                for original, ref in zip(source.get("inputs", []), fields["inputs"]):
+                    if not isinstance(ref, dict) or ref.get("node_id") not in mapping.values():
+                        continue
+                    if "branch_id" in ref:
                         ref["branch_id"] = branch_id
+                    if "revision" in ref:
+                        # The cloned producer starts over at revision zero. A
+                        # pin its original had already outgrown stays a
+                        # question for the user, not a current input.
+                        if ref["revision"] != nodes[original["node_id"]].get("revision", 0):
+                            ref["needs_rebinding"] = True
+                            missing.append({"node_id": mapping[nid], "reference": deepcopy(ref),
+                                            "reason": "The input was already bound to an earlier revision of its producer"})
+                        ref["revision"] = 0
                 if copy_results == "exclude":
                     fields["outputs"] = []
                 else:
@@ -538,8 +549,10 @@ class GraphCommandService:
                 if edge(source, target, relation, input_mapping=params.get("input_mapping", {})):
                     changed(target, category)
             else:
-                graph["edges"] = [e for e in graph["edges"] if not (e["source"] == source and e["target"] == target and e.get("relation") == relation)]
-                changed(target, category)
+                kept = [e for e in graph["edges"] if not (e["source"] == source and e["target"] == target and e.get("relation") == relation)]
+                if len(kept) != len(graph["edges"]):
+                    graph["edges"] = kept
+                    changed(target, category)
         elif operation in {"fork_branch", "clone_subtree"}:
             origin = require()
             ids = _closure(graph, [origin["id"]]) if operation == "clone_subtree" or params.get("include_descendants") else {origin["id"]}
@@ -587,6 +600,10 @@ class GraphCommandService:
                 else:
                     edge(fresh["id"], neighbor)
             edge(fresh["id"], pivot["id"]) if before_insert else edge(pivot["id"], fresh["id"])
+            if before_insert:
+                for b in graph["branches"]:
+                    if b.get("root_node_id") == pivot["id"]:
+                        b["root_node_id"] = fresh["id"]
             changed(pivot)
         elif operation == "reparent_subtree":
             pivot = require()
@@ -602,11 +619,16 @@ class GraphCommandService:
             graph["edges"] = [e for e in graph["edges"] if not (e["target"] == pivot["id"] and e.get("relation") in EXECUTION)]
             edge(parent["id"], pivot["id"])
             input_map = params.get("input_map", {})
+            moved_from = {nid: require(nid)["branch_id"] for nid in subtree} if params.get("move_to_branch") else {}
             for nid in subtree:
                 node = require(nid)
                 if params.get("move_to_branch"):
                     node["branch_id"] = parent["branch_id"]
                 for ref in node.get("inputs", []):
+                    # A producer that moves along takes the references to it.
+                    if (isinstance(ref, dict) and ref.get("node_id") in moved_from
+                            and ref.get("branch_id") == moved_from[ref["node_id"]]):
+                        ref["branch_id"] = parent["branch_id"]
                     if isinstance(ref, dict) and ref.get("node_id") in previous:
                         old = ref["node_id"]
                         if old in input_map:
@@ -656,7 +678,8 @@ class GraphCommandService:
                         if isinstance(ref, dict) and ref.get("node_id") == original["id"]]
             graph["edges"] = [e for e in graph["edges"] if e not in previous + following]
             fresh = [add(part, original["branch_id"]) for part in parts]
-            fresh[0]["inputs"] = deepcopy(original.get("inputs", []))
+            if "inputs" not in parts[0]:
+                fresh[0]["inputs"] = deepcopy(original.get("inputs", []))
             for old in previous:
                 edge(old["source"], fresh[0]["id"])
             for a, b in zip(fresh, fresh[1:]):
@@ -668,8 +691,21 @@ class GraphCommandService:
                 ref["node_id"] = fresh[-1]["id"]
                 ref["needs_rebinding"] = True
                 missing.append({"node_id": consumer["id"], "reference": deepcopy(ref), "reason": "Confirm the final split step's output binding"})
+            for verifier in nodes.values():
+                contract = (verifier.get("config") or {}).get("verification")
+                if not isinstance(contract, dict) or contract.get("producer_node_id") != original["id"]:
+                    continue
+                contract["producer_node_id"] = fresh[-1]["id"]
+                missing.append({"node_id": verifier["id"], "reference": {"producer_node_id": fresh[-1]["id"], "previous_node_id": original["id"]},
+                                "reason": "Confirm that the verification checks fit the final split step"})
+                # The new revision keeps a verdict on the original step from
+                # counting as one on its replacement.
+                changed(verifier, "semantic", "The verified producer was split")
             original["archived"] = True
             original["split_into"] = [n["id"] for n in fresh]
+            for b in graph["branches"]:
+                if b.get("root_node_id") == original["id"]:
+                    b["root_node_id"] = fresh[0]["id"]
             for node in fresh:
                 edge(original["id"], node["id"], "history")
             changed(original, "context", "Original result retained; split steps have not executed")

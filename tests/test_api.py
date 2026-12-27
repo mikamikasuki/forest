@@ -421,6 +421,40 @@ def case_library_search_validates_parameters_before_provider_call(client, app):
         assert detail["retryable"] is True
 
 
+def case_library_import_validates_project_id_before_side_effects(client, app):
+    from unittest.mock import patch
+
+    route = "/api/library/import"
+    project_id = create(client)["id"]
+    single = ok(client.post(route, json={"project_id": project_id, "paper": {"title": "Single paper"}}))
+    batch = ok(client.post(route, json={"project_id": project_id, "paper": [
+        {"title": "First batch paper"}, {"title": "Second batch paper"},
+    ]}))["records"]
+    saved = [single, *batch]
+    assert [paper["title"] for paper in saved] == ["Single paper", "First batch paper", "Second batch paper"]
+    assert all(paper["project_id"] == project_id for paper in saved)
+
+    with (
+        patch("services.api.resources.project_dir") as project_dir,
+        patch("services.api.resources.Session") as session,
+        patch("research.literature.sources.import_identifier") as import_identifier,
+    ):
+        cases = [{}]
+        cases.extend({"project_id": value} for value in (None, "", " \t\n", 7, True, [], {}))
+        for fields in cases:
+            response = client.post(route, json={"paper": {"title": "Rejected paper"}, **fields})
+            detail = ok(response, 422)["detail"]
+            assert detail["code"] == "INVALID_PROJECT_ID"
+            assert "project_id" in detail["message"]
+            assert detail["retryable"] is False
+        project_dir.assert_not_called()
+        session.assert_not_called()
+        import_identifier.assert_not_called()
+
+    current = ok(client.get("/api/library", params={"project_id": project_id}))
+    assert {paper["id"]: paper for paper in current} == {paper["id"]: paper for paper in saved}
+
+
 def case_library_citation_keys_match_project_export(client, app):
     from unittest.mock import patch
 
@@ -1104,6 +1138,60 @@ def case_export_import_reference_roundtrip(client, app):
     assert ok(client.get(f"/api/runs/{new_runs[0]['id']}/output"))["text"] == "actual saved output\n"
 
 
+def case_export_omits_task_environments(client, app):
+    secret = "EXPORT_SECRET_SENTINEL"
+    p = create(client)
+    config = {
+        "kind": "command", "command": ["python", "-c", "print(1)"], "seed": 7,
+        "env": {"PROBE_TOKEN": secret},
+        "remote": {"host": "worker.example", "env": {"REMOTE_TOKEN": secret}},
+        "experiment_config": {"env": {"name": "CartPole-v1"}},
+    }
+    n = add_node(client, p, config=config)
+    run = ok(client.post(f"/api/nodes/{n['id']}/run", json={"request_id": "environment-run"}))
+    from services.api.common import project_dir
+    from services.api.db import Session, TaskRun
+    from services.interventions.models import ActionDecision
+    arguments = {"command": ["python", "train.py"], "cwd": ".", "env": {"AGENT_TOKEN": secret}, "timeout": None}
+    with Session.begin() as session:
+        stored = session.get(TaskRun, run["id"])
+        # A run keeps its environment here so that the worker can start the task.
+        assert stored.config["env"] == {"PROBE_TOKEN": secret}
+        session.add(ActionDecision(
+            project_id=p["id"], run_id=run["id"], action_id="start", observed_revision=1,
+            proposed={"type": "start_process", "args": arguments},
+        ))
+        output = project_dir(p["id"]) / stored.output_path
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "task_config.json").write_text(json.dumps(stored.config))
+        (output / "agent_job_bindings.json").write_text(json.dumps({"start": {
+            "job_id": "job-1", "configuration": arguments, "command": arguments["command"],
+            "launch_arguments": {key: arguments[key] for key in ("cwd", "env", "timeout")},
+        }}))
+    ok(client.put(f"/api/projects/{p['id']}/file", json={
+        "path": "inputs/task_config.json", "content": '{"env": {"name": "MountainCar-v0"}}'}))
+
+    exported = client.post(f"/api/projects/{p['id']}/export", json={})
+    assert exported.status_code == 200, exported.text
+    with zipfile.ZipFile(io.BytesIO(exported.content)) as archive:
+        members = {name: archive.read(name).decode() for name in archive.namelist()}
+    assert [name for name, content in members.items() if secret in content] == []
+
+    manifest = json.loads(members["forest-project.json"])
+    record = json.loads(members[f"files/{run['output_path']}/task_config.json"])
+    node = next(item for item in manifest["graph"]["nodes"] if item["id"] == n["id"])
+    for saved in (manifest["runs"][0]["config"], node["config"], record):
+        # Everything that is not a task environment stays portable.
+        assert "env" not in saved
+        assert saved["remote"] == {"host": "worker.example"}
+        assert saved["experiment_config"] == {"env": {"name": "CartPole-v1"}}
+        assert saved["seed"] == 7 and saved["command"] == config["command"]
+    assert manifest["action_decisions"][0]["proposed"]["args"]["command"] == ["python", "train.py"]
+    # An owner's own file that shares the name is not a worker record.
+    assert json.loads(members["files/inputs/task_config.json"]) == {"env": {"name": "MountainCar-v0"}}
+    ok(client.post("/api/projects/import", files={"file": ("project.zip", exported.content, "application/zip")}))
+
+
 def case_export_keeps_inputs_during_concurrent_rename(client, app):
     import threading
     from concurrent.futures import wait
@@ -1452,6 +1540,87 @@ def case_export_does_not_follow_config_symlink(client, app):
     assert not any(b"OUTSIDE_PROJECT_SECRET" in archive.read(name) for name in archive.namelist())
 
 
+def case_export_keeps_config_json_that_is_not_an_object(client, app):
+    p = create(client)
+    root = Path(os.environ["FOREST_DATA_DIR"]) / "projects" / p["id"]
+    values = {"sweep": [{"lr": 0.1}, {"lr": 0.01}], "label": "baseline", "single": {"lr": 0.1}}
+    for name, value in values.items():
+        (root / name).mkdir()
+        (root / name / "config.json").write_text(json.dumps(value))
+    (root / "single" / "config.json").write_text(json.dumps(
+        {**values["single"], "provider_snapshot": {"id": "p"}, "credential_ref": "c"}))
+    response = client.post(f"/api/projects/{p['id']}/export", json={})
+    assert response.status_code == 200, response.text
+    archive = zipfile.ZipFile(io.BytesIO(response.content))
+    assert {name: json.loads(archive.read(f"files/{name}/config.json")) for name in values} == values
+    imported = ok(client.post("/api/projects/import", files={"file": ("project.zip", response.content)}))
+    copy = root.parent / imported["id"]
+    assert {name: json.loads((copy / name / "config.json").read_text()) for name in values} == values
+
+
+def case_export_rejects_unreadable_config_json(client, app):
+    p = create(client)
+    endpoint = f"/api/projects/{p['id']}"
+    root = Path(os.environ["FOREST_DATA_DIR"]) / "projects" / p["id"]
+    controls = {
+        "sweep": [{"lr": 0.1}, {"lr": 0.01}],
+        "single": {"lr": 0.1},
+    }
+    ok(client.put(f"{endpoint}/file", json={
+        "path": "sweep/config.json",
+        "content": json.dumps(controls["sweep"]),
+    }))
+    ok(client.put(f"{endpoint}/file", json={
+        "path": "single/config.json",
+        "content": json.dumps({
+            **controls["single"],
+            "provider_snapshot": {"id": "p"},
+            "credential_ref": "c",
+        }),
+    }))
+    ok(client.put(f"{endpoint}/file", json={
+        "path": "project/config.json",
+        "content": '{"seed": 42, "credential_ref": "UNSANITIZED_CONFIG_SECRET"',
+    }))
+
+    rejected = client.post(f"{endpoint}/export", json={})
+    assert rejected.status_code == 422, rejected.text
+    detail = rejected.json()["detail"]
+    assert detail["code"] == "EXPORT_INVALID_CONFIG_JSON"
+    assert detail["retryable"] is False
+    assert "project/config.json" in detail["message"]
+    assert "UNSANITIZED_CONFIG_SECRET" not in rejected.text
+
+    selected = client.post(f"{endpoint}/export", json={"paths": ["single", "sweep"]})
+    assert selected.status_code == 200, selected.text
+    with zipfile.ZipFile(io.BytesIO(selected.content)) as archive:
+        assert "files/project/config.json" not in archive.namelist()
+        assert {name: json.loads(archive.read(f"files/{name}/config.json")) for name in controls} == controls
+    imported_selected = ok(client.post("/api/projects/import", files={"file": ("selected.zip", selected.content)}))
+    selected_copy = root.parent / imported_selected["id"]
+    assert not (selected_copy / "project" / "config.json").exists()
+    assert {name: json.loads((selected_copy / name / "config.json").read_text()) for name in controls} == controls
+
+    (root / "project" / "config.json").write_bytes(b'\xff\xfe{"credential_ref": "NON_UTF8_SECRET"}')
+    rejected_bytes = client.post(f"{endpoint}/export", json={})
+    assert rejected_bytes.status_code == 422, rejected_bytes.text
+    bytes_detail = rejected_bytes.json()["detail"]
+    assert bytes_detail["code"] == "EXPORT_INVALID_CONFIG_JSON"
+    assert "project/config.json" in bytes_detail["message"]
+    assert "NON_UTF8_SECRET" not in rejected_bytes.text
+
+    ok(client.put(f"{endpoint}/file", json={
+        "path": "project/config.json",
+        "content": json.dumps({"seed": 42}),
+    }))
+    exported = client.post(f"{endpoint}/export", json={})
+    assert exported.status_code == 200, exported.text
+    imported = ok(client.post("/api/projects/import", files={"file": ("project.zip", exported.content)}))
+    copy = root.parent / imported["id"]
+    assert json.loads((copy / "project" / "config.json").read_text()) == {"seed": 42}
+    assert {name: json.loads((copy / name / "config.json").read_text()) for name in controls} == controls
+
+
 def case_unsafe_and_invalid_archive_rejected(client, app):
     p = create(client)
     content = client.post(f"/api/projects/{p['id']}/export", json={}).content
@@ -1607,6 +1776,45 @@ def case_bzip2_and_lzma_corruption_return_invalid_archive_without_orphan_workspa
             f"/api/projects/{imported['id']}/file", params={"path": path}
         ))
         assert readback["content"] == value
+
+
+def case_owner_share_management(client, app):
+    from fastapi.testclient import TestClient
+
+    project = create(client)
+    other = create(client)
+    node = add_node(client, project)
+    create_url = f"/api/projects/{project['id']}/share"
+    base = create_url + "s"
+    other_base = f"/api/projects/{other['id']}/shares"
+    selection = {"node_ids": [node["id"]], "description": True}
+    first, second = [ok(client.post(create_url, json=selection)) for _ in range(2)]
+    target = f"{base}/{first['id']}"
+    public = "/api/shares/" + first["token"]
+    with TestClient(app) as local:
+        assert local.get(base).status_code == 401
+        local.cookies.clear()  # Trusted loopback responses bootstrap the owner cookie.
+        assert local.delete(target).status_code == 401
+    with TestClient(app, base_url="http://visitor.example", client=("198.51.100.12", 5000)) as visitor:
+        assert ok(visitor.get(public))["read_only"]
+        for headers in ({}, {"Authorization": "Bearer " + first["token"]}):
+            assert visitor.get(base, headers=headers).status_code == 401
+            assert visitor.delete(target, headers=headers).status_code == 401
+        links = ok(client.get(base))
+        assert {item["id"] for item in links} == {first["id"], second["id"]}
+        assert all(set(item) == {"id", "created_at", "enabled"} and item["enabled"] for item in links)
+        assert ok(client.get(other_base)) == []
+        assert client.delete(f"{other_base}/{first['id']}").status_code == 404
+        assert client.delete(f"{base}/missing").status_code == 404
+        assert client.delete(target, headers={"origin": "https://evil.example"}).status_code == 403
+        assert visitor.get(public).status_code == 200
+        for _ in range(2):
+            assert ok(client.delete(target)) == {"revoked": True}
+        assert visitor.get(public).status_code == 404
+        assert visitor.get("/api/shares/" + second["token"]).status_code == 200
+        assert {item["id"]: item["enabled"] for item in ok(client.get(base))} == {
+            first["id"]: False, second["id"]: True,
+        }
 
 
 def case_visitors_shares_and_origin_denial(client, app):
@@ -1813,6 +2021,50 @@ def case_evaluation_feedback_follows_declared_scope(client, app):
     assert historical[distinct["id"]]["feedback_run_ids"] == []
 
 
+def case_new_runs_under_an_older_protocol_version_keep_known_feedback(client, app):
+    project = ok(client.post("/api/projects", json={
+        "name": "Feedback on older versions", "goal": "Compare measured results", "budget": {"allow_paid": False}}))
+    path = f"/api/projects/{project['id']}/evaluation-protocols"
+    data = {"dataset": "same-data", "split": "heldout", "dataset_version": "v1"}
+
+    def protocol(definition, **fields):
+        return ok(client.post(path, json={
+            "definition": definition, "classification": "independent_confirmation", **fields}))
+
+    def launch(version):
+        node = add_node(client, project, config={
+            "kind": "command", "command": [sys.executable, "-c", "print('fixture')"],
+            "evaluation_protocol_version_id": version["id"],
+        })
+        return ok(client.post(f"/api/nodes/{node['id']}/run", json={"scope": "single"}))
+
+    original = protocol(data)
+    other_data = protocol({**data, "dataset": "fresh-data"})
+    incomplete = protocol({"dataset": "same-data"})
+    first = launch(original)
+    assert first["config"]["evaluation_context"]["classification"] == "independent_confirmation"
+    revised = protocol(data, protocol_id=original["protocol_id"], expected_protocol_revision=1,
+                       feedback_run_ids=[first["id"]])
+    assert revised["classification"] == "adaptive"
+
+    context = launch(original)["config"]["evaluation_context"]
+    assert context["protocol_version_id"] == original["id"] and context["protocol_revision"] == 1
+    assert context["classification"] == "adaptive"
+    assert context["feedback_run_ids"] == [first["id"]]
+
+    # Other data, and another protocol that doesn't say which data it uses, stay unaffected.
+    for unrelated in (other_data, incomplete):
+        context = launch(unrelated)["config"]["evaluation_context"]
+        assert context["classification"] == "independent_confirmation"
+        assert context["feedback_run_ids"] == []
+
+    # Neither the saved version nor the run that came before the feedback changes.
+    saved = {row["id"]: row for row in ok(client.get(path))}[original["id"]]
+    assert saved["classification"] == "independent_confirmation" and saved["feedback_run_ids"] == []
+    earlier = ok(client.get(f"/api/runs/{first['id']}"))["config"]["evaluation_context"]
+    assert earlier["classification"] == "independent_confirmation" and earlier["feedback_run_ids"] == []
+
+
 def case_run_receipt_and_immutable_start_config(client, app):
     p = create(client)
     n = add_node(client, p, instructions="Original instructions", config={"kind": "command", "command": ["python", "-c", "print(1)"]})
@@ -1843,6 +2095,29 @@ def case_graph_apply_and_run_preserves_dag_dependencies(client, app):
     assert runs[first["id"]]["node_revision"] == 1
 
 
+def case_split_branch_root_stays_runnable(client, app):
+    project = create(client)
+    step = {"type": "experiment", "config": {"kind": "command", "command": ["python", "-c", "pass"], "timeout": 5}}
+
+    def run_branch(*expected):
+        branch, = graph(client, project)["branches"]
+        assert branch["root_node_id"] == expected[0]
+        runs = ok(client.post(f"/api/branches/{branch['id']}/run", json={}))["runs"]
+        assert [run["node_id"] for run in runs] == list(expected)
+        return runs
+
+    root = add_node(client, project, config=step["config"])["id"]
+    run_branch(root)
+    split = ok(command(client, project, "split_node", [root], parts=[{"title": "First", **step}, {"title": "Second", **step}]))["graph"]
+    steps = next(node for node in split["nodes"] if node["id"] == root)["split_into"]
+    first, second = run_branch(*steps)
+    assert second["dependencies"] == [first["id"]]
+    ok(command(client, project, "undo"))
+    run_branch(root)
+    ok(command(client, project, "redo"))
+    run_branch(*steps)
+
+
 def case_pruned_branch_and_missing_inputs_block_scheduling(client, app):
     p = create(client)
     n = add_node(client, p, inputs=[{"path": "unavailable.csv"}])
@@ -1853,6 +2128,26 @@ def case_pruned_branch_and_missing_inputs_block_scheduling(client, app):
     denied = client.post(f"/api/nodes/{n['id']}/run", json={})
     assert denied.status_code == 409 and denied.json()["detail"]["code"] == "BRANCH_INACTIVE"
     assert ok(client.get(f"/api/projects/{p['id']}/runs")) == []
+
+
+def case_step_inserted_before_branch_root_runs_first(client, app):
+    project = create(client)
+    config = {"kind": "command", "command": ["python", "-c", "pass"], "timeout": 5}
+
+    def run_branch(*expected):
+        branch, = graph(client, project)["branches"]
+        runs = ok(client.post(f"/api/branches/{branch['id']}/run", json={}))["runs"]
+        assert [run["node_id"] for run in runs] == list(expected)
+        return runs
+
+    root = add_node(client, project, config=config)["id"]
+    run_branch(root)
+    inserted = ok(command(client, project, "insert_before", [root], node={"title": "Prepare", "type": "experiment", "config": config}))["graph"]
+    first = next(node["id"] for node in inserted["nodes"] if node["id"] != root)
+    prepare, original = run_branch(first, root)
+    assert original["dependencies"] == [prepare["id"]]
+    ok(command(client, project, "undo"))
+    run_branch(root)
 
 
 def case_concurrent_launch_is_exactly_once(client, app):
@@ -2981,6 +3276,89 @@ def case_library_import_exports_crossref_proceedings_with_persisted_publication_
     assert exported.fields["pages"] == "10-18"
 
 
+def case_run_priority_rejects_invalid_values_without_side_effects(client, app):
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from services.api.db import Event, EventSequence, Session
+
+    project = create(client)
+    node = add_node(client, project, config={"kind": "command", "command": [sys.executable, "-c", "pass"]})
+    queued = ok(client.post(f"/api/nodes/{node['id']}/run", json={"scope": "single"}))
+    run_url = f"/api/runs/{queued['id']}"
+    ok(client.post(run_url + "/priority", json={"priority": 9}))
+
+    def event_state():
+        with Session() as session:
+            cursor = session.get(EventSequence, project["id"]).sequence
+            sequences = tuple(session.scalars(select(Event.sequence)
+                .where(Event.project_id == project["id"]).order_by(Event.sequence)))
+            return cursor, sequences
+
+    before_run = ok(client.get(run_url))
+    before_events = event_state()
+    requests = TestClient(app, raise_server_exceptions=False)
+    try:
+        requests.cookies.update(client.cookies)
+        responses = []
+        for value in ("high", None, [], {}, True, False, 2.5, -2.5, "2.5"):
+            response = requests.post(run_url + "/priority", json={"priority": value})
+            responses.append((value, response, ok(client.get(run_url)), event_state()))
+        for value in ("1.0000000000000001", "1e-400"):
+            response = requests.post(
+                run_url + "/priority", content=f'{{"priority":{value}}}',
+                headers={"Content-Type": "application/json"},
+            )
+            responses.append((value, response, ok(client.get(run_url)), event_state()))
+    finally:
+        requests.close()
+    assert all(response.status_code == 422 for _, response, _, _ in responses), [
+        (value, response.status_code, response.json().get("detail")) for value, response, _, _ in responses
+    ]
+    for value, response, saved_run, saved_events in responses:
+        detail = response.json()["detail"]
+        assert detail["code"] == "INVALID_PRIORITY"
+        assert detail["retryable"] is False
+        assert "priority" in detail["message"]
+        assert saved_run == before_run, value
+        assert saved_events == before_events, value
+
+
+def case_run_priority_preserves_integer_values_and_default(client, app):
+    project = create(client)
+    node = add_node(client, project, config={"kind": "command", "command": [sys.executable, "-c", "pass"]})
+    queued = ok(client.post(f"/api/nodes/{node['id']}/run", json={"scope": "single"}))
+    run_url = f"/api/runs/{queued['id']}"
+    for body, expected in (
+        ({"priority": -8}, -8),
+        ({"priority": 9}, 9),
+        ({"priority": "+12"}, 12),
+        ({"priority": -4.0}, -4),
+        ({}, 0),
+    ):
+        changed = ok(client.post(run_url + "/priority", json=body))
+        saved = ok(client.get(run_url))
+        assert changed["priority"] == saved["priority"] == expected
+        assert type(changed["priority"]) is type(saved["priority"]) is int
+        assert changed["status"] == saved["status"] == queued["status"] == "queued"
+
+    for value, expected in (("-12e1", -120), ("1.250e2", 125), ("0e999999999999999999999", 0)):
+        changed = ok(client.post(
+            run_url + "/priority", content=f'{{"priority":{value}}}',
+            headers={"Content-Type": "application/json"},
+        ))
+        saved = ok(client.get(run_url))
+        assert changed["priority"] == saved["priority"] == expected
+        assert type(changed["priority"]) is type(saved["priority"]) is int
+        assert changed["status"] == saved["status"] == queued["status"] == "queued"
+
+    skipped = ok(client.post(
+        run_url + "/skip", content='{"priority":1.0000000000000001}',
+        headers={"Content-Type": "application/json"},
+    ))
+    assert skipped["status"] == "skipped"
+    assert skipped["priority"] == saved["priority"]
+
+
 def case_graph_command_shape_validation(client, app):
     from fastapi.testclient import TestClient
     from services.api.db import Session, CommandReceipt, TaskRun
@@ -3281,6 +3659,70 @@ def case_concurrent_research_config_edits(client, app):
             assert second_result["direction"] == "max"
 
 
+def case_file_edit_invalidates_project_bound_node_results(client, app):
+    import datetime as dt
+
+    from services.api.common import project_dir
+    from services.api.db import Node, Session, TaskRun
+
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}/file"
+    ok(client.put(endpoint, json={"path": "data/input.txt", "content": "1"}))
+    producer = add_node(client, project,
+        config={"kind": "command", "command": ["python", "-c", "print(1)"]},
+        inputs=[{"path": "data/input.txt", "project_scope": True, "destination": "input.txt"}])
+    consumer = add_node(client, project)
+    unrelated = add_node(client, project)
+    ok(command(client, project, "add_dependency", source=producer["id"], target=consumer["id"]))
+
+    with Session.begin() as session:
+        for info in (producer, consumer, unrelated):
+            node = session.get(Node, info["id"])
+            run = TaskRun(project_id=project["id"], node_id=node.id, branch_id=node.branch_id,
+                          kind="command", status="completed", request_id=str(uuid4()),
+                          node_revision=node.revision, dependencies=[],
+                          finished_at=dt.datetime.now(dt.timezone.utc).isoformat())
+            session.add(run)
+            session.flush()
+            run.output_path = f"runs/{run.id}"
+            output = project_dir(project["id"]) / run.output_path
+            (output / "workspace").mkdir(parents=True)
+            (output / "result.json").write_text('{"status": "completed"}')
+            if info is producer:
+                # The original run keeps its copied input snapshot.
+                (output / "workspace" / "input.txt").write_text("1")
+                (output / "metrics.json").write_text('{"score": 1}')
+            node.execution_status = "completed"
+            node.deliverable_status = "ready_for_review"
+            node.outputs = [
+                {"kind": "run", "id": run.id, "path": f"{run.output_path}/result.json", "project_scope": True},
+                {"kind": "file", "path": f"{run.output_path}/metrics.json", "project_scope": True},
+            ]
+            node.extra = {**node.extra, "latest_run_id": run.id, "last_run_id": run.id,
+                          "results_current": True, "needs_rerun": False, "result_revision": node.revision}
+            info["run_id"] = run.id
+
+    before = {node["id"]: node for node in graph(client, project)["nodes"]}
+    assert before[producer["id"]]["results_current"] is True
+    assert before[consumer["id"]]["results_current"] is True
+
+    ok(client.put(endpoint, json={"path": "data/input.txt", "content": "99"}))
+
+    after = {node["id"]: node for node in graph(client, project)["nodes"]}
+    assert after[producer["id"]]["results_current"] is False
+    assert after[producer["id"]]["needs_rerun"] is True
+    assert after[producer["id"]]["deliverable_status"] == "needs_update"
+    assert after[producer["id"]]["outputs"] == before[producer["id"]]["outputs"]
+    assert after[producer["id"]].get("latest_run_id") == producer["run_id"]
+    assert after[consumer["id"]]["results_current"] is False
+    assert after[consumer["id"]]["needs_rerun"] is True
+    assert after[unrelated["id"]] == before[unrelated["id"]]
+    assert ok(client.get(f"/api/runs/{producer['run_id']}"))["status"] == "completed"
+    snapshot = project_dir(project["id"]) / "runs" / producer["run_id"] / "workspace" / "input.txt"
+    assert snapshot.read_text() == "1"
+    assert (project_dir(project["id"]) / "data" / "input.txt").read_text() == "99"
+
+
 def case_cleanup_invalidates_deleted_graph_results(client, app):
     import datetime as dt
 
@@ -3357,6 +3799,17 @@ def case_library_pdf_rename_invalidates_passages(client, app):
     ok(client.post(library + "/reindex"))
     passages = str(ok(client.get(library + "/passages")))
     assert "NEW MEASUREMENT 99" in passages and "OLD MEASUREMENT 7" not in passages
+def case_paper_check_reads_citations_with_notes_and_stars(client, app):
+    project = create(client)
+    paper = ok(client.get(f"/api/papers/{project['id']}"))
+    ok(client.patch(f"/api/papers/{paper['id']}", json={"data": {
+        "source": r"\citep[see][p.~3]{noted,known} \citet*{starred} \cite{plain} \citep[e.g.][]{known}",
+        "bibtex": "@article{known,title={Example}}"}}))
+    issues = ok(client.post(f"/api/papers/{paper['id']}/check"))["issues"]
+    assert sorted(issue["text"] for issue in issues if issue["kind"] == "missing_citation") == [
+        "noted", "plain", "starred"]
+
+
 def case_cleanup_invalidates_file_bound_manuscripts(client, app):
     from services.api.common import project_dir
     from services.api.db import PaperDocument, Session, TaskRun
@@ -3402,6 +3855,56 @@ def case_cleanup_invalidates_file_bound_manuscripts(client, app):
         )
 
 
+def case_equivalent_file_locators_share_invalidation(client, app):
+    from services.api.db import Analysis, Session
+
+    project_id = create(client)["id"]
+    endpoint = f"/api/projects/{project_id}/file"
+    paths = ["data/score.csv", "data/score.csv.old", "other/score.csv"]
+    if os.name == "posix":
+        paths.append("data\\score.csv")
+    for path in paths:
+        ok(client.put(endpoint, json={"path": path, "content": "score\n1\n"}))
+
+    def binding(path):
+        return {"dependency_bindings": [{"source_kind": "file", "source_id": path, "target_path": "/result"}]}
+
+    spellings = ["./data/score.csv", "data//score.csv", "other/../data/score.csv"]
+    analyses = {}
+    for path in (*paths, *spellings):
+        record = ok(client.post("/api/analyses", json={"project_id": project_id, "data": binding(path)}))
+        stored = record["data"]["dependency_bindings"][0]["source_id"]
+        assert stored == (path if path in paths else "data/score.csv")
+        analyses[path] = record["id"]
+        for replace in (True, False):
+            record = ok(client.patch(f"/api/analyses/{record['id']}", json={"data": binding(path), "replace_data": replace}))
+            assert record["data"] == binding(stored)
+    with Session.begin() as session:
+        # Records from before the locators were normalized keep the text the client sent.
+        for path in spellings:
+            legacy = Analysis(project_id=project_id, title="Legacy", data=binding(path))
+            session.add(legacy)
+            session.flush()
+            analyses["legacy " + path] = legacy.id
+    changes = (
+        lambda: client.put(endpoint, json={"path": "data/score.csv", "content": "score\n99\n"}),
+        lambda: client.post(endpoint + "/rename", json={"path": "data/score.csv", "new_path": "data/moved.csv"}),
+        lambda: client.put(endpoint, json={"path": "data/score.csv", "content": "score\n1\n"}),
+        lambda: client.delete(endpoint, params={"path": "data/score.csv"}),
+    )
+    for change in changes:
+        for identifier in analyses.values():
+            ok(client.patch(f"/api/analyses/{identifier}", json={"status": "available"}))
+        ok(change())
+        for path, identifier in analyses.items():
+            record = ok(client.get(f"/api/analyses/{identifier}"))
+            affected = path not in paths[1:]
+            assert record["status"] == ("needs_update" if affected else "available"), path
+            stale = record["data"].get("stale_dependencies", [])
+            expected = path.removeprefix("legacy ") if path.startswith("legacy ") else "data/score.csv"
+            assert [entry["source_id"] for entry in stale] == ([expected] if affected else []), path
+
+
 def case_library_pdf_delete_invalidates_passages(client, app):
     project = create(client)
     endpoint = f"/api/projects/{project['id']}"
@@ -3431,6 +3934,56 @@ def case_library_pdf_delete_invalidates_passages(client, app):
     }
     sibling = sources["library/nested-sibling"]
     assert "SYNTHETIC PDF TEXT" in str(ok(client.get(f"/api/library/{sibling}/passages")))
+
+
+def case_library_pdf_patch_invalidates_passages(client, app):
+    from services.api.common import project_dir
+    from services.api.db import Session, SourcePassage
+    from sqlalchemy import select
+
+    project = create(client)
+    library_dir = project_dir(project["id"]) / "library"
+    library_dir.mkdir(parents=True, exist_ok=True)
+    (library_dir / "one.pdf").write_bytes(pdf_bytes("First evidence"))
+    (library_dir / "two.pdf").write_bytes(pdf_bytes("Second evidence"))
+
+    source = ok(client.post("/api/library/import", json={
+        "project_id": project["id"],
+        "paper": {"title": "Original source", "pdf_path": "library/one.pdf"},
+    }))
+    library = f"/api/library/{source['id']}"
+    ok(client.post(library + "/reindex"))
+    initial_passages = ok(client.get(library + "/passages"))
+    assert [row["data"]["text"] for row in initial_passages] == ["First evidence"]
+    assert initial_passages[0]["data"]["source_file"] == "one.pdf"
+    original_key = ok(client.get(library))["data"]["citation_key"]
+
+    # Metadata-only edit control: passages and fulltext reading_scope stay intact.
+    ok(client.patch(library, json={"title": "Renamed source", "data": {"notes": "metadata only"}}))
+    after_meta = ok(client.get(library + "/passages"))
+    assert [row["data"]["text"] for row in after_meta] == ["First evidence"]
+    assert ok(client.get(library))["data"]["reading_scope"] == "fulltext"
+
+    # Changing the effective pdf_path must invalidate normalized passage rows and cached fulltext scope.
+    patched = ok(client.patch(library, json={"data": {"pdf_path": "library/two.pdf"}}))
+    assert patched["data"]["citation_key"] == original_key
+    assert patched["data"]["passages"] == []
+    assert patched["data"]["reading_scope"] == "metadata/abstract"
+    assert ok(client.get(library + "/passages")) == []
+    with Session() as session:
+        rows = [
+            row for row in session.scalars(select(SourcePassage).where(
+                SourcePassage.project_id == project["id"]))
+            if row.data.get("paper_id") == source["id"]
+        ]
+        assert rows == []
+
+    # Subsequent reindex extracts the new backing PDF cleanly.
+    ok(client.post(library + "/reindex"))
+    reindexed_passages = ok(client.get(library + "/passages"))
+    assert [row["data"]["text"] for row in reindexed_passages] == ["Second evidence"]
+    assert reindexed_passages[0]["data"]["source_file"] == "two.pdf"
+    assert ok(client.get(library))["data"]["reading_scope"] == "fulltext"
 
 
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]

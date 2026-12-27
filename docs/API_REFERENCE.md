@@ -587,7 +587,7 @@ Known domain failures: `404` NOT_FOUND; `422` INVALID_PROTOCOL.
 
 #### `POST /api/projects/{ident}/statistics/paired`
 
-Require project-relative existing path and unit_column/baseline_column/candidate_column. Worker analysis_type=paired uses independent unit clusters; optional direction lower/higher, confidence, bootstrap_samples, seed and meaningful_effect configure the analysis. When required policy or an explicit verifier guard applies, path must select the uniquely admitted source-bound checked artifact or its verified graph input copy. Optional unguarded requests remain available. Return Run, not a confidence interval immediately.
+Require project-relative existing path and three different columns as unit_column/baseline_column/candidate_column. Worker analysis_type=paired uses independent unit clusters; optional direction lower/higher, confidence, bootstrap_samples, seed and meaningful_effect configure the analysis. When required policy or an explicit verifier guard applies, path must select the uniquely admitted source-bound checked artifact or its verified graph input copy. Optional unguarded requests remain available. Return Run, not a confidence interval immediately.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |
@@ -597,7 +597,7 @@ Body: `application/json`: `PairedStatisticsRequest`; required.
 
 Success `200`: `application/json`: `Run`.
 
-Known domain failures: `403` PATH_ESCAPE; `404` NOT_FOUND or MISSING_ARTIFACT; `422` MISSING_FIELD.
+Known domain failures: `403` PATH_ESCAPE; `404` NOT_FOUND or MISSING_ARTIFACT; `422` MISSING_FIELD or DUPLICATE_COLUMN.
 
 #### `POST /api/projects/{ident}/statistics/review`
 
@@ -670,7 +670,7 @@ Known domain failures: `400` INVALID_ARCHIVE, UNSAFE_ARCHIVE or graph validation
 
 #### `GET /api/projects/{ident}/download`
 
-FileResponse with inline Content-Disposition and the file's basename. Content type depends on its filename; use the response bytes/blob, not JSON. No text-size limit is applied here.
+FileResponse with inline Content-Disposition and the file's basename. Content type depends on its filename; use the response bytes/blob, not JSON. Anything but a PDF carries a sandboxing Content-Security-Policy, so an HTML or SVG file opened in a tab runs no scripts and loads nothing. No text-size limit is applied here.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |
@@ -683,7 +683,7 @@ Known domain failures: `400` NOT_FILE; `403` PATH_ESCAPE; `404` NOT_FOUND or MIS
 
 #### `POST /api/projects/{ident}/export`
 
-ZIP contains forest-project.json and eligible workspace files. Optional paths selects included file prefixes, not a smaller graph/resource/run manifest. Export omits private graph history and machine fields while preserving the nonsecret project provider ID; credentials remain excluded. An included ordinary file above 100 MiB is rejected with a structured 413 EXPORT_FILE_TOO_LARGE error naming its relative path; symlinks and hidden paths are skipped. Do not treat the archive as an encrypted secret store.
+ZIP contains forest-project.json and eligible workspace files. Optional paths selects included file prefixes, not a smaller graph/resource/run manifest. Export omits private graph history and machine fields while preserving the nonsecret project provider ID; credentials remain excluded. An included ordinary file above 100 MiB is rejected with a structured 413 EXPORT_FILE_TOO_LARGE error naming its relative path. An archive the import of the same server would refuse for its ZIP size, number of members or uncompressed size is rejected with 413 EXPORT_ARCHIVE_TOO_LARGE; symlinks and hidden paths are skipped. Do not treat the archive as an encrypted secret store.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |
@@ -794,7 +794,7 @@ Known domain failures: `403` PATH_ESCAPE; `404` NOT_FOUND; `422` INVALID_FILE_PA
 
 #### `POST /api/projects/{ident}/upload`
 
-multipart/form-data field file; directory is a QUERY parameter, default uploads. Only the uploaded filename basename is used. Publish the file, increment its file revision (including identical-byte replacements), set user_import origin, mark consumers stale and return path/size/origin. Older editor expected_revision values then return REVISION_CONFLICT. Exceeding configured max_upload_mb preserves an existing destination and removes only the temporary file.
+multipart/form-data field file; directory is a QUERY parameter, default uploads. Only the uploaded filename basename is used. Publish the file, increment its file revision (including identical-byte replacements), set user_import origin, mark consumers stale and return path/size/origin. Uploads of paper/paper.tex or paper/references.bib must be UTF-8 and synchronize PaperDocument as a manual manuscript revision. Older editor expected_revision values then return REVISION_CONFLICT. Exceeding configured max_upload_mb preserves an existing destination and removes only the temporary file.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |
@@ -806,7 +806,7 @@ Body: `multipart/form-data`: `Body_upload_api_projects__ident__upload_post`; req
 
 Success `200`: `application/json`: `FileUpload`.
 
-Known domain failures: `403` PATH_ESCAPE; `404` NOT_FOUND; `409` WORKSPACE_PENDING; `413` UPLOAD_TOO_LARGE.
+Known domain failures: `403` PATH_ESCAPE; `404` NOT_FOUND; `409` WORKSPACE_PENDING; `413` UPLOAD_TOO_LARGE; `422` BINARY_MANUSCRIPT.
 
 ### Graph
 
@@ -1102,13 +1102,13 @@ Success `200`: `application/x-bibtex`: `string`.
 
 #### `POST /api/library/import`
 
-Supply project_id and an identifier (DOI/arXiv/public PDF) or paper metadata as an object or list. Save records and passages. Within a project, a matching publication reuses its saved record during concurrent imports. Returns one RecordItem or {records:[...]}. Source metadata remains extensible.
+Supply a nonblank project_id string and an identifier (DOI/arXiv/public PDF) or paper metadata as an object or list. Save records and passages. Within a project, a matching publication reuses its saved record during concurrent imports. Returns one RecordItem or {records:[...]}. Source metadata remains extensible.
 
 Body: `application/json`: `LibraryImportRequest`; required.
 
 Success `200`: `application/json`: `RecordItem or object`.
 
-Known domain failures: `400` MISSING_IDENTIFIER; `404` NOT_FOUND; `422` IMPORT_FAILED.
+Known domain failures: `400` MISSING_IDENTIFIER; `404` NOT_FOUND; `422` INVALID_PROJECT_ID or IMPORT_FAILED.
 
 #### `POST /api/library/search`
 
@@ -2544,7 +2544,7 @@ Known domain failures: `404` NOT_FOUND.
 
 #### `POST /api/runs/{ident}/{action}`
 
-Actions: cancel, pause, resume, retry, skip, priority. retry requires a terminal run and returns a NEW Run. cancel is idempotent for terminal runs. pause accepts queued/waiting/budget_exhausted/running; resume accepts paused/waiting_input/waiting/budget_exhausted plus the documented legacy Agent context failure. skip accepts queued only. priority converts body.priority with int(). Resume can merge Agent budget and context_char_budget (integer >=1000). Return the persisted Run; process actions can fail with 409.
+Actions: cancel, pause, resume, retry, skip, priority. retry requires a terminal run and returns a NEW Run. cancel is idempotent for terminal runs. pause accepts queued/waiting/budget_exhausted/running; resume accepts paused/waiting_input/waiting/budget_exhausted plus the documented legacy Agent context failure. skip accepts queued only. priority requires an integer-valued number or an integer string, defaults to 0 when omitted, and rejects invalid values without changing the run. Resume can merge Agent budget and context_char_budget (integer >=1000). Return the persisted Run; process actions can fail with 409.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |
@@ -2555,7 +2555,7 @@ Body: `application/json`: `RunActionRequest`; optional.
 
 Success `200`: `application/json`: `Run`.
 
-Known domain failures: `404` NOT_FOUND or UNKNOWN_ACTION; `409` RUN_ACTIVE, INVALID_RUN_STATE or PROCESS_UNAVAILABLE; `422` INVALID_RUN_KIND, INVALID_CONTEXT_BUDGET or INVALID_AGENT_BUDGET.
+Known domain failures: `404` NOT_FOUND or UNKNOWN_ACTION; `409` RUN_ACTIVE, INVALID_RUN_STATE or PROCESS_UNAVAILABLE; `422` INVALID_RUN_KIND, INVALID_CONTEXT_BUDGET, INVALID_AGENT_BUDGET or INVALID_PRIORITY.
 
 ### Sharing
 
@@ -2572,6 +2572,31 @@ Body: `application/json`: `ShareRequest`; optional.
 Success `200`: `application/json`: `ShareCreated`.
 
 Known domain failures: `404` NOT_FOUND.
+
+#### `GET /api/projects/{ident}/shares`
+
+Owner only. List active and revoked shares newest first without tokens, URLs or selection data.
+
+| Parameter | Location | Type | Required | Default / description |
+| --- | --- | --- | --- | --- |
+| `ident` | path | string | yes |  |
+
+Success `200`: `application/json`: `object[]`.
+
+Known domain failures: `401` UNAUTHORIZED; `403` ORIGIN_DENIED; `404` NOT_FOUND.
+
+#### `DELETE /api/projects/{ident}/shares/{share_id}`
+
+Owner only. Disable the project's share by its management ID. Repeating a revocation succeeds.
+
+| Parameter | Location | Type | Required | Default / description |
+| --- | --- | --- | --- | --- |
+| `ident` | path | string | yes |  |
+| `share_id` | path | string | yes |  |
+
+Success `200`: `application/json`: `object`.
+
+Known domain failures: `401` UNAUTHORIZED; `403` ORIGIN_DENIED; `404` NOT_FOUND.
 
 #### `DELETE /api/shares/{token}`
 
@@ -4689,7 +4714,7 @@ Additional properties: extensible JSON.
 | Field | Type | Required | Details |
 | --- | --- | --- | --- |
 | `request_id` | string | no | Used by retry; other run actions ignore it. |
-| `priority` | integer | no | Used by priority, default 0; handler converts with int(). |
+| `priority` | integer or string | no | Used by priority. Accepts integer-valued JSON numbers and integer strings accepted by int(), including signed values. Defaults to 0 when omitted. Default: `0`. |
 | `context_char_budget` | integer | no | resume only; Agent run, integer >= 1000. |
 | `agent_budget` | JsonObject | no | resume only; merges editable per-Agent token/cost/time hard limits after budget validation. Legacy steps is accepted as a bounded work-round hint, never a cumulative research limit. |
 

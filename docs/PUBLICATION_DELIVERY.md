@@ -53,7 +53,11 @@ receipts, checks units/data volume, and retains the remaining matrix explicitly.
 List at least two distinct completed analysis runs in `analysis_run_ids`,
 separate from the runs that produced the raw observations.
 Statistics bind effects and confidence limits to the actual independent
-analysis measurements using JSON pointers.
+analysis measurements using JSON pointers. Another listed analysis run must
+provide matching evidence for each claimed primary statistic; contradictory or
+unrelated runs are reported as gaps. Intentionally distinct analyses declare
+`analysis_assessments` with both run IDs, a relation (`agreement`,
+`disagreement` or `distinct_scope`) and their separate scope.
 
 The manuscript audit requires a readable PDF from the final compiler pass,
 clean layout preflight, structured draft and actual LaTeX auxiliary placement report.

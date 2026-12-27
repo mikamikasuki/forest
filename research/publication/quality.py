@@ -40,6 +40,19 @@ def _pointer(value,path):
     return value
 
 
+def _analysis_values(run, pointers):
+    actual=run.get('metrics',{}).get('observed_metrics',run.get('metrics',{}))
+    values={}
+    for key in ('effect','ci_low','ci_high'):
+        # Source values must already be actual finite numbers: a boolean flag or
+        # numeric-looking string is not a measured effect or interval endpoint.
+        value=_pointer(actual,pointers[key])
+        if not _number(value):
+            raise ValueError('Analysis metric must be an actual finite number, not a boolean or numeric string')
+        values[key]=float(value)
+    return values
+
+
 def _official(url, kind):
     """Require a final proceedings record, or a sourced official decision."""
     parsed = urlparse(url or '')
@@ -215,6 +228,18 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
     baselines = records('baselines', ('id', 'source', 'fair_budget'))
     ablations = records('ablations', ('id', 'mechanism'))
     studies = records('studies', ('id', 'argumentative_duty'))
+    candidate_id = manifest.get('candidate')
+    candidate_id = candidate_id if isinstance(candidate_id, str) and candidate_id.strip() else None
+    if candidate_id is not None and any(x['id'] == candidate_id for x in baselines):
+        gap('invalid_baselines', 'Declare comparator IDs distinct from the candidate ' + candidate_id + '.', 'Experiment Designer')
+        baselines = [x for x in baselines if x['id'] != candidate_id]
+    comparator_ids = {x['id'] for x in baselines}
+    if candidate_id is not None:
+        comparator_ids.add(candidate_id)
+    colliding_ablations = [x['id'] for x in ablations if x['id'] in comparator_ids]
+    if colliding_ablations:
+        gap('invalid_ablations', 'Give mechanism ablations IDs distinct from the candidate and baselines: ' + ', '.join(sorted(map(str, colliding_ablations))) + '.', 'Experiment Designer')
+        ablations = [x for x in ablations if x['id'] not in comparator_ids]
     seeds = manifest.get('seeds', [])
     if not isinstance(seeds, list) or any(isinstance(s, bool) or not isinstance(s, int) for s in seeds) or len(set(seeds)) != len(seeds):
         gap('invalid_seeds', 'Declare distinct integer seeds/independent replicate IDs.', 'Experiment Designer'); seeds = []
@@ -313,26 +338,81 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
         gap('insufficient_real_data', f"{len(undersized)} measured cells have fewer independent units than their dataset protocol/accepted-paper target ({unit_target}).", 'Experimenter')
 
     analysis_ids = array('analysis_run_ids')
-    if any(
+    analysis_valid = not (any(
         not isinstance(rid, str) or not completed(rid) or rid in measured_runs
         or run_by_id[rid].get('kind') not in ('analysis', 'agent', 'command')
         for rid in analysis_ids
-    ) or len(set(analysis_ids)) < 2:
+    ) or len(set(analysis_ids)) < 2)
+    if not analysis_valid:
         gap('independent_analysis', 'List at least two distinct completed analysis runs.', 'Analyst')
+    assessments={}
+    for item in array('analysis_assessments'):
+        scope=item.get('scope') if isinstance(item,dict) else None
+        pair=(item.get('analysis_run_id'),item.get('secondary_analysis_run_id')) if isinstance(item,dict) else None
+        relation=item.get('relation') if isinstance(item,dict) else None
+        if (not pair or not all(isinstance(x,str) and x for x in pair)
+                or relation not in ('agreement','disagreement','distinct_scope')
+                or not isinstance(scope,str) or not scope.strip()):
+            gap('invalid_analysis_assessments','Each analysis assessment names two run IDs, relation (agreement, disagreement or distinct_scope) and its scope.','Analyst')
+            continue
+        assessments[pair]=(relation,scope.strip())
     stats = array('statistics')
     if not stats or any(not isinstance(s, dict) or s.get('analysis_run_id') not in analysis_ids or
                         not all(_number(s.get(k)) for k in ('effect', 'ci_low', 'ci_high')) or s['ci_low'] > s['ci_high'] for s in stats):
         gap('statistics', 'Record actual independently recomputed effects and uncertainty intervals with their analysis run IDs.', 'Analyst')
+    default_pointers={'effect':'/improvement','ci_low':'/ci_low','ci_high':'/ci_high'}
     for statistic in stats:
         try:
-            run=run_by_id[statistic['analysis_run_id']]
-            actual=run.get('metrics',{}).get('observed_metrics',run.get('metrics',{}))
-            pointers=statistic.get('pointers',{'effect':'/improvement','ci_low':'/ci_low','ci_high':'/ci_high'})
+            if not isinstance(statistic,dict):
+                raise TypeError('Statistic must be an object')
+            selected=statistic['analysis_run_id']
+            pointers=statistic.get('pointers',default_pointers)
+            if not isinstance(pointers,dict) or not all(k in pointers for k in ('effect','ci_low','ci_high')):
+                raise ValueError('Pointers must name effect, ci_low and ci_high')
+            selected_values=_analysis_values(run_by_id[selected],pointers)
             for key in ('effect','ci_low','ci_high'):
-                if not math.isclose(float(_pointer(actual,pointers[key])),statistic[key],rel_tol=1e-10,abs_tol=1e-12):
+                if not math.isclose(selected_values[key],statistic[key],rel_tol=1e-10,abs_tol=1e-12):
                     raise ValueError('Declared statistics do not match the completed analysis measurements')
         except (ValueError,TypeError,KeyError,IndexError) as exc:
             gap('unbound_statistics',str(exc)+': '+str(statistic),'Analyst')
+            continue
+        if not analysis_valid:
+            continue
+        agreements,conflicts,unverified,separate=[],[],[],[]
+        for rid in dict.fromkeys(analysis_ids):
+            if rid==selected:
+                continue
+            assessment=assessments.get((selected,rid))
+            if assessment and assessment[0]=='distinct_scope':
+                separate.append(f"{rid} ({assessment[1]})")
+                continue
+            try:
+                other=_analysis_values(run_by_id[rid],pointers)
+            except (ValueError,TypeError,KeyError,IndexError):
+                unverified.append(rid)
+                continue
+            if assessment and assessment[0]=='disagreement':
+                conflicts.append((rid,other,assessment[1]))
+            elif all(math.isclose(other[key],selected_values[key],rel_tol=1e-10,abs_tol=1e-12) for key in ('effect','ci_low','ci_high')):
+                agreements.append(rid)
+            else:
+                conflicts.append((rid,other,assessment[1] if assessment else ''))
+        if conflicts:
+            detail='; '.join(
+                f"{rid} reports effect={values['effect']} CI=[{values['ci_low']}, {values['ci_high']}]"
+                + (f" ({assessment})" if assessment else '')
+                for rid,values,assessment in conflicts)
+            gap('statistics', f"Secondary analysis contradicts the primary statistic on run {selected}: {detail}.", 'Analyst')
+        if not agreements:
+            if conflicts:
+                reason='contradictory secondary analysis run(s): '+', '.join(rid for rid,_,_ in conflicts)
+            elif unverified:
+                reason='different quantity or unrelated secondary run(s) without matching metric pointers: '+', '.join(unverified)
+            elif separate:
+                reason='intentional separate scope declared: '+'; '.join(separate)
+            else:
+                reason='no distinct secondary analysis run was listed'
+            gap('independent_analysis', f"Primary statistic on run {selected} lacks source-bound independent recomputation evidence ({reason}).", 'Analyst')
     reviewers = array('reviewer_run_ids')
     if not reviewers or any(not isinstance(rid,str) or not completed(rid) or rid in measured_runs or rid in analysis_ids or run_by_id.get(rid,{}).get('config',{}).get('role') not in ('Reviewer','Submission Reviewer') for rid in reviewers):
         gap('independent_review', 'Complete an independent submission review after measurements, analyses and the compiled draft exist.', 'Submission Reviewer')

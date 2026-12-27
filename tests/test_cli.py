@@ -372,6 +372,15 @@ def test_wait_checks_deadline_before_querying_next_run(monkeypatch):
     assert result["pending_run_ids"] == ["r1", "r2"]
 
 
+@pytest.mark.parametrize("response", [{"id": "r2", "status": "completed"}, {"status": "completed"}, ["r1"]])
+def test_wait_rejects_response_that_is_not_the_requested_run(response):
+    scenario = HTTPScenario(lambda call: response)
+    with pytest.raises(CliError) as error:
+        scenario.execute(["--json", "run", "wait", "r1"])
+    assert error.value.code == "INVALID_RESPONSE" and error.value.exit_code == 1
+    assert len(scenario.calls) == 1
+
+
 def test_wait_http_timeout_reports_observation_timeout(monkeypatch, capsys):
     clock = iter([0.0, 0.1, 0.5])
     monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock))
@@ -448,6 +457,20 @@ def test_project_config_rejects_values_the_api_cannot_encode(tmp_path, name, con
     assert scenario.calls == []
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_json_project_config_preserves_text_with_or_without_bom(tmp_path, encoding):
+    config = {"experiment": {"label": "A\ufeff测量"}}
+    configuration = tmp_path / "project.json"
+    configuration.write_text(json.dumps(config, ensure_ascii=False), encoding=encoding)
+    scenario = HTTPScenario(lambda call: {"id": "created", **call["body"]})
+
+    assert scenario.execute(["project", "create", "--name", "Measurements", "--config-file", str(configuration)]) == 0
+    assert len(scenario.calls) == 1
+    call = scenario.calls[0]
+    assert (call["method"], call["path"]) == ("POST", "/api/projects")
+    assert call["body"]["config"] == config
+
+
 def test_toml_project_config_is_transmitted_as_object(tmp_path):
     configuration = tmp_path / "project.toml"
     configuration.write_text('[publication_profile]\nid = "operational"\n')
@@ -507,3 +530,58 @@ raise SystemExit(main(sys.argv[1:]))
                             env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "FOREST" in result.stdout or "usage: forest" in result.stdout
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "utf-8"])
+@pytest.mark.parametrize(
+    "value",
+    [{"error": None}, [{"id": "demo", "name": "a" * 80}, {"id": "other"}]],
+)
+def test_human_generated_markers_respect_stdout_encoding(monkeypatch, encoding, value):
+    from forest_cli.output import emit
+
+    output = io.BytesIO()
+    with io.TextIOWrapper(
+        output, encoding=encoding, newline="\n", write_through=True
+    ) as stdout:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", stdout)
+            emit(value)
+        text = output.getvalue().decode(encoding)
+    if isinstance(value, dict):
+        assert text == "error: " + ("—" if encoding == "utf-8" else "-") + "\n"
+    else:
+        rows = text.splitlines()
+        assert len(rows) == 4
+        assert rows[2].endswith("…" if encoding == "utf-8" else "...")
+        assert len(rows[2]) <= len(rows[0])
+        assert rows[3].endswith("—" if encoding == "utf-8" else "-")
+
+
+@pytest.mark.parametrize("has_encoding", [False, True])
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ([{"id": "demo"}], "id  \n----\ndemo\n"),
+        ({"error": None}, "error: —\n"),
+        (
+            [{"name": "a" * 80}],
+            "name" + " " * 56 + "\n" + "-" * 60 + "\n" + "a" * 59 + "…\n",
+        ),
+    ],
+)
+def test_human_markers_allow_stdout_without_known_encoding(
+    monkeypatch, has_encoding, value, expected
+):
+    from types import SimpleNamespace
+
+    from forest_cli.output import emit
+
+    buffer = io.StringIO()
+    stream = SimpleNamespace(write=buffer.write)
+    if has_encoding:
+        stream.encoding = None
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", stream)
+        emit(value)
+    assert buffer.getvalue() == expected

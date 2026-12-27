@@ -60,6 +60,37 @@ def test_duplicate_headers_fail_for_input_stream_without_closing_it(tmp_path):
     assert output.read_bytes() == sentinel
 
 
+@pytest.mark.parametrize(
+    ('csv_text', 'line'),
+    [
+        ('unit,baseline,candidate\nu1,10,9,100\nu2,10,9\n', 2),
+        ('unit,baseline,candidate\nu1,10,9\nu2,10,9,100\n', 3),
+        ('unit,baseline,candidate,metadata\nu1,10,9\nu2,10,9,b\n', 2),
+        ('unit,baseline,candidate\nu1,10\nu2,10,9\n', 2),
+    ],
+)
+def test_malformed_row_width_fails_before_output(tmp_path, csv_text, line):
+    source = tmp_path / 'paired.csv'
+    output = tmp_path / 'metrics.json'
+    sentinel = b'preserve this existing result'
+    source.write_text(csv_text)
+    output.write_bytes(sentinel)
+
+    with pytest.raises(ValueError, match=rf'CSV row {line} width differs from its header'):
+        paired_csv(source, output=output, **paired_options())
+
+    assert output.read_bytes() == sentinel
+
+
+def test_valid_quoted_and_empty_metadata_keep_expected_result(tmp_path):
+    stream = io.StringIO('unit,baseline,candidate,metadata\nu1,10,9,"a,b"\nu2,10,9,\n')
+
+    result = paired_csv(tmp_path / 'retained.csv', input_stream=stream, **paired_options())
+
+    assert result['improvement'] == 1.0
+    assert not stream.closed
+
+
 def test_distinct_headers_keep_expected_lower_direction_result(tmp_path):
     source = tmp_path / 'paired.csv'
     source.write_text('unit,baseline,candidate,metadata\nu1,10,9,a\nu2,10,9,b\n')
@@ -98,6 +129,28 @@ def test_missing_requested_column_boundary_is_unchanged(tmp_path):
         paired_csv(source, **paired_options())
 
 
+@pytest.mark.parametrize(
+    'columns',
+    [
+        {'candidate_column': 'baseline'},
+        {'unit_column': 'candidate'},
+        {'unit_column': 'baseline'},
+        {'unit_column': 'baseline', 'candidate_column': 'baseline'},
+    ],
+)
+def test_repeated_column_selection_fails_before_output(tmp_path, columns):
+    source = tmp_path / 'paired.csv'
+    output = tmp_path / 'metrics.json'
+    sentinel = b'preserve this existing result'
+    source.write_text('unit,baseline,candidate\n1,10,1\n2,20,2\n')
+    output.write_bytes(sentinel)
+
+    with pytest.raises(ValueError, match='distinct identity and score columns'):
+        paired_csv(source, output=output, **paired_options(**columns))
+
+    assert output.read_bytes() == sentinel
+
+
 def test_nonfinite_score_boundary_is_unchanged(tmp_path):
     source = tmp_path / 'paired.csv'
     source.write_text('unit,baseline,candidate\nu1,10,nan\nu2,10,9\n')
@@ -106,11 +159,11 @@ def test_nonfinite_score_boundary_is_unchanged(tmp_path):
         paired_csv(source, **paired_options())
 
 
-def test_api_enqueue_and_direct_worker_preserve_duplicate_failure_and_valid_provenance(tmp_path):
+def test_api_enqueue_and_direct_worker_preserve_csv_failure_and_valid_provenance(tmp_path):
     """Exercise the actual API queue and paired worker branch in an isolated interpreter."""
     root = Path(__file__).resolve().parents[1]
     layouts = {}
-    for scenario in ('duplicate', 'valid'):
+    for scenario in ('duplicate', 'wide', 'narrow', 'repeated', 'valid'):
         scenario_root = (tmp_path / scenario).resolve()
         layout = {
             'root': scenario_root,
@@ -136,7 +189,7 @@ def test_api_enqueue_and_direct_worker_preserve_duplicate_failure_and_valid_prov
         for index, left in enumerate(destinations)
         for right in destinations[index + 1:]
     )
-    for scenario in ('duplicate', 'valid'):
+    for scenario in ('duplicate', 'wide', 'narrow', 'repeated', 'valid'):
         layout = layouts[scenario]
         env = {
             **os.environ,
@@ -161,7 +214,7 @@ def _run_api_worker_scenario(scenario):
     from sqlalchemy import select
 
     from services.api.common import project_dir
-    from services.api.db import Analysis, Session, migrate
+    from services.api.db import Analysis, Session, TaskRun, migrate
     from services.api.main import app
     from services.worker.execute import execute
 
@@ -210,26 +263,51 @@ def _run_api_worker_scenario(scenario):
         assert run['status'] == 'queued'
         return run
 
-    if scenario == 'duplicate':
-        project = create_project('Duplicate paired headers')
-        content = (
-            b'unit,baseline,candidate,candidate\n'
-            b'u1,10,9,100\n'
-            b'u2,10,9,100\n'
-        )
+    invalid = {
+        'duplicate': (
+            b'unit,baseline,candidate,candidate\nu1,10,9,100\nu2,10,9,100\n',
+            'Duplicate CSV column names',
+        ),
+        'wide': (
+            b'unit,baseline,candidate\nu1,10,9,100\nu2,10,9,100\n',
+            'CSV row 2 width differs from its header',
+        ),
+        'narrow': (
+            b'unit,baseline,candidate,metadata\nu1,10,9\nu2,10,9,b\n',
+            'CSV row 2 width differs from its header',
+        ),
+    }
+    if scenario in invalid:
+        project = create_project(f'Invalid paired CSV: {scenario}')
+        content, expected_error = invalid[scenario]
         upload_result = upload(project, content)
-        run = enqueue(project, upload_result['path'], 'duplicate-run')
+        run = enqueue(project, upload_result['path'], f'{scenario}-run')
         output = project_dir(project['id']) / run['output_path']
         with Session() as session:
             assert session.scalar(select(Analysis).where(Analysis.project_id == project['id'])) is None
 
-        with pytest.raises(ValueError, match='Duplicate CSV column names'):
+        with pytest.raises(ValueError, match=expected_error):
             execute(run['id'])
 
         assert (output / 'paired-input.csv').read_bytes() == content
         assert not (output / 'metrics.json').exists()
         with Session() as session:
             assert session.scalar(select(Analysis).where(Analysis.project_id == project['id'])) is None
+    elif scenario == 'repeated':
+        project = create_project('Repeated paired columns')
+        path = upload(project, b'unit,baseline,candidate\nu1,10,1\nu2,20,2\n')['path']
+        columns = {'unit_column': 'unit', 'baseline_column': 'baseline', 'candidate_column': 'candidate'}
+        for repeated in (
+            {'candidate_column': 'baseline'}, {'unit_column': 'baseline'}, {'unit_column': 'candidate'},
+        ):
+            response = client.post(
+                f"/api/projects/{project['id']}/statistics/paired",
+                json={'path': path, **columns, **repeated},
+            )
+            assert response.status_code == 422, response.text
+            assert response.json()['detail']['code'] == 'DUPLICATE_COLUMN'
+        with Session() as session:
+            assert session.scalar(select(TaskRun).where(TaskRun.project_id == project['id'])) is None
     elif scenario == 'valid':
         project = create_project('Distinct paired headers')
         content = b'unit,baseline,candidate,metadata\nu1,10,9,a\nu2,10,9,b\n'

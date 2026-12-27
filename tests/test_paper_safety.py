@@ -369,6 +369,57 @@ def case_files_creates_protected_manuscript_before_studio(client):
     assert publish(pid, enqueue_generation(pid), bundle(pid, 'new', 'Generated. '))['publication'] == 'proposed'
 
 
+def case_uploaded_manuscript_source_replacements_compile_current_text(client):
+    from pypdf import PdfReader
+    from services.api.common import project_dir
+
+    pid = project(client)
+    file_url = '/api/projects/' + pid + '/file'
+    upload_url = '/api/projects/' + pid + '/upload'
+    old_source = '\\documentclass{article}\n\\begin{document}\nOld measurement 1.\n\\end{document}\n'
+    new_source = '\\documentclass{article}\n\\begin{document}\nNew measurement 99.\n\\end{document}\n'
+    ok(client.put(file_url, json={'path': 'paper/paper.tex', 'content': old_source,
+                                  'expected_revision': 0}))
+    initial = ok(client.get('/api/papers/' + pid))
+    assert initial['data']['source'] == old_source and initial['revision'] == 1
+
+    uploaded = ok(client.post(upload_url, params={'directory': 'paper'},
+                              files={'file': ('paper.tex', new_source.encode())}))
+    assert uploaded['path'] == 'paper/paper.tex'
+    working = project_dir(pid) / 'paper' / 'paper.tex'
+    assert working.read_text() == new_source
+    updated = ok(client.get('/api/papers/' + pid))
+    assert updated['data']['source'] == new_source
+    assert updated['revision'] == initial['revision'] + 1
+    assert updated['data']['manually_edited'] is True
+    assert updated['status'] == 'needs_update'
+    assert updated['data'].get('compiled_revision') != updated['revision']
+
+    # Unchanged uploaded bytes still keep the working file and database source aligned.
+    ok(client.post(upload_url, params={'directory': 'paper'},
+                   files={'file': ('paper.tex', new_source.encode())}))
+    unchanged = ok(client.get('/api/papers/' + pid))
+    assert working.read_text() == unchanged['data']['source'] == new_source
+
+    rejected = client.post(upload_url, params={'directory': 'paper'},
+                           files={'file': ('paper.tex', b'\xff\xfe')})
+    assert rejected.status_code == 422
+    assert rejected.json()['detail']['code'] == 'BINARY_MANUSCRIPT'
+    assert working.read_text() == new_source
+    assert ok(client.get('/api/papers/' + pid))['revision'] == unchanged['revision']
+
+    run = ok(client.post('/api/papers/' + pid + '/compile',
+                         json={'expected_revision': unchanged['revision']}))
+    assert run['config']['source'] == new_source
+    if shutil.which('pdflatex') or shutil.which('tectonic'):
+        receipt = execute_compilation(run)
+        assert receipt['compiled_revision'] == unchanged['revision']
+        exported = client.post('/api/papers/' + pid + '/export', json={'format': 'pdf'})
+        assert exported.status_code == 200, exported.text
+        text = PdfReader(io.BytesIO(exported.content)).pages[0].extract_text()
+        assert 'New measurement 99' in text and 'Old measurement 1' not in text
+
+
 def case_replacement_bundle_retires_only_unchanged_generated_assets(client):
     from services.api.common import project_dir
 
@@ -705,6 +756,54 @@ def case_layout_captures_edits_and_rejects_stale_publication(client):
     receipt=execute_compilation(run)
     assert receipt['publication']=='proposed'
     assert ok(client.get('/api/papers/'+paper['id']))['data']['source']==newer
+
+
+def case_recompile_preserves_stale_dependency_warning(client):
+    from pypdf import PdfReader
+    from services.api.db import PaperDocument, Session
+    from services.worker.scheduler import enqueue
+    pid = project(client)
+    endpoint = '/api/projects/' + pid + '/file'
+    ok(client.put(endpoint, json={'path': 'data/score.csv', 'content': 'score\n1\n'}))
+    paper = ok(client.get('/api/papers/' + pid))
+    source = '\\documentclass{article}\n\\begin{document}\nMeasured score 1.\n\\end{document}\n'
+    paper = ok(client.patch('/api/papers/' + paper['id'], json={
+        'expected_revision': paper['revision'],
+        'data': {'source': source, 'bibtex': '', 'dependency_bindings': [
+            {'source_kind': 'file', 'source_id': 'data/score.csv', 'target_path': '/results'}]}}))
+
+    def compile_current():
+        with Session.begin() as session:
+            run = enqueue(session, pid, 'paper_compile', {
+                'paper_id': paper['id'], 'paper_revision': paper['revision'],
+                'source': paper['data']['source'], 'bibtex': paper['data'].get('bibtex', '')})
+        return execute_compilation({'id': run.id, 'project_id': pid, 'output_path': run.output_path})
+
+    compile_current()
+    assert ok(client.get('/api/papers/' + paper['id']))['status'] == 'ready_for_review'
+    ok(client.put(endpoint, json={'path': 'data/score.csv', 'content': 'score\n99\n'}))
+    paper = ok(client.get('/api/papers/' + paper['id']))
+    assert paper['status'] == 'needs_update'
+    assert len(paper['data']['stale_dependencies']) == 1
+
+    # Recompiling typesets the unchanged source but must not resolve the stale binding.
+    compile_current()
+    paper = ok(client.get('/api/papers/' + paper['id']))
+    assert paper['status'] == 'needs_update'
+    assert [(item['source_id'], item['target_path']) for item in paper['data']['stale_dependencies']] == [
+        ('data/score.csv', '/results')]
+    check = ok(client.post('/api/papers/' + paper['id'] + '/check'))
+    assert check['status'] == 'needs_review'
+    assert any(issue['kind'] == 'stale_material' for issue in check['issues'])
+    pdf = client.post('/api/papers/' + paper['id'] + '/export', json={'format': 'pdf'})
+    assert pdf.status_code == 200 and 'Measured score 1' in PdfReader(io.BytesIO(pdf.content)).pages[0].extract_text()
+
+    # Unresolved dependency records still warn even if another path clears the status.
+    with Session.begin() as session:
+        session.get(PaperDocument, paper['id']).status = 'ready_for_review'
+    check = ok(client.post('/api/papers/' + paper['id'] + '/check'))
+    assert check['status'] == 'needs_review'
+    assert any(issue['kind'] == 'stale_material' for issue in check['issues'])
 
 
 CASES = [name.removeprefix('case_') for name in list(globals()) if name.startswith('case_')]

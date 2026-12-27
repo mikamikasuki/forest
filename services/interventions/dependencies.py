@@ -6,7 +6,7 @@ not a dependency, and an unrelated edit does not invalidate every manuscript.
 import os
 
 from sqlalchemy import select
-from services.api.db import TaskRun, Node, Figure, PaperDocument, ResearchClaim, SourcePaper, Analysis, now
+from services.api.db import TaskRun, Node, Figure, PaperDocument, ResearchClaim, SourcePaper, Analysis, Branch, Project, now
 
 REFERENCE_KEYS = {
     'run_id': 'run', 'run_ids': 'run', 'source_run_ids': 'run', 'evidence_run_ids': 'run',
@@ -49,8 +49,16 @@ def record_bindings(data):
     return bindings
 
 
+def _file_identity(path):
+    # Records can hold any accepted spelling of a path, such as './data/a.csv'.
+    # A backslash stays a filename character on POSIX.
+    return os.path.normcase(os.path.normpath(path))
+
+
 def invalidate_dependents(session, project_id, origin, *, removed_file_tree=None):
     # Callers serialize scientific record edits with the project writer lock.
+    changed_file=_file_identity(origin)
+    removed_tree=None if removed_file_tree is None else _file_identity(removed_file_tree)
     aliases={origin}
     aliases.update(session.scalars(select(TaskRun.id).where(TaskRun.project_id==project_id,TaskRun.node_id==origin)))
     records=[obj for cls in (Figure,PaperDocument,ResearchClaim,Analysis)
@@ -59,11 +67,13 @@ def invalidate_dependents(session, project_id, origin, *, removed_file_tree=None
         source_id = binding['source_id']
         if source_id in aliases:
             return True
-        if removed_file_tree is None or binding['source_kind'] != 'file':
+        if binding['source_kind'] != 'file':
             return False
+        path = _file_identity(source_id)
+        if path == changed_file:
+            return True
         # Match the directory even when cleanup is retrying after disk removal.
-        path = os.path.normpath(source_id)
-        return path == removed_file_tree or path.startswith(removed_file_tree + os.sep)
+        return removed_tree is not None and (path == removed_tree or path.startswith(removed_tree + os.sep))
 
     impacts=[]; changed=set()
     while True:
@@ -81,16 +91,66 @@ def invalidate_dependents(session, project_id, origin, *, removed_file_tree=None
                          'stale_dependencies':list(by_key.values())}
             impacts.append({'record_id':record.id,'locations':recorded})
         if not discovered: break
+    branches={branch.id: branch.workspace for branch in session.scalars(
+        select(Branch).where(Branch.project_id==project_id))}
+    def node_ref_paths(node, ref):
+        if isinstance(ref, str):
+            ref={'path': ref}
+        if not isinstance(ref, dict):
+            return ()
+        path=ref.get('path')
+        if not isinstance(path, str) or not path:
+            return ()
+        if ref.get('project_scope'):
+            return (_file_identity(path),)
+        # A declared node-produced input resolves to the producer's saved run
+        # file when it exists, not to the branch working copy.
+        if ref.get('node_id'):
+            return ()
+        workspace=branches.get(ref.get('branch_id') or node.branch_id)
+        if workspace is None:
+            return ()
+        return (_file_identity(os.path.join(workspace, path)),)
+    matched=[]
+    for node in session.scalars(select(Node).where(Node.project_id==project_id)):
+        if any(path==changed_file or (removed_tree is not None and (
+                path==removed_tree or path.startswith(removed_tree + os.sep)))
+               for ref in (node.inputs or []) for path in node_ref_paths(node, ref)):
+            matched.append(node)
+    if matched:
+        from research.kernel.graph import ImpactAnalyzer
+        from services.api.common import graph_from_db
+        project=session.get(Project,project_id)
+        graph=graph_from_db(session,project)
+        impact=ImpactAnalyzer(graph).resolve([{
+            'id': node.id, 'category': 'semantic',
+            'reason': 'Explicit input file changed: ' + origin,
+        } for node in matched])
+        rerun_nodes=set(impact['rerun_nodes'])
+        refresh_nodes=set(impact['refresh_nodes'])
+        for node_id in rerun_nodes | refresh_nodes:
+            node=session.get(Node,node_id)
+            if node is None:
+                continue
+            extra=dict(node.extra or {})
+            extra['context_stale']=True
+            if node.outputs:
+                node.deliverable_status='needs_update'
+                extra['results_current']=False
+            extra['needs_rerun']=node_id in rerun_nodes
+            extra['rerun_generation']=int(extra.get('rerun_generation',0))+1
+            node.extra=extra
     return impacts
 
 
 def validate_bindings(session,project_id,data):
+    """Return `data` with each file binding named by its project-relative path."""
     from services.api.common import error,project_dir,safe_path
     models={'run':TaskRun,'node':Node,'figure':Figure,'claim':ResearchClaim,'source':SourcePaper,'analysis':Analysis}
     def visit(value):
-        if isinstance(value,list):
-            for item in value: visit(item)
-        elif isinstance(value,dict):
+        if isinstance(value,list): return [visit(item) for item in value]
+        if isinstance(value,dict):
+            file_source={}
             if 'dependency_bindings' in value:
                 entries=value['dependency_bindings']
                 if not isinstance(entries,list) or any(not isinstance(item,dict) or not {'source_kind','source_id','target_path'}<=item.keys() for item in entries):
@@ -99,12 +159,15 @@ def validate_bindings(session,project_id,data):
                 kind=value['source_kind'];ident=value.get('source_id');pointer=value.get('target_path')
                 if kind not in (*models,'file') or not isinstance(ident,str) or not ident or (pointer is not None and (not isinstance(pointer,str) or pointer and not pointer.startswith('/'))):
                     error('INVALID_DEPENDENCY','Dependency source and JSON target path are invalid',422)
-                if kind=='file': safe_path(project_dir(project_id),ident)
+                if kind=='file':
+                    root=project_dir(project_id)
+                    file_source={'source_id':safe_path(root,ident).relative_to(root.resolve()).as_posix()}
                 else:
                     record=session.get(models[kind],ident)
                     if not record or record.project_id!=project_id:
                         error('INVALID_DEPENDENCY','Bound source must exist in this project',422)
                 if value.get('target_artifact_path'): safe_path(project_dir(project_id),value['target_artifact_path'])
-            for key,item in value.items():
-                if key not in ('stale_dependencies','dependency_impact'): visit(item)
-    visit(data)
+            return {key:item if key in ('stale_dependencies','dependency_impact') else visit(item)
+                    for key,item in value.items()} | file_source
+        return value
+    return visit(data)
