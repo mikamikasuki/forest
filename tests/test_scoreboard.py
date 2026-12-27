@@ -49,6 +49,24 @@ class ScoreboardPrecisionTests(unittest.TestCase):
                 metric_value({'error': value}, 'error')
         self.assertEqual(metric_value({'error': -0.25}, 'error'), -0.25)
 
+    def test_modified_run_cannot_confirm_or_create_an_exploratory_group(self):
+        config = {'comparison_signature': {
+            'dataset': 'A', 'dataset_version': 'v1', 'split': 'test',
+            'evaluation_protocol': 'fixed', 'metric': 'error',
+            'statistical_unit': 'object', 'budget': {'evaluations': 20},
+        }, 'evaluation_context': {'classification': 'independent_confirmation'}}
+        run = {'id': 'edited', 'kind': 'experiment', 'status': 'completed',
+               'config': config, 'metrics': {'error': 0.1},
+               'resource': {'configuration_changed_after_execution': True},
+               'numerical_verification': {'ready': True}, 'verification_status': 'accepted'}
+        (row,) = compare_trials([run], {'metric': 'error', 'exploratory_grouping': True})
+        self.assertEqual(row['value'], 0.1)
+        self.assertFalse(row['comparison_eligible'])
+        self.assertFalse(row['conditions'])
+        self.assertFalse(row.get('exploratory_group'))
+        self.assertFalse(row['independent_held_out_confirmation'])
+        self.assertIsNone(row['comparator_run_id'])
+
 
 if __name__ == '__main__':
     unittest.main()

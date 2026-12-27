@@ -1,6 +1,6 @@
 """Declared measured trial comparison without discarding editable work."""
 import math
-from research.validation.comparability import comparison_declaration
+from research.validation.comparability import comparison_declaration, execution_scope_changed
 
 def metric_value(metrics,path):
     value=metrics
@@ -37,7 +37,8 @@ def compare_trials(runs,objective):
                    comparison_eligible=declaration['complete'] and (not required or (verification=='accepted' and numerical_ready)),
                    verification_status=verification,numerical_verification=numerical,
                    evidence_label='MEASURED' if run.get('kind')!='agent' or numerical_ready else 'REPORTED')
-        evaluation=(run.get('config') or {}).get('evaluation_context') or {}
+        changed = execution_scope_changed(run)
+        evaluation = {} if changed else (run.get('config') or {}).get('evaluation_context') or {}
         classification='adaptive' if evaluation.get('feedback_run_ids') else evaluation.get('classification','exploratory')
         row.update(evaluation_context=evaluation,evaluation_classification=classification,
             held_out_confirmation_eligible=classification=='independent_confirmation',
@@ -52,7 +53,7 @@ def compare_trials(runs,objective):
         if not declaration['complete'] or (required and (verification!='accepted' or not numerical_ready)):
             row.update(disposition='incomparable' if declaration['conflicting_fields'] else 'unverified',
                        comparison_status='incomparable' if declaration['conflicting_fields'] else 'unverified',comparator_run_id=None)
-            if objective.get('exploratory_grouping') is True:
+            if not changed and objective.get('exploratory_grouping') is True:
                 # An explicit tentative display group does not select a winner.
                 row['exploratory_group']={key:value for key,value in declaration['signature'].items() if key!='comparison_fields'}
             rows.append(row);continue

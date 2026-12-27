@@ -79,7 +79,7 @@ def planning_context(project_id):
         verifications={r.id:verification_for_run(s,r) for r in runs}
         numerical={r.id:numerical_coverage_for_run(s,r) for r in runs if r.kind in ('experiment','command','agent','analysis') and r.status=='completed'}
         from .scoreboard import compare_trials
-        trial_rows=compare_trials([{'id':r.id,'kind':r.kind,'status':r.status,'metrics':r.metrics,'config':r.config,'created_at':r.created_at,
+        trial_rows=compare_trials([{'id':r.id,'kind':r.kind,'status':r.status,'metrics':r.metrics,'config':r.config,'resource':r.resource,'created_at':r.created_at,
                                    'verification_status':verifications[r.id]['verification_status'], 'goal_applicability':applicability[r.id],
                                    'numerical_verification':numerical.get(r.id,{}),
                                    'verification_policy':'required' if required_policy(s,r) else 'optional'} for r in runs],p.config.get('objective'))

@@ -3,6 +3,66 @@ import os,subprocess,sys
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 
+def check_edited_trial_scope(client):
+    from services.api.db import Session, Project, TaskRun, uid, now
+
+    objective = {'metric': 'score', 'direction': 'max'}
+    signature = {'dataset': 'A', 'dataset_version': 'v1', 'split': 'test',
+                 'evaluation_protocol': 'fixed', 'metric': 'score',
+                 'statistical_unit': 'object', 'budget': {'evaluations': 10}}
+    with Session.begin() as session:
+        project = Project(name='Edited trial scope', goal='Compare scores',
+                          config={'objective': objective, 'verification_policy': 'optional'})
+        session.add(project)
+        session.flush()
+        project_id = project.id
+        ids = []
+        for score, config in [
+            (1, {'comparison_signature': signature}),
+            (99, {'comparison_signature': {**signature, 'dataset': 'B'}}),
+            (75, {'comparison_signature': {**signature, 'budget': {'evaluations': 20}}}),
+            (50, {**signature, 'budget': {'evaluations': 30}}),
+            (2, {'comparison_signature': signature}),
+        ]:
+            run = TaskRun(project_id=project.id, request_id=uid(), kind='command',
+                          status='completed', started_at=now(), finished_at=now(),
+                          created_at=f'2026-01-01T00:00:0{len(ids)}+00:00',
+                          config={**config, 'project_goal': project.goal},
+                          metrics={'score': score})
+            session.add(run)
+            session.flush()
+            ids.append(run.id)
+
+    def trials():
+        response = client.get(f'/api/projects/{project_id}/research')
+        response.raise_for_status()
+        return {row['run_id']: row for row in response.json()['trials']}
+
+    before = trials()
+    for rid in ids[:4]:
+        assert before[rid]['disposition'] == 'baseline'
+    for rid in ids[1:3]:
+        client.patch(f'/api/runs/{rid}/configuration', json={'comparison_signature': signature}).raise_for_status()
+    client.patch(f'/api/runs/{ids[3]}/configuration', json={'budget': signature['budget']}).raise_for_status()
+    client.patch(f'/api/runs/{ids[0]}/configuration', json={'timeout': 120}).raise_for_status()
+    client.patch(f'/api/runs/{ids[4]}/configuration', json={'budget': {'seconds': 90}}).raise_for_status()
+    after = trials()
+    for rid in ids[1:4]:
+        assert after[rid]['value'] == before[rid]['value']
+        assert not after[rid]['comparison_eligible']
+        assert after[rid]['comparator_run_id'] is None
+        assert not after[rid]['conditions']
+    assert after[ids[0]]['comparison_eligible']
+    assert after[ids[0]]['conditions'] == before[ids[0]]['conditions']
+    assert after[ids[4]]['disposition'] == 'improved'
+    assert after[ids[4]]['comparator_run_id'] == ids[0]
+    compared = client.post('/api/experiments/compare', json={'run_ids': ids[:2]})
+    compared.raise_for_status()
+    assert not compared.json()['directly_comparable']
+    assert not compared.json()['declarations'][1]['signature']
+    assert 'changed after execution' in compared.json()['reason']
+
+
 def test_runtime_api_isolated(tmp_path):
  env={**os.environ,'FOREST_DATABASE_URL':'sqlite:///'+str(tmp_path/'api.db'),'FOREST_DATA_DIR':str(tmp_path/'data'),'FOREST_MODEL':'','PYTHONPATH':str(ROOT)}
  p=subprocess.run([sys.executable,__file__,'run'],cwd=ROOT,env=env,capture_output=True,text=True,timeout=120)
@@ -14,6 +74,7 @@ if __name__=='__main__':
  from services.api.db import Session,Project,TaskRun,uid
  from research.planning.loop import apply_plan
  with TestClient(app) as c:
+  check_edited_trial_scope(c)
   p=c.post('/api/projects',json={'name':'Real graph scalability check','goal':'Execute user-defined experiments','mode':'manual'}).json();pid=p['id']
   assert p['budget']=={'allow_paid':False}
   g=c.get(f'/api/projects/{pid}/graph').json();bid=g['branches'][0]['id']
