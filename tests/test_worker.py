@@ -539,19 +539,19 @@ def test_real_process_survives_client_close_and_api_restart(actual_worker):
     assert (h.output(run) / "result.json").is_file()
 
 
-def test_forked_run_receives_reference_policy_data(actual_worker):
+@pytest.mark.parametrize("policy, override", [("reference", False), ("reference", True), ("copy", False)])
+def test_forked_run_receives_reference_policy_data(actual_worker, policy, override):
     h = actual_worker
     project = h.request("POST", "/api/projects", json={
         "name": "Forked data reference " + str(uuid.uuid4())[:8],
         "goal": "Run a forked task with referenced branch data.",
         "budget": {"max_runs": 5, "seconds": 60, "allow_paid": False},
     })
-    sentinel = "FOREST_REFERENCE_SENTINEL_067,not scientific data"
     source_branch = h.request("GET", f"/api/projects/{project['id']}/graph")["branches"][0]
-    source_path = str(Path(source_branch["workspace"]) / "data" / "train.csv")
+    source_path = str(Path(source_branch["workspace"]) / "data" / "train.txt")
     h.request("PUT", f"/api/projects/{project['id']}/file", json={
         "path": source_path,
-        "content": sentinel,
+        "content": "1",
         "expected_revision": 0,
     })
     file_listing = h.request("GET", f"/api/projects/{project['id']}/files")
@@ -561,8 +561,10 @@ def test_forked_run_receives_reference_policy_data(actual_worker):
     command = [
         sys.executable,
         "-c",
-        "from pathlib import Path; value=Path('data/train.csv').read_text(); "
-        "assert value == " + repr(sentinel) + "; Path('reference_read.txt').write_text(value)",
+        (
+            "import json; from pathlib import Path; value=Path('data/train.txt').read_text(); "
+            "Path('metrics.json').write_text(json.dumps({'score': int(value)}))"
+        ),
     ]
     created = h.request("POST", f"/api/projects/{project['id']}/graph/commands", json={
         "request_id": str(uuid.uuid4()),
@@ -585,18 +587,52 @@ def test_forked_run_receives_reference_policy_data(actual_worker):
         "targets": [node_id],
         "params": {
             "name": "Data reference candidate",
-            "copy_policy": {"code": True, "data": "reference", "results": False},
+            "copy_policy": {"code": True, "data": policy, "results": False},
         },
     })
     forked_node = next(node for node in forked["graph"]["nodes"] if node.get("forked_from") == node_id)
     forked_branch = next(branch for branch in forked["graph"]["branches"] if branch["id"] == forked_node["branch_id"])
-    assert forked_branch["input_mapping"]
-    assert not (Path(h.env["FOREST_DATA_DIR"]) / "projects" / project["id"] / forked_branch["workspace"] / "data" / "train.csv").exists()
+    destination = Path(forked_branch["workspace"]) / "data" / "train.txt"
+    if policy == "reference":
+        assert forked_branch["input_mapping"]
+        assert not (Path(h.env["FOREST_DATA_DIR"]) / "projects" / project["id"] / destination).exists()
+
+    def current_node():
+        graph = h.request("GET", f"/api/projects/{project['id']}/graph")
+        return next(node for node in graph["nodes"] if node["id"] == forked_node["id"])
+
+    def score(run):
+        return json.loads((h.output(run) / "workspace" / "metrics.json").read_text())["score"]
 
     run = h.terminal(h.launch(forked_node), timeout=30)
-
     assert run["status"] == "completed", run
-    assert (h.output(run) / "workspace" / "reference_read.txt").read_text() == sentinel
+    assert score(run) == 1
+    if override:
+        h.request("PUT", f"/api/projects/{project['id']}/file", json={
+            "path": str(destination), "content": "7", "expected_revision": 0,
+        })
+        local = h.terminal(h.launch(forked_node), timeout=30)
+        assert local["status"] == "completed", local
+        assert score(local) == 7
+    assert current_node()["results_current"] is True
+
+    h.request("PUT", f"/api/projects/{project['id']}/file", json={
+        "path": source_path, "content": "99", "expected_revision": 1,
+    })
+    node = current_node()
+    if override or policy == "copy":
+        assert node["results_current"] is True
+        assert not node.get("needs_rerun")
+        return
+
+    assert node["results_current"] is False
+    assert node["needs_rerun"] is True
+    assert node["deliverable_status"] == "needs_update"
+    rerun = h.terminal(h.launch(node), timeout=30)
+    assert rerun["status"] == "completed", rerun
+    assert score(rerun) == 99
+    assert current_node()["results_current"] is True
+    assert score(h.run(run)) == 1
 
 
 def test_paper_picker_and_api_require_numeric_metrics_from_real_runs(actual_worker):
