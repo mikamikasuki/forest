@@ -67,7 +67,7 @@ def paired_csv(path, *, unit_column, baseline_column, candidate_column,
             if None in row or any(value is None for value in row.values()):
                 raise ValueError(f'CSV row {rows.line_num} width differs from its header')
             unit = row[unit_column]
-            if not unit:
+            if not unit.strip():
                 raise ValueError('Every observation needs a pairing identity')
             baseline, candidate = paired_score(row[baseline_column]), paired_score(row[candidate_column])
             groups.setdefault(unit, []).append((baseline, candidate))

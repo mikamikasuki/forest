@@ -7,6 +7,7 @@ import os
 import pytest
 
 from research.validation.handoff import check_contract, validate_contract
+from research.validation.statistics import paired_csv
 
 
 @pytest.fixture
@@ -427,6 +428,38 @@ def paired_files(producer):
               'unit_count': 3, 'observation_count': 4}
     write_json(producer / 'metrics.json', actual)
     return actual
+
+
+@pytest.mark.parametrize('suffix', [',', ', ', ',  ', ',\t', ',\u2003', ''])
+def test_paired_unit_id_required_for_analysis(workspaces, suffix):
+    producer, _ = workspaces
+    source = producer / 'paired.csv'
+    source.write_text(f'baseline,candidate,patient\n1,0,p1\n1,0{suffix}\n')
+    with pytest.raises(ValueError, match='pairing identity' if suffix else 'width differs'):
+        paired_csv(source, unit_column='patient', baseline_column='baseline', candidate_column='candidate')
+
+
+@pytest.mark.parametrize('suffix', [',', ', ', ',  ', ',\t', ',\u2003', ''])
+def test_paired_unit_id_required_for_recompute(workspaces, suffix):
+    producer, verifier = workspaces
+    (producer / 'paired.csv').write_text(f'baseline,candidate,patient\n1,0,p1\n1,0{suffix}\n')
+    write_json(producer / 'metrics.json', {'baseline_mean': 1, 'candidate_mean': 0, 'improvement': 1,
+                                          'unit_count': 2, 'observation_count': 2})
+    result = check_contract(contract(paired_check()), producer, verifier)
+    assert result['verification_status'] == 'rejected'
+    assert {'row': 1, 'problem': 'Missing statistical unit identity'} in result['checks'][0]['issues']
+
+
+def test_paired_unit_ids_preserve_distinct_text(workspaces):
+    producer, verifier = workspaces
+    source = producer / 'paired.csv'
+    source.write_text('patient,baseline,candidate\n0,1,0\n001,2,0\n1,3,0\na b,4,0\n a b ,5,0\n')
+    result = paired_csv(source, unit_column='patient', baseline_column='baseline', candidate_column='candidate',
+                        bootstrap_samples=100)
+    assert result['unit_count'] == 5
+    assert result['improvement'] == 3
+    write_json(producer / 'metrics.json', result)
+    assert check_contract(contract(paired_check()), producer, verifier)['verification_status'] == 'accepted'
 
 
 def test_paired_arithmetic_reanalysis_uses_units_not_row_replication(workspaces):
