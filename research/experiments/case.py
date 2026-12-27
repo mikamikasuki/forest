@@ -229,9 +229,30 @@ def evaluate(output_dir, config=None):
     config = configuration({**stored_config, **(config or {})})
     _write(output / "analysis_config.json", config)
     frames = []
+    metadata_path = output / "datasets.json"
+    if not metadata_path.is_file():
+        raise ValueError("Prepared dataset metadata is missing. Run prepare before evaluation.")
+    metadata = json.loads(metadata_path.read_text())
     for name in config["datasets"]:
+        data_path = output / f"data_{name}.csv"
+        expected = metadata.get(name, {}).get("data_sha256")
+        if not expected or not data_path.is_file():
+            raise ValueError(f"Prepared dataset {name} is missing or unverified. Run prepare before evaluation.")
+        contents = data_path.read_bytes()
+        if sha256(contents).hexdigest() != expected:
+            raise ValueError(f"Prepared dataset {name} changed. Run prepare before evaluation.")
+        labels = pd.read_csv(io.BytesIO(contents))["target"].to_numpy(int)
         for seed in config["seeds"]:
             raw = np.load(output / f"probabilities_{name}_{seed}.npz")
+            split_path = output / f"split_{name}_{seed}.npz"
+            if not split_path.is_file():
+                raise ValueError(f"Prepared split for {name} seed {seed} is missing. Run prepare before evaluation.")
+            with np.load(split_path) as split:
+                expected_ids = split["test"]
+            sample_ids, saved_labels = raw["sample_id"], raw["y_true"]
+            if (not np.array_equal(sample_ids, expected_ids) or np.any(sample_ids < 0)
+                    or np.any(sample_ids >= len(labels)) or not np.array_equal(saved_labels, labels[sample_ids])):
+                raise ValueError(f"Saved holdout IDs or labels for {name} seed {seed} do not match the prepared dataset and split.")
             for method in raw.files:
                 if method in {"sample_id", "y_true"}:
                     continue
