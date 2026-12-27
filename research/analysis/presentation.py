@@ -283,6 +283,27 @@ def _context_condition(run, protocol):
     return settings or None
 
 
+def _scoped_condition(value, declared):
+    """Nest a row-level condition inside the run's declared comparison scope.
+
+    A row condition is a factor within the run's scope; it must not replace
+    dataset version, split, protocol or budget identity declared for the run.
+    Conflicting scopes declared on the row itself are rejected.
+    """
+    if not isinstance(declared, dict) or 'comparison_scope' not in declared:
+        return deepcopy(value)
+    if isinstance(value, dict) and 'comparison_scope' in value and \
+            _canonical(value['comparison_scope']) != _canonical(declared['comparison_scope']):
+        raise ValueError('Observation condition declares a comparison scope that conflicts with its run')
+    return {**deepcopy(declared), 'row_condition': deepcopy(value)}
+
+
+def _row_condition(row, declared):
+    if 'condition' not in row:
+        return deepcopy(declared)
+    return _scoped_condition(row['condition'], declared)
+
+
 def _axes(protocols):
     axes = {}
     for _, protocol, _, _ in protocols:
@@ -336,7 +357,7 @@ def _observations(protocols, definitions, conditions):
                     raise ValueError('Every observation requires seed or unit_id')
                 for axis in ('seed', 'unit_id', 'condition', 'x'):
                     _canonical(row.get(axis))
-                observation = {**_identity(row), 'condition': deepcopy(row.get('condition', conditions[run_id])),
+                observation = {**_identity(row), 'condition': _row_condition(row, conditions[run_id]),
                                'dataset': _label(row.get('dataset'), 'dataset'),
                                'method': _label(row.get('method'), 'method'), 'metric': metric,
                                'value': value, 'seed': row.get('seed'), 'unit_id': row.get('unit_id'),
@@ -354,7 +375,7 @@ def _observations(protocols, definitions, conditions):
                     if row.get(metric) is None:
                         continue
                     definitions.setdefault(metric, _definition(metric, definitions))
-                    observations.append({**_identity(row), 'condition': deepcopy(row.get('condition', conditions[run_id])),
+                    observations.append({**_identity(row), 'condition': _row_condition(row, conditions[run_id]),
                                          'dataset': _label(row.get('dataset'), 'dataset'),
                                          'method': _label(row.get('method'), 'method'), 'metric': metric,
                                          'value': _number(row[metric], metric), 'seed': row['seed'], 'unit_id': None,
@@ -381,7 +402,7 @@ def _observations(protocols, definitions, conditions):
                         if std < 0:
                             raise ValueError('Reported SD cannot be negative')
                         locations.append({'run_id': run_id, 'pointer': _pointer('summary', index, metric + '_std')})
-                    summaries.append({**_identity(row), 'condition': deepcopy(row.get('condition', conditions[run_id])),
+                    summaries.append({**_identity(row), 'condition': _row_condition(row, conditions[run_id]),
                                       'dataset': _label(row.get('dataset'), 'dataset'),
                                       'method': _label(row.get('method'), 'method'), 'metric': metric,
                                       'value': _number(row[metric], metric), 'sd': std, 'n': n,
@@ -391,8 +412,8 @@ def _observations(protocols, definitions, conditions):
             if not isinstance(request, dict):
                 raise ValueError('Comparisons must be objects')
             request = deepcopy(request)
-            if conditions[run_id] is not None and 'condition' not in request:
-                request['condition'] = deepcopy(conditions[run_id])
+            if 'condition' in request or conditions[run_id] is not None:
+                request['condition'] = _row_condition(request, conditions[run_id])
             requests.append({'request': request, 'run_id': run_id,
                              'prefix': prefix + ['comparisons', index], 'kind': kind,
                              'uncertainty': protocol.get('uncertainty', {}), 'policy': policy})

@@ -617,3 +617,29 @@ def test_other_declared_comparison_scope_differences_are_not_pooled(field, left,
     second = explicit([{**observations([10])[0], 'seed': 2}], run_id='b')
     second['method_context'] = comparison_context('v1', **{field: right})
     assert len(build_statistical_results([first, second])['records']) == 2
+
+
+def test_row_conditions_keep_declared_comparison_scope():
+    first = explicit(observations([1], condition='nominal'), run_id='a')
+    first['method_context'] = comparison_context('v1')
+    second = explicit([{**observations([99], condition='nominal')[0], 'seed': 1}], run_id='b')
+    second['method_context'] = comparison_context('v2')
+    result = build_statistical_results([first, second])
+    assert len(result['records']) == 2
+    by_version = {row['condition']['comparison_scope']['dataset_version']: row
+                  for row in result['records']}
+    assert set(by_version) == {'v1', 'v2'}
+    for version, value, run_id in (('v1', 1, 'a'), ('v2', 99, 'b')):
+        row = by_version[version]
+        assert row['condition']['row_condition'] == 'nominal'
+        assert row['condition']['comparison_scope']['dataset_version'] == version
+        assert row['estimate'] == value and row['n_units'] == 1
+        assert {location['run_id'] for location in row['source_locations']} == {run_id}
+    assert len(result['groups']) == 2
+
+
+def test_row_condition_conflicting_with_declared_scope_is_rejected():
+    run = explicit(observations([1], condition={'comparison_scope': {'dataset_version': 'v2'}}), run_id='a')
+    run['method_context'] = comparison_context('v1')
+    with pytest.raises(ValueError, match='comparison scope'):
+        build_statistical_results([run])
