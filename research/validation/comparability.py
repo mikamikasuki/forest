@@ -10,6 +10,7 @@ from copy import deepcopy
 import math
 
 
+CHANGED_SCOPE_REASON = 'Configuration changed after execution. Run again to compare these conditions.'
 REQUIRED_FIELDS = ('dataset', 'dataset_version', 'split', 'evaluation_protocol',
                    'metric', 'statistical_unit', 'budget')
 ALIASES = {
@@ -72,11 +73,25 @@ def _records(run):
     return records
 
 
+def execution_scope_changed(run):
+    return bool((run.get('resource') or {}).get('configuration_changed_after_execution'))
+
+
 def comparison_declaration(run, objective=None):
     """Resolve complete declarations and preserve extra objective constraints."""
     objective = {} if objective is None else objective
     if not isinstance(objective,dict):
         raise ValueError('The comparison objective must be an object')
+    fields = objective.get('comparison_fields', [])
+    if not isinstance(fields, list) or any(not isinstance(field, str) or not field.strip() for field in fields):
+        raise ValueError('comparison_fields must contain explicit field paths')
+    if len(set(fields)) != len(fields):
+        raise ValueError('comparison_fields must be unique')
+    if execution_scope_changed(run):
+        # The editable configuration no longer describes this measurement.
+        return {'run_id': run['id'], 'complete': False, 'signature': {},
+                'missing_fields': [], 'conflicting_fields': [],
+                'scope': CHANGED_SCOPE_REASON}
     records = _records(run)
     signature, missing, conflicting = {}, [], []
     for field in REQUIRED_FIELDS:
@@ -137,11 +152,6 @@ def comparison_declaration(run, objective=None):
         else:
             signature[field] = deepcopy(next(value for value in values if _present(value)))
     extras = {}
-    fields = objective.get('comparison_fields', [])
-    if not isinstance(fields, list) or any(not isinstance(field, str) or not field.strip() for field in fields):
-        raise ValueError('comparison_fields must contain explicit field paths')
-    if len(set(fields)) != len(fields):
-        raise ValueError('comparison_fields must be unique')
     for field in fields:
         if field in REQUIRED_FIELDS:
             continue
@@ -185,6 +195,8 @@ def evaluation_classification(runs):
     if any(isinstance(context, dict) and (context.get('classification') == 'adaptive'
                                            or context.get('feedback_run_ids')) for context in contexts):
         return 'adaptive'
+    if any(execution_scope_changed(run) for run in runs):
+        return 'exploratory'
     bound = [_bound_evaluation_context(run) for run in runs]
     if bound and all(context is not None and context.get('classification') == 'independent_confirmation'
                      and not context.get('feedback_run_ids') for context in bound):
@@ -203,6 +215,8 @@ def assess_comparability(runs, objective=None):
     pending = [run['id'] for run in runs if run.get('status') != 'completed']
     if pending:
         status, reason = 'unverified', 'Every selected run must complete before measured comparison'
+    elif any(execution_scope_changed(run) for run in runs):
+        status, reason = 'unverified', CHANGED_SCOPE_REASON
     elif any(row['conflicting_fields'] for row in declarations):
         status, reason = 'incomparable', 'A run contains contradictory comparison declarations'
     elif any(not row['complete'] for row in declarations):

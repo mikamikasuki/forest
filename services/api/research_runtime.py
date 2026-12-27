@@ -89,7 +89,7 @@ def research_state(ident:str,overview:bool=False):
         from research.planning.scoreboard import compare_trials
         from services.interventions.applicability import goal_applicability
         from services.api.verification import verification_for_run,numerical_coverage_for_run,required_policy
-        trials=compare_trials([{'id':r.id,'kind':r.kind,'status':r.status,'metrics':r.metrics,'config':r.config,'created_at':r.created_at,
+        trials=compare_trials([{'id':r.id,'kind':r.kind,'status':r.status,'metrics':r.metrics,'config':r.config,'resource':r.resource,'created_at':r.created_at,
                                'verification_status':verification_for_run(s,r)['verification_status'], 'goal_applicability':goal_applicability(s,r),
                                'numerical_verification':numerical_coverage_for_run(s,r),
                                'verification_policy':'required' if required_policy(s,r) else 'optional'} for r in runs],p.config.get('objective'))
@@ -208,7 +208,7 @@ def configure_run(ident:str,body:dict=Body(...)):
     with Session() as reader: project_id=get(reader,TaskRun,ident).project_id
     with Session.begin() as s:
         from services.worker.scheduler import _lock_project
-        _lock_project(s,project_id)
+        project=_lock_project(s,project_id)
         run=get(s,TaskRun,ident,for_update=True)
         # Execution identities belong to the runner; research parameters remain editable.
         blocked={'provider_snapshot','execution_attempt','resolved_inputs','project_goal','_repository_source',
@@ -241,8 +241,24 @@ def configure_run(ident:str,body:dict=Body(...)):
                 error('INVALID_TIMEOUT','Task timeout must be a finite positive number or null',422)
         changed={key for key,value in body.items() if value!=run.config.get(key)}
         operational={'budget','agent_budget','timeout','priority','allow_paid','context_char_budget'}
-        if changed-operational and (run.started_at or run.config.get('execution_attempt')):
-            run.resource={**run.resource,'configuration_changed_after_execution':True,'verification_status':'unverified'}
+        if changed and (run.started_at or run.config.get('execution_attempt') or run.status=='completed'):
+            scientific = bool(changed - operational)
+            if not scientific and run.kind in ('command', 'experiment', 'agent'):
+                # A plain budget can supply the scientific budget. An objective
+                # can also explicitly name an otherwise operational field.
+                from research.validation.comparability import comparison_declaration
+
+                def declaration(config):
+                    return comparison_declaration({'id': ident, 'metrics': run.metrics, 'config': config},
+                                                  project.config.get('objective'))
+
+                try:
+                    scientific = declaration(run.config) != declaration({**run.config, **body})
+                except (TypeError, ValueError, OverflowError):
+                    # An invalid declaration cannot establish equal execution conditions.
+                    scientific = True
+            if scientific:
+                run.resource={**run.resource,'configuration_changed_after_execution':True,'verification_status':'unverified'}
         if run.kind=='verification' and changed:
             resource={**run.resource,'verification_status':'unverified'}
             resource.pop('verification_receipt',None)
