@@ -261,11 +261,12 @@ def duplicate_project(ident:str):
             controller=remap(new.config['controller'])
             new.config={**new.config,'controller':{**controller,'status':'paused','phase':'PLAN'}}
         source=project_dir(p.id); destination=project_dir(new.id)
-        new.config=relocate_permission_config(p.config,new.config,destination,str(source.resolve()),remap)
+        source_root=str(source.resolve())
+        new.config=relocate_permission_config(p.config,new.config,destination,source_root,remap)
         node_configs={mapping[row['id']]:row.get('config',{}) for row in graph_from_db(s,p)['nodes']}
         for node in graph['nodes']:
-            node['config']=relocate_permission_config(node_configs[node['id']],node['config'],destination,str(source.resolve()),remap)
-        import_origins(destination,origins,remap,str(source.resolve()))
+            node['config']=relocate_permission_config(node_configs[node['id']],node['config'],destination,source_root,remap)
+        import_origins(destination,origins,remap,source_root)
         for path in source.rglob('*'):
             if path.is_symlink() or '.forest-interventions' in path.relative_to(source).parts: continue
             relative=path.relative_to(source).as_posix()
@@ -275,7 +276,9 @@ def duplicate_project(ident:str):
         save_graph(s,new,graph,historical=True)
         for key,rows in resources.items():
             model=RESOURCE_MODELS[key]
-            for row in rows: s.add(model(id=mapping[row['id']],project_id=new.id,title=row['title'],status=row['status'],data=remap(row['data'])))
+            for row in rows:
+                data=remap_resource_data(key,row['data'],source_root,remap)
+                s.add(model(id=mapping[row['id']],project_id=new.id,title=row['title'],status=row['status'],data=data))
         for row in papers: s.add(PaperDocument(id=mapping[row['id']],project_id=new.id,title=row['title'],status=row['status'],data=remap(row['data'])))
         for row in runs:
             run_id=mapping[row['id']]

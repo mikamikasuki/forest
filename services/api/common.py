@@ -4,7 +4,7 @@ import os
 import re
 import secrets
 from copy import deepcopy
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from sqlalchemy import select, delete, func
 from fastapi import HTTPException
 from .db import *
@@ -181,6 +181,26 @@ def remap_identifiers(value,mapping,*,project_id=None,new_project_id=None):
         if project_id is not None and parts[index]==project_id: parts[index]=new_project_id
         elif parts[index] in mapping: parts[index]=mapping[parts[index]]
     return '/'.join(parts)
+
+def remap_resource_data(kind, data, source_root, remap):
+    """Keep copied Library references relative to the workspace that owns the PDF."""
+    copied = remap(data)
+    if kind != 'library' or not isinstance(data, dict):
+        return copied
+    for field in ('pdf_path', 'fulltext_path'):
+        value = data.get(field)
+        if not isinstance(value, str):
+            continue
+        # The exported workspace may be offline or on a different operating system.
+        path = PureWindowsPath(value) if PureWindowsPath(value).drive else PurePosixPath(value)
+        if not path.is_absolute():
+            continue
+        copied[field] = value
+        if source_root and path.is_relative_to(source_root):
+            relative = path.relative_to(source_root)
+            if relative.parts and '..' not in relative.parts:
+                copied[field] = remap(relative.as_posix())
+    return copied
 
 def emit(s,project_id,event_type,data):
     sequence=allocate_event_sequence(s,project_id)
