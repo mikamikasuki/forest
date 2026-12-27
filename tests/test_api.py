@@ -175,6 +175,57 @@ def case_project_metadata_edit_without_request_id_has_no_receipt(client, app):
     assert ok(client.get(f"/api/projects/{project['id']}/interventions")) == []
 
 
+def case_library_pdf_paths_follow_project_copies(client, app):
+    from services.api.common import project_dir
+
+    project_id = create(client)["id"]
+    root = project_dir(project_id)
+    pdf = root / "library" / "source.pdf"
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    pdf.write_bytes(pdf_bytes("Original evidence"))
+    source = ok(client.post("/api/library/import", json={
+        "project_id": project_id, "identifier": str(pdf),
+    }))
+    original = f"/api/library/{source['id']}"
+    ok(client.post(original + "/reindex"))
+    external = str(root.with_name(root.name + "-another") / "library" / "source.pdf")
+    for title, data in [
+        ("Fallback", {"fulltext_path": str(pdf), "notes": str(pdf)}),
+        ("Relative", {"pdf_path": "library/source.pdf"}),
+        ("External", {"pdf_path": external}),
+    ]:
+        ok(client.post("/api/library/import", json={
+            "project_id": project_id, "paper": {"title": title, **data},
+        }))
+
+    duplicate = ok(client.post(f"/api/projects/{project_id}/duplicate"))
+    archive = client.post(f"/api/projects/{project_id}/export", json={})
+    assert archive.status_code == 200
+    imported = ok(client.post("/api/projects/import", files={
+        "file": ("project.zip", archive.content, "application/zip"),
+    }))
+    for copy in (duplicate, imported):
+        rows = ok(client.get("/api/library", params={"project_id": copy["id"]}))
+        papers = {row["title"]: row for row in rows}
+        assert papers["External"]["data"]["pdf_path"] == external
+        assert client.post(f"/api/library/{papers['External']['id']}/reindex").status_code == 403
+        assert papers["Fallback"]["data"]["notes"] == str(pdf)
+        assert papers["Relative"]["data"]["pdf_path"] == "library/source.pdf"
+        for title in (source["title"], "Fallback"):
+            endpoint = f"/api/library/{papers[title]['id']}"
+            ok(client.post(endpoint + "/reindex"))
+            assert ok(client.get(endpoint + "/passages"))[0]["data"]["text"] == "Original evidence"
+
+        ok(client.post(f"/api/projects/{copy['id']}/upload", params={"directory": "library"},
+                       files={"file": ("source.pdf", pdf_bytes("Updated evidence"))}))
+        copied = f"/api/library/{papers[source['title']]['id']}"
+        assert ok(client.get(copied + "/passages")) == []
+        ok(client.post(copied + "/reindex"))
+        assert ok(client.get(copied + "/passages"))[0]["data"]["text"] == "Updated evidence"
+    assert ok(client.get(original + "/passages"))[0]["data"]["text"] == "Original evidence"
+    assert ok(client.get(original))["data"]["pdf_path"] == str(pdf)
+
+
 def case_library_reindex_replaces_passage_rows(client, app):
     from services.api.common import project_dir
     from services.api.db import Session, SourcePassage
