@@ -293,3 +293,33 @@ def test_historical_verifier_completion_preserves_current_producer_verdict(verif
     assert after['latest_run_id'] == second['id']
     assert after['verification_status'] == 'accepted', after
     assert after['latest_verification_run_id'] == fast['id']
+
+
+@pytest.mark.parametrize('level', ['node', 'run'])
+def test_unrun_required_verifier_stops_consumer_at_node_and_run_level(verification_worker, level):
+    h=verification_worker; p=project(h); producer,_=produced(h,p)
+    verifier=add_node(h,p,type='verification',title='Not yet run',config=verification_config(producer))
+    required={'required_verification':[verifier['id']]}
+    consumer=add_node(h,p,type='analysis',title='Consume checked output',
+        config={'kind':'command','command':[sys.executable,'-c',"from pathlib import Path; Path('consumed.txt').write_text('ran')"],
+                **(required if level=='node' else {})},
+        inputs=[{'node_id':producer['id'],'path':'metrics.json','destination':'input.json'}])
+    response=h.client.post(f"/api/nodes/{consumer['id']}/run",
+                           json={'scope':'single','config':required if level=='run' else {}})
+    if level=='node':
+        assert response.status_code==409 and response.json()['detail']['code']=='INPUT_UNAVAILABLE',response.text
+        return
+    run=response.json()
+    stopped=waiting(h,run)
+    assert stopped['resource']['blocked_reason']=='verification_required',stopped
+    assert not (h.output(run)/'workspace'/'consumed.txt').exists()
+    h.request('POST',f"/api/runs/{run['id']}/cancel",json={})
+
+
+def test_accepted_run_level_verifier_admits_consumer(verification_worker):
+    h=verification_worker; p=project(h); producer,_=produced(h,p); verifier,_=verified(h,p,producer)
+    consumer=add_node(h,p,type='analysis',title='Consume checked output',config={'kind':'command','command':['true']},
+        inputs=[{'node_id':producer['id'],'path':'metrics.json','destination':'input.json'}])
+    run=h.request('POST',f"/api/nodes/{consumer['id']}/run",
+                  json={'scope':'single','config':{'required_verification':[verifier['id']]}})
+    assert h.terminal(run)['status']=='completed'

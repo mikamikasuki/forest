@@ -467,6 +467,8 @@ def verification_gate(session, run, *, resolved_inputs=None, copied_workspace=No
     inputs = node.inputs if node else run.config.get('input_references', [])
     try:
         identifiers = _required_ids(node.config if node else run.config, inputs)
+        # A per-run override is recorded on the run, not the node. It can add requirements.
+        identifiers = list(dict.fromkeys(identifiers + _required_ids(run.config)))
     except ValueError as exc:
         return {'ready': False, 'blocked_reason': 'verification_configuration', 'message': str(exc), 'requirements': []}
     sources = evidence_sources(session, run)
