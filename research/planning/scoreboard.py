@@ -1,6 +1,6 @@
 """Declared measured trial comparison without discarding editable work."""
 import math
-from research.validation.comparability import comparison_declaration, execution_scope_changed
+from research.validation.comparability import comparison_declaration, execution_scope_changed, same_declaration
 
 def metric_value(metrics,path):
     value=metrics
@@ -57,7 +57,7 @@ def compare_trials(runs,objective):
                 # An explicit tentative display group does not select a winner.
                 row['exploratory_group']={key:value for key,value in declaration['signature'].items() if key!='comparison_fields'}
             rows.append(row);continue
-        previous=next((item for item in best if item['conditions']==declaration['signature']),None)
+        previous=next((item for item in best if same_declaration(item['conditions'],declaration['signature'])),None)
         improved=previous is None or (value<previous['value'] if direction=='min' else value>previous['value'])
         row.update(disposition='baseline' if previous is None else 'improved' if improved else 'no_improvement',
                    comparison_status='declared' if previous is None else 'directly_comparable',

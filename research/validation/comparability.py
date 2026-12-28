@@ -40,10 +40,25 @@ def _present(value):
     return False
 
 
+def same_declaration(left, right):
+    """Compare JSON values without treating a flag as a number.
+
+    Python has True == 1, also inside containers. Here a boolean only equals a
+    boolean; numbers compare by value, so 1 and 1.0 are the same declaration.
+    """
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(same_declaration(value, right[key]) for key, value in left.items())
+    if isinstance(left, (list, tuple)) and type(left) is type(right):
+        return len(left) == len(right) and all(map(same_declaration, left, right))
+    return left == right
+
+
 def _unique(values):
     result=[]
     for value in values:
-        if value not in result: result.append(deepcopy(value))
+        if not any(same_declaration(value, known) for known in result): result.append(deepcopy(value))
     return result
 
 
