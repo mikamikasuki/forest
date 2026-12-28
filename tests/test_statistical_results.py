@@ -86,6 +86,59 @@ def test_inference_requires_independence_declaration(kind):
         build_statistical_results([explicit(observations([1, 2, 3]), uncertainty={'type': kind})])
 
 
+@pytest.mark.parametrize(('pairs', 'invalid'), [
+    (2, .001), (2, .25), (2, .75), (3, .125),
+    (16, 0.), (16, 3/65536), (16, np.nextafter(1/32768, 1.)),
+])
+def test_computed_exact_sign_permutation_rejects_infeasible_probability(pairs, invalid):
+    raw = explicit(observations([1] * pairs, method='A') + observations([0] * pairs, method='B'),
+                   uncertainty={'type': 'sd', 'independent': True},
+                   comparisons=[{'candidate': 'A', 'baseline': 'B', 'test': 'permutation',
+                                 'exchangeable_signs': True}])
+    analysis = publication_analysis([raw])
+    comparison = analysis['metrics']['statistical_results']['comparisons'][0]
+    assert comparison['p_value'] == 2 / 2**pairs
+    assert build_statistical_results([analysis])['comparisons'][0]['p_value'] == comparison['p_value']
+    comparison.update(p_value=invalid, adjusted_p=invalid)
+    with pytest.raises(ValueError, match='exact sign-permutation'):
+        build_statistical_results([analysis])
+
+
+@pytest.mark.parametrize(('differences', 'expected'), [
+    ([1, 2], .5), ([0, 1], 1.), ([0, 0], 1.),
+    ([1, 2, 3, 5, -1], 6/32), ([1] * 17, None),
+])
+def test_computed_sign_permutation_round_trips_exact_ties_and_monte_carlo(differences, expected):
+    raw = explicit(observations(differences, method='A') + observations([0] * len(differences), method='B'),
+                   uncertainty={'type': 'sd', 'independent': True, 'samples': 100, 'seed': 17},
+                   comparisons=[{'candidate': 'A', 'baseline': 'B', 'test': 'permutation',
+                                 'exchangeable_signs': True}])
+    analysis = publication_analysis([raw])
+    before = analysis['metrics']['statistical_results']['comparisons'][0]
+    assert before['p_value'] == (expected if expected is not None else 1/101)
+    after = build_statistical_results([analysis])['comparisons'][0]
+    assert after['p_value'] == before['p_value'] == after['adjusted_p']
+
+
+@pytest.mark.parametrize('mode', ['descriptive', 'other-provenance', 'no-pair-count'])
+def test_computed_exact_sign_permutation_does_not_infer_undeclared_test_metadata(mode):
+    raw = explicit(observations([1, 2], method='A') + observations([0, 0], method='B'),
+                   uncertainty={'type': 'sd', 'independent': True},
+                   comparisons=[{'candidate': 'A', 'baseline': 'B', 'test': 'permutation',
+                                 'exchangeable_signs': True}])
+    analysis = publication_analysis([raw])
+    comparison = analysis['metrics']['statistical_results']['comparisons'][0]
+    if mode == 'descriptive':
+        comparison.update(test=None, p_value=None, adjusted_p=None)
+    elif mode == 'other-provenance':
+        comparison.update(origin='external_test', test_assumption='External Monte Carlo estimate',
+                          p_value=.001, adjusted_p=.001)
+    else:
+        comparison.update(n_pairs=None, n_units=None, p_value=.001, adjusted_p=.001)
+    result = build_statistical_results([analysis])['comparisons'][0]
+    assert result['p_value'] == comparison['p_value']
+
+
 def test_t_interval_matches_actual_units_and_t_quantile():
     values = [3, 5, 9, 11]
     result = build_statistical_results([explicit(observations(values),
