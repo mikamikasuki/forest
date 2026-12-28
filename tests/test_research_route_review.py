@@ -122,7 +122,13 @@ def test_producer_run_configuration_edit_invalidates_actual_accepted_evidence(ro
     checked = h.launch(verifier)
     assert h.terminal(checked)['status'] == 'completed'
     assert h.request('GET', f"/api/runs/{produced['id']}/verification")['verification_status'] == 'accepted'
-    actual_metrics = (h.output(produced)/'workspace'/'metrics.json').read_text()
+    metrics_path = h.output(produced)/'workspace'/'metrics.json'
+    actual_metrics = metrics_path.read_bytes()
+    runs_path = f"/api/projects/{project['id']}/runs?include_manuscript_evidence=true"
+    initial_runs = h.request('GET', runs_path)
+    initial_evidence = next(run['manuscript_evidence'] for run in initial_runs
+                            if run['id'] == produced['id'])
+    assert initial_evidence['ready'] is True, initial_evidence
     # Editing a finished run is permitted, but the new command was never the
     # method that produced these otherwise unchanged actual measurements.
     h.request('PATCH', f"/api/runs/{produced['id']}/configuration", json={
@@ -134,15 +140,29 @@ def test_producer_run_configuration_edit_invalidates_actual_accepted_evidence(ro
         'command': original_command, 'seed': 42})
     changed_seed = h.request('GET', f"/api/runs/{produced['id']}/verification")
     assert changed_seed['verification_status'] == 'inconclusive', changed_seed
-    assert (h.output(produced)/'workspace'/'metrics.json').read_text() == actual_metrics
-    manuscript = h.request('POST', f"/api/papers/{project['id']}/generate", json={
+    assert metrics_path.read_bytes() == actual_metrics
+    # A changed scientific scope is invalid manuscript evidence, not merely
+    # an incomplete verification. The API now rejects it before enqueue.
+    reason = (f"Run {produced['id']}: configuration changed after execution; "
+              "rerun before using its measurements as evidence")
+    before = h.request('GET', runs_path)
+    stale_evidence = next(run['manuscript_evidence'] for run in before
+                          if run['id'] == produced['id'])
+    assert stale_evidence == {'ready': False, 'reason': reason}
+    run_directory = h.output(produced).parent
+    output_paths = {path.name for path in run_directory.iterdir()}
+    rejected = h.client.post(f"/api/papers/{project['id']}/generate", json={
         'run_ids': [produced['id']], 'request_id': str(uuid.uuid4())})
-    stopped = wait_until(lambda: (run if (run := h.run(manuscript))['status']
-        in ('waiting_input', 'failed', 'completed') else None))
-    assert stopped['status'] == 'waiting_input', stopped
-    assert stopped['resource']['blocked_reason'].startswith('verification_'), stopped
-    assert not (h.output(manuscript)/'paper.tex').exists()
-    h.request('POST', f"/api/runs/{manuscript['id']}/cancel", json={})
+    assert rejected.status_code == 422, rejected.text
+    detail = rejected.json()['detail']
+    assert detail['code'] == 'INVALID_EVIDENCE'
+    assert detail['message'] == reason
+    after = h.request('GET', runs_path)
+    assert {run['id'] for run in after} == {run['id'] for run in before}
+    assert all(run['kind'] != 'paper_generate' for run in after)
+    assert {path.name for path in run_directory.iterdir()} == output_paths
+    assert not list(run_directory.rglob('paper.tex'))
+    assert metrics_path.read_bytes() == actual_metrics
 
 
 @pytest.mark.parametrize('decision,current,status,replan,phase', [
