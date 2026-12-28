@@ -242,14 +242,9 @@ def _context_condition(run, protocol):
     Declared comparison signatures preserve decision-relevant scope such as
     dataset version, split, evaluation protocol, statistical unit and budget.
     """
-    if 'condition' in protocol:
-        return deepcopy(protocol['condition'])
     context = run.get('method_context') or {}
     if not isinstance(context, dict):
-        return None
-    for key in ('experimental_condition', 'condition'):
-        if key in context:
-            return deepcopy(context[key])
+        context = {}
     settings = {}
     for key in ('hyperparameters', 'model_config', 'training_config', 'evaluation_config'):
         if key in context:
@@ -269,6 +264,18 @@ def _context_condition(run, protocol):
                 # Protocol identity/revision labels do not change its definition.
                 value = {name: item for name, item in value.items() if name not in ('id', 'revision')}
             scope[key] = value
+    # Explicit factors replace inferred settings, never the comparison signature.
+    for source, key in ((protocol, 'condition'), (context, 'experimental_condition'), (context, 'condition')):
+        if key not in source:
+            continue
+        factor = source[key]
+        if not scope:
+            return deepcopy(factor)
+        if isinstance(factor, dict) and 'comparison_scope' in factor:
+            if _canonical(factor['comparison_scope']) != _canonical(scope):
+                raise ValueError('Explicit condition declares a comparison scope that conflicts with its run')
+            return deepcopy(factor)
+        return {'comparison_scope': scope, 'row_condition': deepcopy(factor)}
     if scope:
         settings['comparison_scope'] = scope
     saved = context.get('config.json')
@@ -690,10 +697,10 @@ def _summary_records(summaries, records, definitions, observations):
     return records
 
 
-def _coverage(protocols, observations, records):
+def _coverage(protocols, observations, records, run_conditions):
     design = defaultdict(list)
     declared = False
-    for _, protocol, _, _ in protocols:
+    for run_id, protocol, _, _ in protocols:
         supplied = protocol.get('design', {})
         if not isinstance(supplied, dict):
             raise ValueError('Statistical design must be an object')
@@ -705,6 +712,11 @@ def _coverage(protocols, observations, records):
             if not isinstance(values, list) or not values:
                 raise ValueError(f'Design {axis} must be a nonempty array')
             for value in values:
+                if axis == 'conditions':
+                    default = run_conditions[run_id]
+                    if (isinstance(default, dict) and 'row_condition' in default and 'comparison_scope' in default
+                            and not (isinstance(value, dict) and 'comparison_scope' in value)):
+                        value = _scoped_condition(value, default)
                 if _canonical(value) not in {_canonical(item) for item in design[axis]}:
                     design[axis].append(value)
     if not records:
@@ -986,7 +998,7 @@ def build_statistical_results(runs):
         row = rows[0]
         groups.append({key: row[key] for key in ('dataset', 'metric', 'condition', 'x', 'direction', 'unit')}
                       | {'record_ids': [record['id'] for record in rows], 'methods': [record['method'] for record in rows]})
-    coverage = _inherit_coverage(_coverage(protocols, observations, records), protocols, observations, records)
+    coverage = _inherit_coverage(_coverage(protocols, observations, records, conditions), protocols, observations, records)
     return {'version': 1, 'recognized': True, 'records': records, 'comparisons': comparisons,
             'groups': groups, 'metrics': definitions, 'axes': axes, 'coverage': coverage,
             'deduplications': duplicates,
