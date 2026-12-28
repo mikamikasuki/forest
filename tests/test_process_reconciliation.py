@@ -284,3 +284,86 @@ def test_legacy_records_are_readable_and_never_invent_or_relaunch_completion(tmp
     assert manager.start(command,process_id='legacy-work')['status']=='reconciliation'
     assert not (tmp_path/'unexpected_fit').exists()
     assert not (folder/'supervisor.log').exists()
+
+
+def test_declared_input_directory_binds_config_and_data_changes(tmp_path):
+    inputs=tmp_path/'inputs'; nested=inputs/'nested'
+    nested.mkdir(parents=True)
+    params=inputs/'params.json'; params.write_text(json.dumps({'multiplier':2}))
+    nested_cfg=nested/'offset.yaml'; nested_cfg.write_text('offset: 1\n')
+    tag=nested/'TAG'; tag.write_text('v1')
+    outside_cfg=tmp_path/'unrelated.json'; outside_cfg.write_text('{"ignored": 1}')
+    (tmp_path/'fit.py').write_text(
+        "from pathlib import Path\nimport json\n"
+        "x=json.loads(Path('inputs/params.json').read_text())['multiplier']\n"
+        "offset=int(Path('inputs/nested/offset.yaml').read_text().split(':')[1])\n"
+        "Path('metrics.json').write_text(json.dumps({'score':3*x+offset}))\n")
+    command=[sys.executable,'fit.py']
+    manager=ManagedProcesses(tmp_path,code_inputs=['inputs'])
+    assert completed(manager,manager.start(command,process_id='initial')['process_id'])['status']=='completed'
+    assert json.loads((tmp_path/'metrics.json').read_text())=={'score':7}
+    saved=json.loads((manager.folder('initial')/'request.json').read_text())['source_references']
+    assert {'fit.py','inputs/params.json','inputs/nested/offset.yaml','inputs/nested/TAG'}<=set(saved)
+    assert 'unrelated.json' not in saved
+    assert ManagedProcesses(tmp_path,code_inputs=['inputs']).find_work(command)['work_id']=='initial'
+    # Unrelated config outside the declared directory and ignored/symlink/non-regular
+    # entries inside it do not break matching of unchanged inputs.
+    outside_cfg.write_text('{"ignored": 2}')
+    (inputs/'__pycache__').mkdir(); (inputs/'__pycache__'/'cache.pyc').write_bytes(b'x')
+    (inputs/'.git').mkdir(); (inputs/'.git'/'HEAD').write_text('ref: refs/heads/main\n')
+    (inputs/'.forest-processes').mkdir(); (inputs/'.forest-processes'/'request.json').write_text('{}')
+    (inputs/'.hidden.json').write_text('{"hidden": true}')
+    (inputs/'link.json').symlink_to(outside_cfg)
+    extra_dir=tmp_path/'linked_dir'; extra_dir.mkdir(); (extra_dir/'a.json').write_text('{}')
+    (inputs/'link_dir').symlink_to(extra_dir)
+    if hasattr(os,'mkfifo'):
+        os.mkfifo(inputs/'pipe')
+    current_sources=request_sources(command,tmp_path,tmp_path,['inputs'])
+    assert set(current_sources)=={'fit.py','inputs/params.json','inputs/nested/offset.yaml','inputs/nested/TAG'}
+    assert ManagedProcesses(tmp_path,code_inputs=['inputs']).find_work(command)['work_id']=='initial'
+    # Adding, modifying, or removing a regular file in the declared directory invalidates the match.
+    added=inputs/'extra.csv'; added.write_text('a,b\n1,2\n')
+    assert ManagedProcesses(tmp_path,code_inputs=['inputs']).find_work(command) is None
+    added.unlink()
+    nested_cfg.write_text('offset: 5\n')
+    assert ManagedProcesses(tmp_path,code_inputs=['inputs']).find_work(command) is None
+    nested_cfg.write_text('offset: 1\n')
+    tag.unlink()
+    assert ManagedProcesses(tmp_path,code_inputs=['inputs']).find_work(command) is None
+    tag.write_text('v1')
+    prior_stat=params.stat()
+    params.write_text(json.dumps({'multiplier':9}))
+    os.utime(params,ns=(prior_stat.st_atime_ns,prior_stat.st_mtime_ns))
+    assert ManagedProcesses(tmp_path,code_inputs=['inputs']).find_work(command) is None
+    # Control: explicitly named file still invalidates matching after change.
+    control=ManagedProcesses(tmp_path,code_inputs=['inputs/params.json'])
+    assert completed(control,control.start(command,process_id='file-control')['process_id'])['status']=='completed'
+    assert ManagedProcesses(tmp_path,code_inputs=['inputs/params.json']).find_work(command)['work_id']=='file-control'
+    params.write_text(json.dumps({'multiplier':4}))
+    assert ManagedProcesses(tmp_path,code_inputs=['inputs/params.json']).find_work(command) is None
+
+
+def test_declared_dot_directory_evaluates_ignore_rules_relative_to_directory(tmp_path):
+    workspace=tmp_path/'ws'; outside=tmp_path/'outside'
+    dot_dir=workspace/'.inputs'
+    (dot_dir/'nested').mkdir(parents=True); outside.mkdir()
+    params=dot_dir/'params.json'; params.write_text(json.dumps({'multiplier':2}))
+    (dot_dir/'nested'/'data.csv').write_text('x\n1\n')
+    (dot_dir/'.git').mkdir(); (dot_dir/'.git'/'HEAD').write_text('ref\n')
+    (dot_dir/'venv').mkdir(); (dot_dir/'venv'/'cfg.txt').write_text('skip\n')
+    (dot_dir/'.secret.json').write_text('{"skip": true}')
+    (outside/'secret.json').write_text('{"outside": true}')
+    (dot_dir/'escape_file.json').symlink_to(outside/'secret.json')
+    (dot_dir/'escape_dir').symlink_to(outside)
+    (workspace/'fit.py').write_text(
+        "from pathlib import Path\nimport json\n"
+        "x=json.loads(Path('.inputs/params.json').read_text())['multiplier']\n"
+        "Path('metrics.json').write_text(json.dumps({'score':3*x}))\n")
+    command=[sys.executable,'fit.py']
+    bound=request_sources(command,workspace,workspace,code_inputs=['.inputs','../outside'])
+    assert set(bound)=={'fit.py','.inputs/params.json','.inputs/nested/data.csv'}
+    manager=ManagedProcesses(workspace,code_inputs=['.inputs'])
+    assert completed(manager,manager.start(command,process_id='dot-dir')['process_id'])['status']=='completed'
+    assert ManagedProcesses(workspace,code_inputs=['.inputs']).find_work(command)['work_id']=='dot-dir'
+    params.write_text(json.dumps({'multiplier':9}))
+    assert ManagedProcesses(workspace,code_inputs=['.inputs']).find_work(command) is None
