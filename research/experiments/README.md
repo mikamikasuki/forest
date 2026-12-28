@@ -23,7 +23,11 @@ Stages are independently callable: `prepare`, `train`, `evaluate`, and `collect`
 bytes against those checksums before it updates any training artifacts. Run
 `prepare` again if a CSV changed or a prior preparation has no checksum.
 `--stage evaluate` rebuilds the prediction CSV and statistics from saved `.npz`
-probabilities without training. `research.analysis.statistics.analyze` recomputes
+probabilities without training. After a retraining attempt, evaluation requires
+that the attempt completed with matching fitting options. Preparing new inputs
+in the same directory also requires training before evaluation. The stages
+wait for one another when they share an output directory.
+`research.analysis.statistics.analyze` recomputes
 statistics directly from a prediction CSV; its `confidence`, `ece_bins`,
 `bootstrap_samples`, candidate, and comparison baselines are editable.
 
