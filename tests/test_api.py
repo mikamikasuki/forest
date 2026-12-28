@@ -2124,6 +2124,46 @@ def case_evaluation_feedback_follows_declared_scope(client, app):
     assert historical[distinct["id"]]["feedback_run_ids"] == []
 
 
+def case_incomplete_evaluation_scope_cannot_confirm(client, app):
+    project = create(client)
+    path = f"/api/projects/{project['id']}/evaluation-protocols"
+
+    def register(definition, classification="independent_confirmation", **fields):
+        return ok(client.post(path, json={
+            "definition": definition, "classification": classification, **fields}))
+
+    for definition in ({"dataset": "D"}, {"split": "test"},
+                       {"dataset": "D", "split": "  "}, {"dataset": " ", "split": "test"}):
+        version = register(definition)
+        assert version["classification"] == "exploratory"
+        assert version["feedback_run_ids"] == []
+    for label in ("adaptive", "exploratory"):
+        assert register({"dataset": "D"}, label)["classification"] == label
+    assert client.post(path, json={"definition": {"dataset": "D"}, "classification": "unknown"}).status_code == 422
+
+
+def case_legacy_incomplete_evaluation_binding(client, app):
+    from services.api.db import Session
+    from services.research_evolution.models import EvaluationProtocolVersion
+
+    project = create(client)
+    path = f"/api/projects/{project['id']}/evaluation-protocols"
+    with Session.begin() as session:
+        legacy = EvaluationProtocolVersion(project_id=project["id"], protocol_id="legacy", revision=1,
+                                           name="Legacy", reason="Prior registration", definition={"dataset": "D"},
+                                           classification="independent_confirmation")
+        session.add(legacy)
+    history = ok(client.get(path))
+    node = add_node(client, project, config={
+        "kind": "command", "command": [sys.executable, "-c", "print('fixture')"],
+        "evaluation_protocol_version_id": history[0]["id"],
+    })
+    run = ok(client.post(f"/api/nodes/{node['id']}/run", json={"scope": "single"}))
+    context = ok(client.get(f"/api/runs/{run['id']}"))["config"]["evaluation_context"]
+    assert context["classification"] == "exploratory" and context["feedback_run_ids"] == []
+    assert ok(client.get(path)) == history
+
+
 def case_new_runs_under_an_older_protocol_version_keep_known_feedback(client, app):
     project = ok(client.post("/api/projects", json={
         "name": "Feedback on older versions", "goal": "Compare measured results", "budget": {"allow_paid": False}}))
@@ -2155,11 +2195,14 @@ def case_new_runs_under_an_older_protocol_version_keep_known_feedback(client, ap
     assert context["classification"] == "adaptive"
     assert context["feedback_run_ids"] == [first["id"]]
 
-    # Other data, and another protocol that doesn't say which data it uses, stay unaffected.
-    for unrelated in (other_data, incomplete):
-        context = launch(unrelated)["config"]["evaluation_context"]
-        assert context["classification"] == "independent_confirmation"
-        assert context["feedback_run_ids"] == []
+    context = launch(other_data)["config"]["evaluation_context"]
+    assert context["classification"] == "independent_confirmation" and context["feedback_run_ids"] == []
+
+    # Neither a missing split nor an unrelated protocol ID establishes independence.
+    for version in (incomplete, protocol({"dataset": "same-data"})):
+        assert version["classification"] == "exploratory" and version["feedback_run_ids"] == []
+        context = launch(version)["config"]["evaluation_context"]
+        assert context["classification"] == "exploratory" and context["feedback_run_ids"] == []
 
     # Neither the saved version nor the run that came before the feedback changes.
     saved = {row["id"]: row for row in ok(client.get(path))}[original["id"]]
