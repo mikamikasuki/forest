@@ -356,6 +356,114 @@ def test_retention_preserves_inputs_of_queued_runs(tmp_path):
         h.cleanup()
 
 
+def test_replacing_current_producer_invalidates_bound_results(actual_worker):
+    h = actual_worker
+    project = h.request("POST", "/api/projects", json={
+        "name": "Replace producer results",
+        "goal": "Preserve actual dependency lineage when a producer reruns",
+        "budget": {"max_runs": 15, "seconds": 120, "allow_paid": False},
+    })
+    graph_path = f"/api/projects/{project['id']}/graph"
+
+    def add(title, source, inputs=None):
+        graph = h.request("GET", graph_path)
+        identifier = str(uuid.uuid4())
+        result = h.request("POST", graph_path + "/commands", json={
+            "request_id": str(uuid.uuid4()), "expected_revision": graph["revision"],
+            "operation": "add_node", "params": {
+                "id": identifier, "branch_id": graph["branches"][0]["id"],
+                "type": "analysis", "title": title, "inputs": inputs or [],
+                "config": {"kind": "command", "command": [sys.executable, "-c", source]},
+            },
+        })
+        return next(node for node in result["graph"]["nodes"] if node["id"] == identifier)
+
+    def completed(node, config=None):
+        run = h.request("POST", f"/api/nodes/{node['id']}/run", json={
+            "request_id": str(uuid.uuid4()), "scope": "single", "config": config or {},
+        })
+        result = h.terminal(run)
+        assert result["status"] == "completed", result
+        return result
+
+    def node_state(node):
+        return h.request("GET", f"/api/nodes/{node['id']}")
+
+    def producer_script(score):
+        return ("from pathlib import Path; "
+                f"Path('score.txt').write_text('{score}')")
+
+    pass_score = ("from pathlib import Path; "
+                  "Path('score.txt').write_text(Path('input.txt').read_text())")
+    producer = add("Producer", producer_script(1))
+    consumer = add("Consumer", pass_score, [
+        {"node_id": producer["id"], "path": "score.txt", "destination": "input.txt"},
+    ])
+    downstream = add("Downstream", pass_score, [
+        {"node_id": consumer["id"], "path": "score.txt", "destination": "input.txt"},
+    ])
+    unrelated = add("Unrelated", producer_script(3))
+
+    first = completed(producer)
+    # This step refers to the historical run explicitly, not the producer's
+    # current node output. Its own completed result must not be invalidated.
+    pinned_source = str(h.output(first) / "workspace" / "score.txt")
+    pinned = add("Explicit historical run",
+                 "from pathlib import Path; Path('score.txt').write_text("
+                 f"Path({pinned_source!r}).read_text())",
+                 [{"kind": "run", "id": first["id"]}])
+    pinned_run = completed(pinned)
+    assert pinned_run["dependencies"] == []
+    assert (h.output(pinned_run) / "workspace" / "score.txt").read_text() == "1"
+    consumer_first = completed(consumer)
+    downstream_first = completed(downstream)
+    unrelated_run = completed(unrelated)
+    assert consumer_first["dependencies"] == [first["id"]]
+    assert downstream_first["dependencies"] == [consumer_first["id"]]
+    assert (h.output(consumer_first) / "workspace" / "score.txt").read_text() == "1"
+    assert (h.output(downstream_first) / "workspace" / "score.txt").read_text() == "1"
+    assert all(node_state(node)["results_current"] for node in (producer, consumer, downstream, unrelated, pinned))
+
+    replacement = completed(producer, {"command": [sys.executable, "-c", producer_script(99)]})
+    assert replacement["node_revision"] == first["node_revision"]
+    assert node_state(producer)["last_run_id"] == replacement["id"]
+    assert node_state(producer)["results_current"] is True
+    assert (h.output(replacement) / "workspace" / "score.txt").read_text() == "99"
+    for node, historical in ((consumer, consumer_first), (downstream, downstream_first)):
+        state = node_state(node)
+        assert state["last_run_id"] == historical["id"]
+        assert state["results_current"] is False
+        assert state["needs_rerun"] is True
+        assert state["deliverable_status"] == "needs_update"
+        assert h.run(historical)["dependencies"] == historical["dependencies"]
+        assert (h.output(historical) / "workspace" / "score.txt").read_text() == "1"
+    assert node_state(unrelated)["results_current"] is True
+    assert node_state(unrelated)["last_run_id"] == unrelated_run["id"]
+    assert node_state(pinned)["results_current"] is True
+    assert node_state(pinned)["last_run_id"] == pinned_run["id"]
+    assert (h.output(pinned_run) / "workspace" / "score.txt").read_text() == "1"
+
+    consumer_second = completed(consumer)
+    downstream_second = completed(downstream)
+    assert consumer_second["dependencies"] == [replacement["id"]]
+    assert downstream_second["dependencies"] == [consumer_second["id"]]
+    assert (h.output(consumer_second) / "workspace" / "score.txt").read_text() == "99"
+    assert (h.output(downstream_second) / "workspace" / "score.txt").read_text() == "99"
+    assert all(node_state(node)["results_current"] for node in (producer, consumer, downstream, unrelated, pinned))
+
+    # A queued graph rerun already owns the new dependency IDs. Replacing a
+    # result must not invalidate the correctly scheduled downstream runs.
+    batch = h.request("POST", f"/api/nodes/{producer['id']}/run", json={
+        "request_id": str(uuid.uuid4()), "scope": "descendants",
+    })["runs"]
+    runs = {run["node_id"]: run for run in batch}
+    assert runs[consumer["id"]]["dependencies"] == [runs[producer["id"]]["id"]]
+    assert runs[downstream["id"]]["dependencies"] == [runs[consumer["id"]]["id"]]
+    assert h.terminal(runs[downstream["id"]])["status"] == "completed"
+    assert (h.output(runs[downstream["id"]]) / "workspace" / "score.txt").read_text() == "1"
+    assert all(node_state(node)["results_current"] for node in (producer, consumer, downstream, unrelated, pinned))
+
+
 @pytest.mark.parametrize("explicit_edge", [False, True])
 def test_insert_before_runs_file_producer_first(actual_worker, explicit_edge):
     h = actual_worker
