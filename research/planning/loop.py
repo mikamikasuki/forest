@@ -119,7 +119,7 @@ def planning_context(project_id):
 
 
 def _audit_run(run):
-    return {key:getattr(run,key) for key in ('id','status','kind','output_path','config','metrics')}
+    return {key:getattr(run,key) for key in ('id','status','kind','output_path','config','metrics','dependencies')}
 
 
 def _latest_route_review(project,runs):
