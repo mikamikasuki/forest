@@ -88,6 +88,57 @@ def apply_template(directory, template="article"):
     return info
 
 
+def _contained_tex_path(directory, raw):
+    """Return a TeX file reference only when it stays in the manuscript bundle."""
+    value = str(raw).strip()
+    if (not value or any(char in value for char in '\x00\r\n')
+            or value.startswith(('/', '\\')) or re.match(r'^[A-Za-z]:', value)):
+        raise ValueError('TeX source cannot reference files outside the manuscript directory: ' + str(raw))
+    candidate = (directory / value.replace('\\', '/')).resolve()
+    if candidate != directory and not candidate.is_relative_to(directory):
+        raise ValueError('TeX source cannot reference files outside the manuscript directory: ' + str(raw))
+    return candidate
+
+
+def _validate_tex_sources(directory, source):
+    """Reject manuscript references that resolve outside the paper bundle."""
+    directory = Path(directory).resolve()
+    visited = set()
+    pending = [Path(source).resolve()]
+    pattern = re.compile(r'\\([A-Za-z@]+)\*?(?:\s*\[[^\]]*\])?\s*\{([^{}]+)\}(?:\s*\{([^{}]+)\})?')
+    path_commands = {
+        'input', 'include', 'includegraphics', 'includepdf', 'lstinputlisting',
+        'verbatiminput', 'InputIfFileExists', 'subfile', 'subfileinclude',
+        'import', 'subimport', 'bibliography', 'addbibresource', 'usepackage',
+        'documentclass',
+    }
+    include_commands = {'input', 'include', 'InputIfFileExists', 'subfile', 'subfileinclude',
+                        'import', 'subimport'}
+    while pending:
+        current = pending.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        if current.stat().st_size > 4 * 1024 * 1024:
+            raise ValueError('TeX source file is too large to audit safely')
+        text = current.read_text(encoding='utf-8', errors='replace')
+        for match in pattern.finditer(text):
+            command, first, second = match.groups()
+            if command not in path_commands:
+                continue
+            values = [first, second] if second is not None and command in ('import', 'subimport') else [first]
+            for raw in values:
+                refs = [part.strip() for part in raw.split(',')] if command == 'bibliography' else [raw]
+                for ref in refs:
+                    candidate = _contained_tex_path(directory, ref)
+                    if command in ('import', 'subimport'):
+                        continue
+                    if command in include_commands:
+                        for option in (candidate, candidate.with_name(candidate.name + '.tex') if not candidate.suffix else candidate):
+                            if option.is_file() and option.is_relative_to(directory):
+                                pending.append(option)
+
+
 def compile_paper(directory, source_name="paper.tex", timeout=180, *, repair_layout=False, evidence_root=None, _layout_attempt=1):
     from research.agents.artifacts import file_identity, matches_record, record_file
     from research.paper.layout import compile_preflight
@@ -95,6 +146,7 @@ def compile_paper(directory, source_name="paper.tex", timeout=180, *, repair_lay
     source = (directory / source_name).resolve()
     if source.parent != directory or source.suffix != ".tex" or not source.is_file():
         raise ValueError("Compile a .tex source in the paper directory")
+    _validate_tex_sources(directory, source)
     tectonic, pdflatex = shutil.which("tectonic"), shutil.which("pdflatex")
     records = Path(evidence_root).resolve() / '.forest-compile' if evidence_root is not None and (tectonic or pdflatex) else None
     source_record = record_file(source, records) if records is not None else None
