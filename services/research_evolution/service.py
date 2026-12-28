@@ -194,6 +194,13 @@ def bind_evaluation_context(session, project, config):
     if not version_id: return config
     row=session.get(EvaluationProtocolVersion,version_id)
     if row is None or row.project_id!=project.id: error('INVALID_PROTOCOL','Evaluation protocol version belongs to another project or is missing',422)
+    scope=_evaluation_scope(row.definition)
+    declared=config.get('comparison_signature')
+    declared_scope=_evaluation_scope(declared) if isinstance(declared,dict) else None
+    if scope is not None and declared_scope is not None and (
+            declared_scope[0]!=scope[0] or declared_scope[1]!=scope[1] or
+            (scope[2] is not None and declared_scope[2] is not None and scope[2]!=declared_scope[2])):
+        error('INVALID_PROTOCOL','Evaluation protocol dataset, version or split conflicts with the run comparison declaration',422)
     # An older version stays selectable, but a new execution under it can no
     # longer count as unseen once feedback on the same data is recorded.
     feedback=_known_feedback(session,row)

@@ -362,3 +362,34 @@ with TestClient(app) as client:
         'FOREST_DATABASE_URL':'sqlite:///'+str(tmp_path/'planning.db'),'FOREST_DATA_DIR':str(tmp_path/'data'),
         'FOREST_MODEL':'','PYTHONPATH':str(root)},capture_output=True,text=True,timeout=45)
     assert result.returncode==0,result.stdout+result.stderr
+
+
+def test_bind_evaluation_context_rejects_protocol_for_different_dataset():
+    from types import SimpleNamespace
+    import types
+    if 'fcntl' not in sys.modules:
+        fcntl = types.ModuleType('fcntl')
+        fcntl.flock = lambda *args: None
+        fcntl.LOCK_EX = 1
+        sys.modules['fcntl'] = fcntl
+    from services.research_evolution import service
+    row = SimpleNamespace(id='version-1', project_id='project-1', protocol_id='protocol-1', revision=1,
+        definition={'dataset': 'OTHER', 'dataset_version': '1', 'split': 'test'},
+        feedback_run_ids=[], classification='independent_confirmation')
+    project = SimpleNamespace(id='project-1')
+
+    class Session:
+        def get(self, model, ident):
+            return row if ident == 'version-1' else None
+        def scalars(self, statement):
+            return []
+
+    config = {'evaluation_protocol_version_id': 'version-1',
+              'comparison_signature': {'dataset': 'D', 'dataset_version': '1', 'split': 'test'}}
+    with pytest.raises(Exception) as excinfo:
+        service.bind_evaluation_context(Session(), project, config)
+    assert getattr(excinfo.value, 'status_code', None) == 422
+    assert excinfo.value.detail['code'] == 'INVALID_PROTOCOL'
+    row.definition = {'dataset': 'D', 'dataset_version': '1', 'split': 'test'}
+    bound = service.bind_evaluation_context(Session(), project, config)
+    assert bound['evaluation_context']['classification'] == 'independent_confirmation'
