@@ -433,6 +433,30 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
     measured_runs = set()
     units = {}
     raw_cache = {}
+    declared_metrics = set()
+    for container in (manifest, *[x for x in manifest.get('datasets', []) if isinstance(x, dict)],
+                      *[x for x in manifest.get('studies', []) if isinstance(x, dict)]):
+        for name in ('outcome_metrics', 'outcome_metric', 'primary_metric', 'primary_outcome',
+                     'metric', 'metric_name', 'outcome'):
+            value = container.get(name)
+            values = [value] if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else list(value) if isinstance(value, dict) else []
+            declared_metrics.update(item.strip().lower() for item in values
+                                    if isinstance(item, str) and item.strip())
+    def _outcome_field(name):
+        normalized = re.sub(r'[^a-z0-9]+', '_', str(name).lower()).strip('_')
+        if declared_metrics:
+            return normalized in {re.sub(r'[^a-z0-9]+', '_', item).strip('_') for item in declared_metrics}
+        metadata = {'artifact_size', 'file_size', 'size_bytes', 'bytes', 'memory', 'bytes_used',
+                    'duration', 'elapsed', 'runtime', 'timestamp', 'wall_time', 'token_count',
+                    'num_tokens', 'prompt_tokens', 'completion_tokens', 'n_bytes', 'byte_count', 'filesize'}
+        if normalized in metadata or normalized.startswith('artifact_') or normalized.endswith(('_bytes', '_size')):
+            return False
+        hints = ('score', 'accuracy', 'acc', 'error', 'loss', 'effect', 'measure', 'metric',
+                 'auc', 'f1', 'precision', 'recall', 'reward', 'success', 'rate', 'latency',
+                 'throughput', 'cost', 'value', 'result', 'outcome', 'performance', 'perplexity',
+                 'bleu', 'rouge', 'return', 'gain', 'improvement', 'time', 'quality', 'mse',
+                 'mae', 'rmse', 'correlation', 'iou', 'dice', 'target', 'prediction')
+        return normalized in {'y'} or any(hint in normalized for hint in hints)
     for cell in array('measured_cells'):
         try:
             rid = cell['run_id']; run = run_by_id.get(rid, {})
@@ -456,12 +480,14 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
             numeric_fields = [name for name in matching[0] if name not in ('dataset', 'method', 'seed', 'study', 'unit_id', 'sample_id')]
             numeric = False
             for name in numeric_fields:
+                if not _outcome_field(name):
+                    continue
                 try:
                     numeric = numeric or all(math.isfinite(float(row[name])) for row in matching)
                 except (TypeError, ValueError, KeyError):
                     continue
             if not numeric:
-                raise ValueError('No finite numeric observations')
+                raise ValueError('No finite numeric declared outcome observations')
             observed.add(key); measured_runs.add(rid)
             units[key] = len(identity)
         except (KeyError, TypeError, ValueError, OSError) as exc:

@@ -568,3 +568,29 @@ def test_repeated_source_id_stays_unverified_rather_than_an_alias(tmp_path):
     assert audit['counts']['accepted_papers'] == 15
     assert _alias_reports(audit) == []
     assert any(gap['code'] == 'unverified_peer' and 'fixture-peer-0' in gap['finding'] for gap in audit['gaps'])
+
+
+def test_measured_cell_requires_a_declared_outcome_field(tmp_path):
+    runs, manifest = _measured_cell_fixture(tmp_path, ['u1', 'u2'])
+    workspace = tmp_path / 'runs' / 'exp-1' / 'workspace'
+    rows = ['dataset,method,seed,study,unit_id,artifact_size']
+    for method in ('A', 'B'):
+        for uid in ('u1', 'u2'):
+            rows.append(f'D,{method},1,S,{uid},4096')
+    (workspace / 'raw.csv').write_text('\n'.join(rows) + '\n')
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+    assert audit['counts']['measured_cells'] == 0
+    assert any(gap['code'] == 'unmeasured_cell' and 'outcome' in gap['finding'].lower()
+               for gap in audit['gaps'])
+
+    manifest['outcome_metrics'] = ['score']
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+    assert audit['counts']['measured_cells'] == 0
+    rows = ['dataset,method,seed,study,unit_id,score']
+    for method, score in (('A', '0.9'), ('B', '0.1')):
+        for uid in ('u1', 'u2'):
+            rows.append(f'D,{method},1,S,{uid},{score}')
+    (workspace / 'raw.csv').write_text('\n'.join(rows) + '\n')
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+    assert audit['counts']['measured_cells'] == 2
