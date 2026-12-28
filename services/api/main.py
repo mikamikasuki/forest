@@ -278,7 +278,7 @@ def duplicate_project(ident:str):
             model=RESOURCE_MODELS[key]
             for row in rows:
                 data=remap_resource_data(key,row['data'],source_root,remap)
-                s.add(model(id=mapping[row['id']],project_id=new.id,title=row['title'],status=row['status'],data=data))
+                s.add(model(id=mapping[row['id']],project_id=new.id,title=row['title'],status=row['status'],data=data,revision=row['revision']))
         for row in papers: s.add(PaperDocument(id=mapping[row['id']],project_id=new.id,title=row['title'],status=row['status'],revision=row['revision'],data=remap(row['data'])))
         for row in runs:
             run_id=mapping[row['id']]
