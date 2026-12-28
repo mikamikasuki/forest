@@ -165,14 +165,25 @@ def latest_experiment(s,pid,ids=None):
 
 
 def statistical_run_evidence(root, selected):
-    """Read every explicitly selected scientific artifact with its saved design."""
-    from research.paper.evidence import collect_evidence, require_measured_configuration, resolve_run_metrics_file
-    for run in selected: require_measured_configuration(run.id, run.resource)
-    return collect_evidence([{'id':run.id,'status':run.status,
-        'directory':str(safe_path(root,run.output_path,True)),
-        'metrics_file':resolve_run_metrics_file(safe_path(root,run.output_path,True),run.config.get('metrics_file','metrics.json')),
-        'config':{key:value for key,value in run.config.items() if key not in ('provider_snapshot','env')}}
-        for run in selected])
+    """Read every explicitly selected scientific artifact with its saved design.
+
+    An editable artifact must still agree with the completed execution receipt;
+    changed measurements require a verified rerun rather than old-run attribution.
+    """
+    from research.paper.evidence import collect_evidence, read_metrics_artifact, require_measured_configuration, resolve_run_metrics_file
+    records=[]
+    for run in selected:
+        require_measured_configuration(run.id, run.resource)
+        directory=safe_path(root,run.output_path,True)
+        metrics_file=resolve_run_metrics_file(directory,run.config.get('metrics_file','metrics.json'))
+        receipt=getattr(run,'metrics',None)
+        if isinstance(receipt,dict):
+            artifact,_,_=read_metrics_artifact(directory,metrics_file,run_id=run.id)
+            if artifact!=receipt:
+                raise ValueError(f'Run {run.id}: metrics artifact differs from the completed execution receipt; rerun or verify before using it as evidence')
+        records.append({'id':run.id,'status':run.status,'directory':str(directory),'metrics_file':metrics_file,
+            'config':{key:value for key,value in run.config.items() if key not in ('provider_snapshot','env')}})
+    return collect_evidence(records)
 
 
 def _figure_source_runs(data):
