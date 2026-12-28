@@ -553,14 +553,18 @@ def test_import_rejects_unsupported_unscoped_adjustment(change):
 
 def test_import_keeps_unscoped_singletons_separate_and_source_bound():
     analyses = []
-    for run, p in zip(declared_family_runs(), (.04, .08)):
+    runs = declared_family_runs()
+    # One zero pair doubles the exact two-sided sign-permutation probability.
+    runs[1]['metrics']['statistics']['observations'][0]['value'] = 0
+    for run, p in zip(runs, (1 / 32, 1 / 16)):
         run['metrics']['statistics']['comparisons'][0]['family'] = None
         analysis = publication_analysis([run])
         analysis['id'] = run['id']
-        analysis['metrics']['statistical_results']['comparisons'][0].update(p_value=p, adjusted_p=p)
+        comparison = analysis['metrics']['statistical_results']['comparisons'][0]
+        assert comparison['p_value'] == comparison['adjusted_p'] == p
         analyses.append(analysis)
     comparisons = build_statistical_results(analyses)['comparisons']
-    assert sorted(row['adjusted_p'] for row in comparisons) == [.04, .08]
+    assert sorted(row['adjusted_p'] for row in comparisons) == [1 / 32, 1 / 16]
     for row in comparisons:
         assert row['adjusted_p'] == row['p_value']
         assert row['multiplicity'] == {'method': 'Holm', 'family': None, 'size': 1}
