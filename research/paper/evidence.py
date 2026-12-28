@@ -85,8 +85,16 @@ def read_metrics_artifact(directory, metrics_file='metrics.json', *, run_id=None
     return metrics, leaves, source.relative_to(root).as_posix()
 
 
-def manuscript_metrics_eligibility(directory, configured='metrics.json', *, run_id=None):
+def require_measured_configuration(run_id, resource):
+    """Do not attribute measured artifacts to a subsequently edited scientific scope."""
+    from research.validation.comparability import execution_scope_changed
+    if execution_scope_changed({'resource': resource}):
+        raise ValueError(f'Run {run_id}: configuration changed after execution; rerun before using its measurements as evidence')
+
+
+def manuscript_metrics_eligibility(directory, configured='metrics.json', *, run_id=None, resource=None):
     """Expose the manuscript evidence check without returning metric contents."""
+    require_measured_configuration(run_id, resource)
     metrics_file = resolve_run_metrics_file(directory, configured)
     _, leaves, relative = read_metrics_artifact(directory, metrics_file, run_id=run_id)
     return {'ready': True, 'metrics_file': relative, 'numeric_measurements': len(leaves)}

@@ -651,6 +651,102 @@ def case_explicit_evidence_scope_never_selects_an_unrequested_run(client):
         assert len(latest_experiment(session, pid)) == 1
 
 
+def case_edited_run_configuration_cannot_relabel_scientific_evidence(client):
+    from services.api.common import project_dir
+    from services.api.db import Session, TaskRun, asdict
+    from services.worker.execute import execute, latest_experiment, statistical_run_evidence
+    from services.worker.scheduler import enqueue
+
+    pid = project(client)
+    root = project_dir(pid)
+    signature = {'dataset': 'D', 'dataset_version': 'v1', 'split': 'test',
+                 'evaluation_protocol': 'fixed', 'statistical_unit': 'seed',
+                 'budget': {'evaluations': 1}}
+    artifact = {'statistics': {
+        'observations': [{'dataset': 'D', 'method': 'A', 'metric': 'score', 'seed': 1, 'value': 1}],
+        'metrics': {'score': {'direction': 'higher', 'unit': 'points'}},
+    }}
+    command = [sys.executable, '-c',
+               'from pathlib import Path; Path("metrics.json").write_text(' + repr(json.dumps(artifact)) + ')']
+
+    def completed_calculation(signature):
+        with Session.begin() as session:
+            run = asdict(enqueue(session, pid, 'experiment',
+                                 {'command': command, 'comparison_signature': signature}))
+        metrics = execute(run['id'])
+        assert metrics == artifact
+        receipt = json.loads((root / run['output_path'] / 'execution.json').read_text())
+        assert receipt['status'] == 'completed' and receipt['exit_code'] == 0
+        with Session.begin() as session:
+            stored = session.get(TaskRun, run['id'])
+            stored.status = 'completed'
+            stored.metrics = metrics
+        return run
+
+    original = completed_calculation(signature)
+    run_id = original['id']
+    with Session() as session:
+        evidence = statistical_run_evidence(root, latest_experiment(session, pid, [run_id]))
+    record, = evidence['statistics']['records']
+    assert record['estimate'] == 1
+    assert record['condition']['comparison_scope']['dataset_version'] == 'v1'
+
+    # An operational timeout edit does not change the scientific conditions.
+    ok(client.patch('/api/runs/' + run_id + '/configuration', json={'timeout': 120}))
+    with Session() as session:
+        selected = latest_experiment(session, pid, [run_id])
+        assert not selected[0].resource.get('configuration_changed_after_execution')
+        assert statistical_run_evidence(root, selected)['statistics']['records'][0]['estimate'] == 1
+
+    changed = {**signature, 'dataset_version': 'v2'}
+    ok(client.patch('/api/runs/' + run_id + '/configuration', json={'comparison_signature': changed}))
+    saved = ok(client.get('/api/runs/' + run_id))
+    assert saved['resource']['configuration_changed_after_execution'] is True
+    assert saved['metrics'] == artifact
+    assert json.loads((root / original['output_path'] / 'metrics.json').read_text()) == artifact
+
+    runs = ok(client.get(f'/api/projects/{pid}/runs?include_manuscript_evidence=true'))
+    eligibility = next(run['manuscript_evidence'] for run in runs if run['id'] == run_id)
+    assert eligibility['ready'] is False and 'configuration changed' in eligibility['reason']
+    rejected = client.post('/api/papers/' + pid + '/generate', json={'run_ids': [run_id]})
+    assert rejected.status_code == 422
+    assert 'configuration changed' in rejected.json()['detail']['message']
+
+    # Exercise the shared selector, the collector directly, and the actual
+    # paper/figure/analysis execution paths. No changed-scope measurement
+    # may silently appear under dataset v2.
+    with Session() as session:
+        stored = session.get(TaskRun, run_id)
+        with pytest.raises(ValueError, match='configuration changed'):
+            statistical_run_evidence(root, [stored])
+        with pytest.raises(ValueError, match='configuration changed'):
+            latest_experiment(session, pid, [run_id])
+        with pytest.raises(ValueError, match='configuration changed'):
+            latest_experiment(session, pid)
+
+    from services.api.db import Figure
+    with Session.begin() as session:
+        figure = Figure(project_id=pid, title='Scientific comparison',
+                        data={'kind': 'bar', 'run_ids': [run_id]})
+        session.add(figure)
+        session.flush()
+        tasks = [enqueue(session, pid, 'paper_generate', {'run_ids': [run_id]}).id,
+                 enqueue(session, pid, 'analysis', {'analysis_type': 'publication', 'run_ids': [run_id]}).id,
+                 enqueue(session, pid, 'figure', {'figure_id': figure.id, 'figure_revision': figure.revision,
+                                                   'figure': dict(figure.data)}).id]
+    for task_id in tasks:
+        with pytest.raises(ValueError, match='configuration changed'):
+            execute(task_id)
+
+    # A real rerun under the new declaration remains usable.
+    rerun = completed_calculation(changed)
+    with Session() as session:
+        selected = latest_experiment(session, pid, [rerun['id']])
+        record, = statistical_run_evidence(root, selected)['statistics']['records']
+        assert record['condition']['comparison_scope']['dataset_version'] == 'v2'
+        assert record['estimate'] == 1
+
+
 def case_saved_response_rerenders_with_actual_evidence_without_model(client):
     """An authored replay fixture exercises reuse; no model response is faked."""
     from sqlalchemy import select, func

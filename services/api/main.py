@@ -369,7 +369,7 @@ def runs(ident:str,limit:int=100,offset:int=0,include_manuscript_evidence:bool=F
                 if run.status=='completed' and run.kind in ('experiment','command','agent'):
                     try:
                         directory=safe_path(project_dir(ident),run.output_path)
-                        eligibility=manuscript_metrics_eligibility(directory,run.config.get('metrics_file','metrics.json'),run_id=run.id)
+                        eligibility=manuscript_metrics_eligibility(directory,run.config.get('metrics_file','metrics.json'),run_id=run.id,resource=run.resource)
                     except (OSError,ValueError) as exc:
                         eligibility={'ready':False,'reason':str(exc)}
                 record['manuscript_evidence']=eligibility
