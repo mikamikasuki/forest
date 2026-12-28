@@ -859,6 +859,9 @@ async def import_project(file:UploadFile=File(...)):
             if model:
                 for r in rows:
                     data=remap_resource_data(key,r['data'],manifest.get('workspace_origin_root'),remap)
+                    if key == 'figures':
+                        from research.figures.code_trust import untrust_imported_figure
+                        data=untrust_imported_figure(data)
                     s.add(model(id=mapping[r['id']],project_id=p.id,title=r['title'],data=data,status=r['status'],revision=r.get('revision',0)))
         for r in manifest.get('papers',[]): s.add(PaperDocument(id=mapping[r['id']],project_id=p.id,title=r['title'],data=remap(r['data']),status=r['status'],revision=r.get('revision',0)))
         for r in manifest.get('runs',[]):
