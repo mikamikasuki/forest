@@ -1,9 +1,12 @@
 import csv
 import json
+import math
+from statistics import median
 
 import pytest
 
-from research.publication import assess_submission
+from research.publication import assess_submission, publication_profile
+from tests.test_compiled_manuscript_audit import readiness_inputs
 
 
 def analysis_runs(tmp_path, metrics_by_run):
@@ -261,3 +264,307 @@ def test_ablation_ids_cannot_reuse_candidate_or_baseline_identities(tmp_path, ab
     codes = {gap['code'] for gap in audit['gaps']}
     assert 'invalid_ablations' in codes
     assert audit['counts']['ablations'] == len([name for name in ablations if name not in ('A', 'B')])
+
+
+def _alias_reports(audit):
+    reports = []
+    for gap in audit['gaps']:
+        if gap['code'] != 'duplicate_peer_alias':
+            continue
+        assert gap['next_role'] == 'Benchmark Curator'
+        aliases, rest = gap['finding'].split(' duplicate comparable paper ')
+        representative, note = rest.split('; ', 1)
+        assert note == 'aliases of one publication count once.'
+        reports.append((
+            [part.strip() for part in aliases.split(',')],
+            representative.strip(),
+        ))
+    return reports
+
+
+def _set_identity(source, *, doi=None, arxiv_id=None, url=None, proceedings_url=None, title=None):
+    data = source['data']
+    if url is not None and data.get('url') != url:
+        data['acceptance_url'] = data.get('acceptance_url') or data['url']
+        data['url'] = url
+    if doi is not None:
+        data['doi'] = doi
+    if arxiv_id is not None:
+        data['arxiv_id'] = arxiv_id
+    if proceedings_url is not None:
+        data['proceedings_url'] = proceedings_url
+    if title is not None:
+        data['title'] = title
+
+
+def test_duplicate_doi_aliases_count_as_one_publication(tmp_path):
+    sources, _runs, manifest = readiness_inputs(tmp_path)
+    forms = [
+        '10.5555/synthetic-paper',
+        ' 10.5555/Synthetic-Paper ',
+        'doi:10.5555/synthetic-paper',
+        'DOI: 10.5555/synthetic-paper.',
+        'https://doi.org/10.5555/synthetic-paper',
+        'http://dx.doi.org/10.5555/SYNTHETIC-PAPER.',
+        'https://dx.doi.org/10.5555/synthetic-paper/',
+    ]
+    for index, source in enumerate(sources):
+        _set_identity(source, title=f'Distinct title {index}')
+        if index == 7:
+            _set_identity(source, proceedings_url='https://doi.org/10.5555/Synthetic-Paper.')
+        else:
+            _set_identity(source, doi=forms[index % len(forms)])
+
+    audit = assess_submission(tmp_path, sources=sources, manifest=manifest)
+
+    assert audit['counts']['accepted_papers'] == 1
+    assert not audit['ready']
+    assert any(gap['code'] == 'accepted_corpus' and 'Only 1 usable' in gap['finding'] for gap in audit['gaps'])
+    assert not any(gap['code'] == 'unverified_peer' for gap in audit['gaps'])
+    assert _alias_reports(audit) == [(
+        [f'fixture-peer-{index}' for index in range(1, 15)],
+        'fixture-peer-0',
+    )]
+
+
+def test_duplicate_proceedings_urls_count_as_one_publication(tmp_path):
+    sources, _runs, manifest = readiness_inputs(tmp_path)
+    peers = manifest['comparable_papers']
+    variants = [
+        'https://proceedings.mlr.press/v1/fixture0.html',
+        'https://proceedings.mlr.press/v1/fixture0.html/',
+        'https://proceedings.mlr.press:443/v1/fixture0.html',
+        'https://proceedings.mlr.press/v1/fixture0.html#results',
+    ]
+    for index, url in enumerate(variants):
+        _set_identity(sources[index], title=f'URL title {index}', url=url)
+        peers[index]['acceptance_url'] = url
+    _set_identity(
+        sources[4],
+        title='URL title 4',
+        proceedings_url='http://www.Proceedings.MLR.Press:80/v1/fixture0.html#section',
+    )
+
+    audit = assess_submission(tmp_path, sources=sources, manifest=manifest)
+
+    assert audit['counts']['accepted_papers'] == 11
+    assert any(gap['code'] == 'accepted_corpus' and 'Only 11 usable' in gap['finding'] for gap in audit['gaps'])
+    assert not any(gap['code'] == 'unverified_peer' for gap in audit['gaps'])
+    assert _alias_reports(audit) == [(
+        [f'fixture-peer-{index}' for index in range(1, 5)],
+        'fixture-peer-0',
+    )]
+
+
+def test_duplicate_arxiv_ids_count_as_one_publication(tmp_path):
+    sources, _runs, manifest = readiness_inputs(tmp_path)
+    modern = [
+        ('arxiv_id', '2401.00001v2'),
+        ('arxiv_id', '2401.00001'),
+        ('arxiv_id', '2401.00001v3.pdf'),
+        ('url', 'https://arxiv.org/pdf/2401.00001v3.pdf'),
+        ('url', 'https://arxiv.org/abs/2401.00001'),
+        ('url', 'https://export.arxiv.org/abs/2401.00001v1'),
+        ('url', 'https://arxiv.org/html/2401.00001'),
+        ('doi', '10.48550/arXiv.2401.00001'),
+        ('doi', 'https://doi.org/10.48550/arxiv.2401.00001v2'),
+    ]
+    old = [
+        ('arxiv_id', 'cs/9901001v2'),
+        ('url', 'https://arxiv.org/pdf/CS/9901001.pdf'),
+        ('doi', '10.48550/arXiv.cs/9901001'),
+    ]
+    for index, (field, value) in enumerate([*modern, *old]):
+        _set_identity(sources[index], title=f'arXiv title {index}', **{field: value})
+
+    audit = assess_submission(tmp_path, sources=sources, manifest=manifest)
+
+    assert audit['counts']['accepted_papers'] == 5
+    assert any(gap['code'] == 'accepted_corpus' and 'Only 5 usable' in gap['finding'] for gap in audit['gaps'])
+    assert not any(gap['code'] == 'unverified_peer' for gap in audit['gaps'])
+    assert _alias_reports(audit) == [
+        ([f'fixture-peer-{index}' for index in range(1, 9)], 'fixture-peer-0'),
+        (['fixture-peer-10', 'fixture-peer-11'], 'fixture-peer-9'),
+    ]
+
+
+def test_transitive_identifier_chain_is_one_publication(tmp_path):
+    sources, _runs, manifest = readiness_inputs(tmp_path)
+    peers = manifest['comparable_papers']
+    shared = 'https://proceedings.mlr.press/v99/chain.html'
+    _set_identity(sources[0], title='Alpha record', doi='10.5555/chain-paper')
+    _set_identity(sources[1], title='Beta record', doi='doi: 10.5555/CHAIN-PAPER.', url=shared)
+    peers[1]['acceptance_url'] = shared
+    _set_identity(sources[2], title='Gamma record', url=shared + '/')
+    peers[2]['acceptance_url'] = shared + '/'
+
+    audit = assess_submission(tmp_path, sources=sources, manifest=manifest)
+
+    assert audit['counts']['accepted_papers'] == 13
+    assert any(gap['code'] == 'accepted_corpus' and 'Only 13 usable' in gap['finding'] for gap in audit['gaps'])
+    assert _alias_reports(audit) == [(
+        ['fixture-peer-1', 'fixture-peer-2'],
+        'fixture-peer-0',
+    )]
+
+
+def test_identical_titles_with_different_identifiers_stay_distinct(tmp_path):
+    sources, _runs, manifest = readiness_inputs(tmp_path)
+    for index, source in enumerate(sources):
+        _set_identity(source, title='Shared Title', doi=f'10.5555/distinct-{index}')
+
+    audit = assess_submission(tmp_path, sources=sources, manifest=manifest)
+
+    assert audit['counts']['accepted_papers'] == 15
+    assert _alias_reports(audit) == []
+    assert not any(gap['code'] == 'duplicate_peer_alias' for gap in audit['gaps'])
+
+
+def test_distinct_proceedings_records_are_not_aliases(tmp_path):
+    sources, _runs, manifest = readiness_inputs(tmp_path)
+
+    audit = assess_submission(tmp_path, sources=sources, manifest=manifest)
+
+    assert audit['counts']['accepted_papers'] == 15
+    assert _alias_reports(audit) == []
+
+
+def test_openreview_query_keeps_forum_records_distinct(tmp_path):
+    def decision(sid, url, **identity):
+        detail = {'finding': 'Synthetic finding', 'passage_ids': ['m']}
+        source = {'id': sid, 'data': {
+            'url': url, 'read_scope': 'full_text', 'title': 'Shared decision title',
+            'passages': [
+                {'id': 'd', 'page': 1, 'text': 'Decision: Accept (poster)'},
+                {'id': 'm', 'page': 1, 'text': 'Synthetic full text for the audit fixture.'},
+            ],
+        }}
+        _set_identity(source, **identity)
+        peer = {
+            'source_id': sid, 'acceptance_url': url, 'acceptance_kind': 'official_decision',
+            'acceptance_passage_id': 'd',
+            **dict.fromkeys(('relevance', 'experiment_design', 'figures', 'tables', 'adopted_changes'), detail),
+            'scale': dict.fromkeys(('datasets', 'baselines', 'seeds', 'independent_units'), 1),
+        }
+        return source, peer
+
+    paper_a = 'https://openreview.net/forum?id=paperA'
+    paper_b = 'https://openreview.net/forum?id=paperB'
+    pairs = [
+        decision('forum-a', paper_a),
+        decision('forum-a-fragment', paper_a + '#comments'),
+        decision('forum-a-port', 'https://openreview.net:443/forum?id=paperA'),
+        decision('forum-b', paper_b),
+    ]
+    linked_url = 'https://proceedings.mlr.press/v1/forum-link.html'
+    linked, linked_peer = decision('forum-a-www', linked_url)
+    # A proceedings record whose only shared identity is the normalized forum URL.
+    linked['data'] = {
+        'url': 'http://www.OpenReview.net/forum?id=paperA',
+        'acceptance_url': linked_url,
+        'read_scope': 'full_text',
+        'title': 'Shared decision title',
+        'passages': [{'id': 'm', 'page': 1, 'text': 'Synthetic full text for the audit fixture.'}],
+    }
+    linked_peer['acceptance_kind'] = 'official_proceedings'
+    linked_peer.pop('acceptance_passage_id')
+    pairs.append((linked, linked_peer))
+    sources, peers = zip(*pairs)
+
+    audit = assess_submission(tmp_path, sources=list(sources), manifest={'comparable_papers': list(peers)})
+
+    assert audit['counts']['accepted_papers'] == 2
+    assert _alias_reports(audit) == [(
+        ['forum-a-fragment', 'forum-a-port', 'forum-a-www'],
+        'forum-a',
+    )]
+
+
+def test_aliases_do_not_inflate_peer_scale_or_length_targets(tmp_path):
+    profile = publication_profile()
+    detail = {'finding': 'Fixture finding', 'passage_ids': ['excerpt']}
+    comparability = {'datasets': True, 'baselines': True, 'seeds': True, 'independent_units': True}
+    specs = [
+        ('paper-a', '10.5555/paper-a', 4, 6, 6, 3, 1, 10),
+        ('paper-b', '10.5555/paper-b', 8, 10, 12, 9, 2, 10),
+        ('paper-c', '10.5555/paper-c', 40, 50, 60, 90, 5, 20),
+        ('alias-c1', ' 10.5555/PAPER-C ', 40, 50, 60, 90, 5, 20),
+        ('alias-c2', 'https://doi.org/10.5555/paper-c.', 40, 50, 60, 90, 5, 20),
+    ]
+    sources, peers = [], []
+    for sid, doi, datasets, baselines, seeds, units, pages, words in specs:
+        passages = [{
+            'id': 'excerpt' if page == 1 else f'page-{page}',
+            'page': page,
+            'text': ' '.join(['word'] * words),
+        } for page in range(1, pages + 1)]
+        url = f'https://proceedings.mlr.press/v1/{sid}.html'
+        sources.append({'id': sid, 'data': {
+            'doi': doi, 'url': url, 'title': 'Shared scale title', 'read_scope': 'full_text', 'passages': passages,
+        }})
+        peers.append({
+            'source_id': sid, 'acceptance_url': url, 'acceptance_kind': 'official_proceedings',
+            **dict.fromkeys(('relevance', 'experiment_design', 'figures', 'tables', 'adopted_changes'), detail),
+            'scale': {
+                'datasets': datasets, 'baselines': baselines, 'seeds': seeds,
+                'independent_units': units, 'unit_type': 'trial',
+            },
+            'scale_comparability': dict(comparability),
+        })
+
+    def targets_for(selected):
+        chosen_sources = [sources[index] for index in selected]
+        chosen_peers = [peers[index] for index in selected]
+        return assess_submission(tmp_path, sources=chosen_sources, manifest={
+            'statistical_unit': 'trial', 'comparable_papers': chosen_peers,
+        })
+
+    aliased = targets_for(range(5))
+    distinct = targets_for(range(3))
+    inflated = {
+        'datasets': max(profile['datasets'], math.ceil(median([4, 8, 40, 40, 40]))),
+        'baselines': max(profile['baselines'], math.ceil(median([6, 10, 50, 50, 50]))),
+        'seeds': max(profile['seeds'], math.ceil(median([6, 12, 60, 60, 60]))),
+        'independent_units': math.ceil(median([3, 9, 90, 90, 90])),
+        'main_pages': math.ceil(median([1, 2, 5, 5, 5])),
+        'main_words': math.ceil(median([10, 20, 100, 100, 100])),
+    }
+    expected = {
+        'datasets': max(profile['datasets'], math.ceil(median([4, 8, 40]))),
+        'baselines': max(profile['baselines'], math.ceil(median([6, 10, 50]))),
+        'seeds': max(profile['seeds'], math.ceil(median([6, 12, 60]))),
+        'independent_units': math.ceil(median([3, 9, 90])),
+        'main_pages': math.ceil(median([1, 2, 5])),
+        'main_words': math.ceil(median([10, 20, 100])),
+    }
+
+    assert aliased['counts']['accepted_papers'] == distinct['counts']['accepted_papers'] == 3
+    assert aliased['targets'] == distinct['targets']
+    assert aliased['comparable_scale_counts'] == distinct['comparable_scale_counts'] == {
+        'datasets': 3, 'baselines': 3, 'seeds': 3, 'independent_units': 3,
+    }
+    assert {key: aliased['targets'][key] for key in expected} == expected
+    assert expected != inflated
+    assert _alias_reports(aliased) == [(['alias-c1', 'alias-c2'], 'paper-c')]
+
+
+@pytest.mark.parametrize('malformed', ['https://example.org:abc/x', 'https://example.org:99999/x', 'https://[bad/x'])
+def test_malformed_stored_url_does_not_break_the_corpus_audit(tmp_path, malformed):
+    sources, _runs, manifest = readiness_inputs(tmp_path)
+    sources[0]['data']['proceedings_url'] = malformed
+
+    audit = assess_submission(tmp_path, sources=sources, manifest=manifest)
+
+    assert audit['counts']['accepted_papers'] == 15
+    assert _alias_reports(audit) == []
+
+
+def test_repeated_source_id_stays_unverified_rather_than_an_alias(tmp_path):
+    sources, _runs, manifest = readiness_inputs(tmp_path)
+    manifest['comparable_papers'].append(dict(manifest['comparable_papers'][0]))
+
+    audit = assess_submission(tmp_path, sources=sources, manifest=manifest)
+
+    assert audit['counts']['accepted_papers'] == 15
+    assert _alias_reports(audit) == []
+    assert any(gap['code'] == 'unverified_peer' and 'fixture-peer-0' in gap['finding'] for gap in audit['gaps'])
