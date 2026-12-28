@@ -272,7 +272,12 @@ def duplicate_project(ident:str):
             relative=path.relative_to(source).as_posix()
             target=safe_path(destination,remap(relative))
             if path.is_dir(): target.mkdir(parents=True,exist_ok=True)
-            elif path.is_file(): target.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(path,target)
+            elif path.is_file():
+                target.parent.mkdir(parents=True,exist_ok=True)
+                from research.publication.copy import remap_publication_artifact
+                remapped=remap_publication_artifact(relative,path.read_bytes(),new.config,remap)
+                if remapped is None: shutil.copy2(path,target)
+                else: target.write_bytes(remapped)
         save_graph(s,new,graph,historical=True)
         for key,rows in resources.items():
             model=RESOURCE_MODELS[key]
