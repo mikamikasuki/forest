@@ -461,7 +461,7 @@ def test_split_rebinds_file_consumers_to_final_step(actual_worker, explicit_edge
 
 
 @pytest.mark.parametrize("explicit_edge", [False, True])
-@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("mapped", [False, True, "confirm_later"])
 def test_reparent_handles_file_only_parent(actual_worker, explicit_edge, mapped):
     h = actual_worker
     project = h.request("POST", "/api/projects", json={
@@ -505,6 +505,8 @@ def test_reparent_handles_file_only_parent(actual_worker, explicit_edge, mapped)
     assert (run(consumer) / "checked.txt").read_text() == "7"
 
     params = {"parent_id": new["id"]}
+    if mapped == "confirm_later":
+        command("reparent_subtree", params, [consumer["id"]])
     if mapped:
         params["input_map"] = {old["id"]: new["id"]}
     result = command("reparent_subtree", params, [consumer["id"]])
