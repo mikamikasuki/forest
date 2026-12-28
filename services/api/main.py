@@ -603,6 +603,14 @@ def cleanup(body:dict=Body(...)):
                         TaskRun.project_id == project_id, TaskRun.status.in_(ACTIVE)))
                     for run_id in dependencies
                 }
+                from services.research_evolution.models import (
+                    GoalContractVersion, EvaluationProtocolVersion)
+                for evidence_run_ids in s.scalars(select(GoalContractVersion.evidence_run_ids)
+                        .where(GoalContractVersion.project_id == project_id)):
+                    pinned_run_ids.update(evidence_run_ids or [])
+                for feedback_run_ids in s.scalars(select(EvaluationProtocolVersion.feedback_run_ids)
+                        .where(EvaluationProtocolVersion.project_id == project_id)):
+                    pinned_run_ids.update(feedback_run_ids or [])
                 removed_paths = {}
                 for run in s.scalars(select(TaskRun).where(TaskRun.project_id==project_id,
                         TaskRun.finished_at<cutoff,TaskRun.status.in_(TERMINAL)).with_for_update()):
