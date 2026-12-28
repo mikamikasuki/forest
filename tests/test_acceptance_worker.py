@@ -120,3 +120,77 @@ Path('metrics.json').write_text(json.dumps({'score':sum(i*i for i in range(500))
     denied = h.request('GET', f"/api/runs/{consumed['id']}/acceptance")
     assert not denied['ready'] and denied['failures'], denied
     assert_admission_blocks_worker(h, h.launch(consumer))
+
+
+def test_raw_data_admission_uses_only_accepted_artifact_verifier(intervention_harness):
+    h = intervention_harness
+    h.start_api(); h.start_worker()
+    project = h.request('POST', '/api/projects', json={'name': 'Source-bound raw evidence',
+        'mode': 'manual', 'goal': 'Protect exact raw-data verification scope',
+        'budget': {'max_runs': 20, 'seconds': 180, 'allow_paid': False}})
+    script = r"""import json
+from pathlib import Path
+Path('data.csv').write_text('id,split,value\na,train,1\nb,test,2\n')
+Path('other.csv').write_text('id,value\na,8\nb,9\n')
+Path('units.json').write_text(json.dumps({'units':{'value':'kg'}}))
+Path('metrics.json').write_text(json.dumps({'score':3}))
+"""
+    producer = add_node(h, project, type='experiment', title='Actual two data artifacts',
+        config={'kind': 'experiment', 'command': [sys.executable, '-c', script]})
+    source = h.terminal(h.launch(producer))
+    assert source['status'] == 'completed'
+    raw = add_node(h, project, type='verification', title='Check the raw data artifact',
+        config={'kind': 'verification', 'verification': {'producer_node_id': producer['id'], 'checks': [{
+            'id': 'raw', 'kind': 'data_contract', 'source': 'data.csv', 'units_file': 'units.json',
+            'identity_columns': ['id'],
+            'columns': {'id': {'type': 'string', 'nullable': False},
+                        'split': {'type': 'string', 'nullable': False},
+                        'value': {'type': 'integer', 'nullable': False, 'unit': 'kg'}},
+            'split': {'column': 'split', 'identity_columns': ['id'],
+                      'expected_counts': {'train': 1, 'test': 1}},
+        }]}})
+    other = add_node(h, project, type='verification', title='Check an unrelated artifact',
+        config={'kind': 'verification', 'verification': {'producer_node_id': producer['id'], 'checks': [{
+            'id': 'other', 'kind': 'csv_integrity', 'source': 'other.csv',
+            'required_columns': ['id', 'value'], 'unique_by': ['id'], 'numeric_columns': ['value'],
+        }]}})
+    for verifier in (raw, other):
+        assert h.terminal(h.launch(verifier))['status'] == 'completed'
+    verdict_url = f"/api/runs/{source['id']}/verification"
+    accepted = h.request('GET', verdict_url)
+    assert accepted['verification_status'] == 'accepted'
+    assert all(v['verification_status'] == 'accepted' for v in accepted['verifications'])
+    assert 'data.csv' in accepted['check_scope_paths']
+
+    consumer = add_node(h, project, type='analysis', title='Use raw evidence',
+        config={'kind': 'command', 'command': arithmetic_command(5), 'run_ids': [source['id']],
+                'acceptance_contract': {'purpose': 'raw_data', 'artifact_paths': ['data.csv']}})
+    initial = h.launch(consumer)
+    assert h.request('GET', f"/api/runs/{initial['id']}/acceptance")['ready'] is True
+    assert h.terminal(initial)['status'] == 'completed'
+
+    # Mutating values preserves the declared schema and unit labels, so the
+    # individual data-contract check still passes. Its execution receipt is
+    # stale, however, and the unrelated verifier cannot vouch for data.csv.
+    (h.output(source) / 'workspace' / 'data.csv').write_text('id,split,value\na,train,99\nb,test,100\n')
+    current = h.request('GET', verdict_url)
+    assert current['verification_status'] == 'accepted'
+    assert current['check_scope_paths'] == ['other.csv']
+    raw_verdict = next(v for v in current['verifications'] if 'data.csv' in v['check_scope_paths'])
+    assert raw_verdict['verification_status'] == 'inconclusive'
+    assert any(c['kind'] == 'data_contract' and c['status'] == 'accepted' for c in raw_verdict['checks'])
+    pending = h.launch(consumer)
+    denied = h.request('GET', f"/api/runs/{pending['id']}/acceptance")
+    assert denied['ready'] is False, denied
+    assert any('Raw-data schema, units and sample partition checks are missing' in f and '/data.csv' in f
+               for f in denied['failures'])
+    assert_admission_blocks_worker(h, pending)
+
+    # A fresh independent verification of the actual edited artifact restores
+    # precisely that scope, without requiring a rerun of the unrelated verifier.
+    assert h.terminal(h.launch(raw))['status'] == 'completed'
+    refreshed = h.request('GET', verdict_url)
+    assert 'data.csv' in refreshed['check_scope_paths']
+    final = h.launch(consumer)
+    assert h.request('GET', f"/api/runs/{final['id']}/acceptance")['ready'] is True
+    assert h.terminal(final)['status'] == 'completed'
