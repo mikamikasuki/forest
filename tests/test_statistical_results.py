@@ -706,3 +706,114 @@ def test_row_condition_conflicting_with_declared_scope_is_rejected():
     run['method_context'] = comparison_context('v1')
     with pytest.raises(ValueError, match='comparison scope'):
         build_statistical_results([run])
+
+
+def _legacy_brier_contrast(left, right, difference, *, run_id='r', condition=None, x=None,
+                           left_seeds=None, right_seeds=None, metric='brier'):
+    rows = [{'dataset': 'D', 'method': method, 'seed': seed, metric: value,
+             'condition': condition, 'x': x}
+            for method, values, seeds in (('A', left, left_seeds), ('B', right, right_seeds))
+            for seed, value in zip(range(len(values)) if seeds is None else seeds, values)]
+    contrast = {'dataset': 'D', 'metric': metric, 'candidate': 'A', 'baseline': 'B',
+                'condition': condition, 'x': x, 'difference': difference,
+                'unique_test_objects': 4, 'paired_predictions': 8}
+    return {'id': run_id, 'metrics': {'per_seed': rows, 'comparisons': [contrast]}}
+
+
+@pytest.mark.parametrize(('left', 'right', 'difference'), [
+    ([.1, .1], [.9, .9], .8),  # Maintainer's two same-direction seeds.
+    ([.9, .9], [.1, .1], -.8),  # Reversed direction.
+    ([.1, .4], [.9, .4], .1),  # One equal seed cannot reverse a common-weight contrast.
+    ([.1, .2], [.9, .8], .1),  # Unequal but consistently negative paired differences.
+])
+def test_legacy_brier_rejects_opposite_paired_direction(left, right, difference):
+    run = _legacy_brier_contrast(left, right, difference)
+    original = deepcopy(run)
+    with pytest.raises(ValueError, match='Reported paired Brier difference contradicts'):
+        build_statistical_results([run])
+    assert run == original
+
+
+def test_legacy_brier_contradiction_is_run_local_and_scoped_to_condition_and_x():
+    run = _legacy_brier_contrast([.1, .1], [.9, .9], .8, condition='C', x=10)
+    other = _legacy_brier_contrast([.9, .9, .9], [.1, .1, .1], .8,
+                                   run_id='other', condition='C', x=10,
+                                   left_seeds=[2, 3, 4], right_seeds=[2, 3, 4])
+    other['metrics']['comparisons'] = []
+    # The global equal-seed mean now favors B, but r's own paired rows favor A.
+    with pytest.raises(ValueError, match='Reported paired Brier difference contradicts'):
+        build_statistical_results([run, other])
+
+
+def test_legacy_brier_contradiction_rejects_before_attaching_publication_evidence():
+    run = _legacy_brier_contrast([.1, .1], [.9, .9], .8)
+    contrast = run['metrics']['comparisons'][0]
+    contrast.update(ci_low=.7, ci_high=.9, confidence=.95)
+    evidence = bundle([run])
+    original = deepcopy(evidence)
+    with pytest.raises(ValueError, match='Reported paired Brier difference contradicts'):
+        attach_statistical_evidence(evidence)
+    assert evidence == original
+
+
+@pytest.mark.parametrize(('left', 'right', 'difference', 'options'), [
+    ([.1, .2], [.9, .8], -.7, {}),  # Compatible direction, not exact seed-mean equality.
+    ([.1, .8], [.9, .3], .24, {}),  # Positive object-weighted contrast; equal-seed mean negative.
+    ([.1, .1], [.9, .9], .8, {'left_seeds': [0, 1], 'right_seeds': [0, 2]}),
+    ([.1, .1], [.9, .9], .8, {'metric': 'auc'}),  # Non-additive metric: no Brier weighting contract.
+    ([.5, .5], [.5, .5], .01, {}),  # No strict observed direction; raw scope unresolved.
+    ([.1, .1], [.9, .9], 1e-13, {}),  # Numerical-zero reported difference.
+])
+def test_legacy_brier_direction_guard_preserves_nonreconstructable_controls(left, right, difference, options):
+    run = _legacy_brier_contrast(left, right, difference, **options)
+    result = build_statistical_results([run])
+    expected = difference if options.get('metric') == 'auc' else -difference
+    assert result['comparisons'][0]['improvement'] == pytest.approx(expected)
+
+
+def test_legacy_brier_does_not_use_seed_observations_from_other_run():
+    run = _legacy_brier_contrast([.1, .1], [.9, .9], .8)
+    other = {'id': 'other', 'metrics': {'per_seed': run['metrics'].pop('per_seed')}}
+    run['metrics']['summary'] = [
+        {'dataset': 'D', 'method': method, 'brier': value, 'seeds': 2}
+        for method, value in [('A', .1), ('B', .9)]]
+    run['method_context'] = {'statistics': {'duplicate_policy': 'merge_identical'}}
+    comparison = build_statistical_results([run, other])['comparisons'][0]
+    assert comparison['improvement'] == -.8
+
+
+def test_legacy_brier_unequal_seed_weights_from_actual_prediction_producer():
+    import pandas as pd
+    from research.analysis.statistics import paired_comparison, scores
+
+    rows = []
+    seed_scores = [(0, 1, .1, .9), (1, 4, .8, .3)]
+    for seed, n, a, b in seed_scores:
+        for sample_id in range(n):
+            for method, value in [('A', a), ('B', b)]:
+                rows.append({'seed': seed, 'sample_id': str(sample_id), 'method': method,
+                             'y_true': 0, 'probability': math.sqrt(value)})
+    frame = pd.DataFrame(rows)
+    contrast = paired_comparison(frame, 'A', 'B', samples=100)
+    contrast['dataset'] = 'D'
+    per_seed = [{'dataset': 'D', 'seed': int(seed), 'method': method,
+                 **scores(group.y_true, group.probability)}
+                for (seed, method), group in frame.groupby(['seed', 'method'])]
+    run = {'id': 'r', 'metrics': {'per_seed': per_seed, 'comparisons': [contrast]}}
+    result = build_statistical_results([run])
+    method_scores = {row['method']: row['estimate'] for row in result['records'] if row['metric'] == 'brier'}
+    assert method_scores['A'] < method_scores['B']  # Equal seed mean favors A.
+    assert contrast['difference'] == pytest.approx(.24)  # Prediction count weights favor B.
+    assert result['comparisons'][0]['improvement'] == pytest.approx(-.24)
+
+
+def test_legacy_brier_direction_guard_keeps_other_conditions_and_x_separate():
+    run = _legacy_brier_contrast([.1, .1], [.9, .9], -.8, condition='C', x=10)
+    for condition, x in [('other', 10), ('C', 20)]:
+        unrelated = _legacy_brier_contrast([.9, .9], [.1, .1], .8, condition=condition, x=x)
+        run['metrics']['per_seed'].extend(unrelated['metrics']['per_seed'])
+    result = build_statistical_results([run])
+    assert len(result['records']) == 6
+    assert result['comparisons'][0]['improvement'] == .8
+    assert result['comparisons'][0]['condition'] == 'C'
+    assert result['comparisons'][0]['x'] == 10
