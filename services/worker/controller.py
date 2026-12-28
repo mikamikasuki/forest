@@ -55,6 +55,33 @@ def current_path_run(session, run):
     return bool(node and not node.archived and node.revision==run.node_revision and
                 node.extra.get('latest_run_id',run.id)==run.id)
 
+
+def _completed_work_nodes(session, project_id, nodes):
+    """Compare the selected scientific definitions, not administrative version IDs.
+
+    Enqueue binds the protocol definition to the run's method identity. The
+    controller's earlier completed-work check needs the same definition, without
+    mutating the saved node, resolving feedback or changing admission controls.
+    """
+    from services.research_evolution.models import EvaluationProtocolVersion
+    version_ids = {version for node in nodes.values()
+                   if isinstance(version := node['config'].get('evaluation_protocol_version_id'), str)}
+    if not version_ids:
+        return nodes
+    definitions = {row.id: row.definition for row in session.scalars(
+        select(EvaluationProtocolVersion).where(EvaluationProtocolVersion.project_id == project_id,
+                                                EvaluationProtocolVersion.id.in_(version_ids)))}
+    result = {}
+    for ident, node in nodes.items():
+        config = node['config']
+        version = config.get('evaluation_protocol_version_id')
+        declaration = config.get('comparison_signature') or {}
+        if isinstance(version, str) and version in definitions and isinstance(declaration, dict):
+            signature = {**declaration, 'evaluation_protocol': {'definition': definitions[version]}}
+            node = {**node, 'config': {**config, 'comparison_signature': signature}}
+        result[ident] = node
+    return result
+
 def ready_work(session, project_id, graph, control, active_node_ids=()):
     nodes=list(session.scalars(select(Node).where(Node.project_id==project_id,Node.archived==False)))
     branches={b.id for b in session.scalars(select(Branch).where(Branch.project_id==project_id))
@@ -69,6 +96,7 @@ def ready_work(session, project_id, graph, control, active_node_ids=()):
     prior_runs=list(session.scalars(select(TaskRun).where(TaskRun.project_id==project_id)))
     graph_nodes={node.id:asdict(node) for node in nodes}
     history=[asdict(run) for run in prior_runs]
+    completed_work_nodes = _completed_work_nodes(session, project_id, graph_nodes)
     records=[{'id':record.id,'status':record.status,'node_id':record.data.get('node_id')}
              for model in (Hypothesis,ResearchClaim)
              for record in session.scalars(select(model).where(model.project_id==project_id))]
@@ -82,7 +110,7 @@ def ready_work(session, project_id, graph, control, active_node_ids=()):
         elif run.config.get('research_task_identity') or run.config.get('instructions') is not None:
             failed_signatures.append(_run_task_signature(asdict(run)))
     ready=[n for n in selected if n.id not in completed and n.id not in active_node_ids and
-           not unchanged_completed_work(asdict(n),graph_nodes,graph.get('edges',[]),completed,history) and
+           not unchanged_completed_work(completed_work_nodes[n.id],completed_work_nodes,graph.get('edges',[]),completed,history) and
            task_signature(asdict(n)) not in failed_signatures and
            (n.id not in refuted or n.config.get('research_activity') in ('negative_result_analysis','hypothesis_revision')) and
            (n.execution_status in ('idle','not_started','needs_update','completed') or n.deliverable_status=='needs_update') and

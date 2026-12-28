@@ -4171,6 +4171,91 @@ def case_resource_revisions_survive_project_roundtrips(client, app):
     legacy = ok(client.post("/api/projects/import", files={"file": ("legacy.zip", output.getvalue(), "application/zip")}))
     check(legacy, 0)
 
+
+def case_controller_distinguishes_evaluation_protocol_definitions(client, app):
+    import time
+    from copy import deepcopy
+    from services.api.db import Session, Project
+    from services.api.common import graph_from_db
+    from services.worker.controller import ready_work
+
+    project = ok(client.post('/api/projects', json={
+        'name': 'Protocol-specific ready work', 'goal': 'Compare measured results',
+        'mode': 'manual', 'budget': {'seconds': 90, 'allow_paid': False}}))
+    path = f"/api/projects/{project['id']}/evaluation-protocols"
+    def protocol(definition, **fields):
+        return ok(client.post(path, json={'definition': definition,
+            'classification': 'exploratory', **fields}))
+    d1 = {'dataset': 'D1', 'split': 'test'}
+    p1 = protocol(d1)
+    equal = protocol({'split': 'test', 'dataset': 'D1'})
+    renamed_revision = protocol(d1, protocol_id=p1['protocol_id'],
+                                expected_protocol_revision=1, name='Renamed')
+    distinct = protocol({'dataset': 'D2', 'split': 'test'})
+    split = protocol({'dataset': 'D1', 'split': 'validation'})
+    evaluation = protocol({**d1, 'metric': 'mae'})
+    version = protocol({**d1, 'dataset_version': 2})
+    assert len({p['id'] for p in (p1, equal, renamed_revision, distinct, split, evaluation, version)}) == 7
+    command = [sys.executable, '-c', 'print(1)']
+    def node(version, argv=command, metric='score'):
+        return add_node(client, project, instructions='Measure the declared evaluation',
+            config={'kind': 'command', 'command': argv,
+                    'comparison_signature': {'metric': metric},
+                    'evaluation_protocol_version_id': version['id']})
+    original = node(p1)
+    predeclared = node(equal)
+    queued = ok(client.post(f"/api/nodes/{original['id']}/run", json={'scope': 'single'}))
+    with (Path(os.environ['FOREST_DATA_DIR']) / 'worker-test.log').open('w+') as worker_log:
+        worker = subprocess.Popen([sys.executable, '-m', 'services.worker.main'], cwd=ROOT,
+                                  stdout=worker_log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                completed = ok(client.get(f"/api/runs/{queued['id']}"))
+                if completed['status'] in ('completed', 'failed', 'interrupted', 'cancelled'):
+                    break
+                time.sleep(.1)
+            assert completed['status'] == 'completed', completed
+        finally:
+            worker.terminate()
+            worker.wait(timeout=10)
+    saved = deepcopy(completed)
+    assert completed['config']['evaluation_context']['protocol_version_id'] == p1['id']
+    assert completed['config']['research_task_identity']['config']['comparison_signature']['evaluation_protocol'] == {'definition': d1}
+    same_id = node(p1)
+    same_definition = node(equal)
+    same_revision_definition = node(renamed_revision)
+    different_dataset = node(distinct)
+    different_split = node(split)
+    different_evaluation = node(evaluation)
+    different_version = node(version)
+    changed_command = node(distinct, [sys.executable, '-c', 'print(2)'])
+    changed_signature = node(p1, metric='other-score')
+    before = {n['id']: deepcopy(n['config']) for n in graph(client, project)['nodes']}
+
+    def ready_ids():
+        with Session() as session:
+            db_project = session.get(Project, project['id'])
+            _, complete, ready = ready_work(session, db_project.id, graph_from_db(session, db_project), {})
+            return complete, {row.id for row in ready}
+    complete, ready = ready_ids()
+    assert original['id'] in complete
+    expected = {predeclared['id'], different_dataset['id'], different_split['id'],
+                different_evaluation['id'], different_version['id'], changed_command['id'],
+                changed_signature['id']}
+    assert ready == expected, {'missing': sorted(expected-ready), 'extra': sorted(ready-expected)}
+    assert not {same_id['id'], same_definition['id'], same_revision_definition['id']} & ready
+    assert {n['id']: n['config'] for n in graph(client, project)['nodes']} == before
+    # A later edit does not rewrite the prior runtime's scientific definition.
+    edited = ok(client.patch(f"/api/nodes/{original['id']}", json={'config': {
+        **original['config'], 'evaluation_protocol_version_id': distinct['id']}}))
+    complete, ready = ready_ids()
+    assert original['id'] not in complete
+    assert different_dataset['id'] in ready
+    historical = ok(client.get(f"/api/runs/{completed['id']}"))
+    assert historical['config'] == saved['config'] and historical['metrics'] == saved['metrics']
+    assert edited['revision'] != completed['node_revision']
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 
