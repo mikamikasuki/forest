@@ -62,6 +62,34 @@ def test_raw_data_contract_checks_actual_schema_units_missing_identities_and_spl
         assert check_contract(contract(check), producer, verifier)['verification_status'] == 'rejected'
 
 
+@pytest.mark.parametrize('identity_columns', [['id'], ['measurement']], ids=['row-identity', 'split-identity-only'])
+@pytest.mark.parametrize('source', ['data.csv', 'data.json'])
+def test_raw_data_contract_rejects_whitespace_only_sample_identities(workspaces, source, identity_columns):
+    producer, verifier = workspaces
+    def write_samples(*samples):
+        rows = [{'id': sample, 'measurement': index, 'split': split, 'note': ' '}
+                for index, (sample, split) in enumerate(samples)]
+        if source.endswith('.json'): write_json(producer/source, rows)
+        else: (producer/source).write_text('id,measurement,split,note\n' + ''.join(
+            ','.join(map(str, row.values()))+'\n' for row in rows))
+    write_json(producer/'units.json', {'units': {'measurement': 'dimensionless'}})
+    check = {'id': 'raw-data', 'kind': 'data_contract', 'source': source, 'units_file': 'units.json',
+        'identity_columns': identity_columns, 'columns': {
+            'id': {'type': 'string', 'nullable': False}, 'split': {'type': 'string', 'nullable': False},
+            'measurement': {'type': 'integer', 'nullable': False, 'unit': 'dimensionless'},
+            'note': {'type': 'string', 'nullable': False}},
+        'split': {'column': 'split', 'identity_columns': ['id'], 'expected_counts': {'train': 1, 'test': 1}}}
+    write_samples((' ', 'train'), ('  ', 'test'))
+    rejected = check_contract(contract(check), producer, verifier)
+    assert rejected['verification_status'] == 'rejected', rejected
+    assert [issue for issue in rejected['checks'][0]['issues'] if issue['check'] == 'missing_value'] == [
+        {'check': 'missing_value', 'row': 0, 'column': 'id'}, {'check': 'missing_value', 'row': 1, 'column': 'id'}]
+    # Padding around a real identity stays part of it, and other text columns may be blank.
+    write_samples(('s1', 'train'), (' s1', 'test'))
+    accepted = check_contract(contract(check), producer, verifier)
+    assert accepted['verification_status'] == 'accepted', accepted
+
+
 def test_json_raw_schema_preserves_large_integer_identities_and_nullable_values(workspaces):
     producer, verifier = workspaces
     write_json(producer/'data.json', [
