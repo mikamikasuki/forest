@@ -4089,6 +4089,55 @@ def case_library_pdf_patch_invalidates_passages(client, app):
     assert ok(client.get(library))["data"]["reading_scope"] == "fulltext"
 
 
+
+def case_resource_revisions_survive_project_roundtrips(client, app):
+    project = create(client)
+    idea = ok(client.post("/api/ideas", json={"project_id": project["id"], "title": "Revision fixture", "data": {"claim": "Original"}}))
+    idea = ok(client.patch(f"/api/ideas/{idea['id']}", json={"expected_revision": 0, "data": {"claim": "Updated claim"}}))
+    assert idea["revision"] == 1
+    nodes = [add_node(client, project, inputs=[{"kind": "idea", "id": idea["id"], "project_id": project["id"], "revision": revision}]) for revision in (1, 0)]
+
+    def check(copy, expected_revision):
+        restored = ok(client.get("/api/ideas", params={"project_id": copy["id"]}))[0]
+        assert restored["project_id"] == copy["id"]
+        assert restored["revision"] == expected_revision
+        assert restored["data"]["claim"] == "Updated claim"
+        if copy["id"] != project["id"]:
+            assert restored["id"] != idea["id"]
+        for node in graph(client, copy)["nodes"]:
+            ref = node["inputs"][0]
+            assert ref["id"] == restored["id"] and ref["project_id"] == copy["id"]
+            if copy["id"] != project["id"]:
+                assert node["id"] not in {n["id"] for n in nodes}
+            packet = ok(client.get(f"/api/nodes/{node['id']}/context"))
+            material = next(m for m in packet["materials"] if m["kind"] == "idea_reference")
+            assert material["available"]
+            assert material["stale"] == (ref["revision"] != expected_revision)
+
+    check(project, 1)
+    copied = ok(client.post(f"/api/projects/{project['id']}/duplicate"))
+    check(copied, 1)
+    archive = client.post(f"/api/projects/{project['id']}/export", json={})
+    assert archive.status_code == 200
+    imported = ok(client.post("/api/projects/import", files={"file": ("project.zip", archive.content, "application/zip")}))
+    check(imported, 1)
+    check(project, 1)
+    # Older archives have no revision: retain the existing zero default without
+    # changing the historical revision pins stored in their node inputs.
+    output = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as source, zipfile.ZipFile(output, "w") as target:
+        for name in source.namelist():
+            content = source.read(name)
+            if name == "forest-project.json":
+                manifest = json.loads(content)
+                for rows in manifest.get("resources", {}).values():
+                    for row in rows:
+                        row.pop("revision", None)
+                content = json.dumps(manifest).encode()
+            target.writestr(name, content)
+    legacy = ok(client.post("/api/projects/import", files={"file": ("legacy.zip", output.getvalue(), "application/zip")}))
+    check(legacy, 0)
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 
