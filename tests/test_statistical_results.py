@@ -817,3 +817,90 @@ def test_legacy_brier_direction_guard_keeps_other_conditions_and_x_separate():
     assert result['comparisons'][0]['improvement'] == .8
     assert result['comparisons'][0]['condition'] == 'C'
     assert result['comparisons'][0]['x'] == 10
+
+
+@pytest.mark.parametrize('direction', ['higher', 'lower'])
+@pytest.mark.parametrize('sampling_unit', ['seed', 'unit_id'])
+def test_computed_paired_contrast_matches_own_recomputed_records(direction, sampling_unit):
+    rows = observations([1, 2, 3], method='A') + observations([10, 12, 14], method='B')
+    if sampling_unit == 'unit_id':
+        for row in rows:
+            row['unit_id'] = f'object-{row["seed"]}'
+    raw = explicit(rows, uncertainty={'type': 't_ci', 'unit': sampling_unit, 'independent': True},
+                   comparisons=[{'candidate': 'B', 'baseline': 'A', 'test': 'paired_t'}])
+    raw['metrics']['statistics']['metrics']['score']['direction'] = direction
+    analysis = publication_analysis([raw])
+    comparison = analysis['metrics']['statistical_results']['comparisons'][0]
+    expected = 10 if direction == 'higher' else -10
+    assert build_statistical_results([analysis])['comparisons'][0]['improvement'] == expected
+    comparison.update(improvement=-expected,
+                      ci_low=-comparison['ci_high'], ci_high=-comparison['ci_low'])
+    with pytest.raises(ValueError, match='Computed paired improvement contradicts'):
+        build_statistical_results([analysis])
+
+
+@pytest.mark.parametrize('other_support', ['scope', 'aggregation', 'sources', 'origin'])
+def test_computed_different_comparison_support_is_not_inferred(other_support):
+    raw = explicit(observations([1, 2, 3], method='A') + observations([10, 12, 14], method='B'),
+                   comparisons=[{'candidate': 'B', 'baseline': 'A'}])
+    analysis = publication_analysis([raw])
+    computed = analysis['metrics']['statistical_results']
+    comparison = computed['comparisons'][0]
+    comparison['improvement'] = -2
+    if other_support == 'scope':
+        comparison['uncertainty']['scope'] = 'A distinct matched subset'
+    elif other_support == 'aggregation':
+        comparison['uncertainty']['aggregation'] = 'Prediction-weighted unit means'
+    elif other_support == 'sources':
+        # Same counts, but different raw observations; not the same support.
+        comparison['source_locations'] = [dict(location, run_id='other') for location in comparison['source_locations']]
+    elif other_support == 'origin':
+        comparison['origin'] = 'reported_comparison'
+    assert build_statistical_results([analysis])['comparisons'][0]['improvement'] == -2
+
+
+def test_computed_contrast_cancellation_is_not_a_contradiction():
+    # Separately accumulated means can lose a small paired difference.
+    raw = explicit(observations([1e16, 1e16, -1e16], method='A')
+                   + observations([1e16, 1e16 + 2, -1e16], method='B'),
+                   comparisons=[{'candidate': 'B', 'baseline': 'A'}])
+    analysis = publication_analysis([raw])
+    computed = analysis['metrics']['statistical_results']
+    contrast = computed['comparisons'][0]['improvement']
+    difference = computed['records'][1]['estimate'] - computed['records'][0]['estimate']
+    assert contrast != difference
+    assert build_statistical_results([analysis])['comparisons'][0]['improvement'] == contrast
+
+
+def test_computed_paired_contrast_with_equal_counts_but_distinct_support():
+    # Both aggregates are real outputs with exactly three pairs and the same
+    # default inferential scope, but derived from distinct supplied observations.
+    def raw(left, right, run_id):
+        return explicit(observations(left, method='A') + observations(right, method='B'),
+                        run_id=run_id, comparisons=[{'candidate': 'B', 'baseline': 'A'}])
+
+    analysis = publication_analysis([raw([1, 2, 3], [10, 12, 14], 'full')])
+    subset = publication_analysis([raw([8, 7, 6], [1, 2, 3], 'matched-subset')])
+    analysis['metrics']['statistical_results']['comparisons'] = subset['metrics']['statistical_results']['comparisons']
+    result = build_statistical_results([analysis])
+    assert result['records'][0]['estimate'] == 2
+    assert result['records'][1]['estimate'] == 12
+    assert result['comparisons'][0]['improvement'] == -5
+
+
+def test_computed_paired_contrast_matches_records_with_distinct_repeated_counts():
+    # Unit means are still equal weighted when repeat counts differ by method.
+    rows = observations([1, 2, 3], method='A', unit_id='x')
+    rows += observations([10, 12, 14], method='B', unit_id='x')
+    rows.append(dict(rows[0], unit_id='y', value=5))
+    raw = explicit(rows, uncertainty={'unit': 'seed'},
+                   comparisons=[{'candidate': 'B', 'baseline': 'A'}])
+    analysis = publication_analysis([raw])
+    computed = analysis['metrics']['statistical_results']
+    assert computed['records'][0]['n_observations'] == 4
+    assert computed['records'][1]['n_observations'] == 3
+    result = build_statistical_results([analysis])
+    assert result['comparisons'][0]['improvement'] == pytest.approx(28/3)
+    computed['comparisons'][0]['improvement'] = 10
+    with pytest.raises(ValueError, match='Computed paired improvement contradicts'):
+        build_statistical_results([analysis])

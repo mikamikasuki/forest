@@ -114,6 +114,73 @@ def _locations(values):
         (str(value['run_id']), value['pointer']) for value in values))]
 
 
+def _computed_observation_sources(row):
+    """Recognize an asserted original observation-support set, not rebound references."""
+    locations = row.get('source_locations')
+    if not isinstance(locations, list) or not locations:
+        return None
+    sources = set()
+    for location in locations:
+        if (not isinstance(location, dict)
+                or not isinstance(location.get('run_id'), str)
+                or not isinstance(location.get('pointer'), str)
+                or not location['run_id'] or not location['pointer']):
+            return None
+        sources.add((location['run_id'], location['pointer']))
+    return sources
+
+
+def _check_computed_paired_improvements(computed):
+    # Only compare one artifact's original recomputed records and contrast.
+    # Equal counts alone cannot establish common support: different subsets or
+    # weighting may legitimately produce different contrasts.
+    records = defaultdict(list)
+    for record in computed['records']:
+        if record.get('origin') == 'recomputed_observations':
+            records[_key(record)].append(record)
+    aggregation = 'Equal-weight unit means; repeated measurements averaged within unit'
+    for contrast in computed.get('comparisons', []):
+        if contrast.get('origin') != 'recomputed_paired_units':
+            continue
+        candidate = records[_key({**contrast, 'method': contrast['candidate']})]
+        baseline = records[_key({**contrast, 'method': contrast['baseline']})]
+        if len(candidate) != 1 or len(baseline) != 1:
+            continue
+        left, right = candidate[0], baseline[0]
+        rows = (left, right, contrast)
+        uncertainty = [row['uncertainty'] for row in rows]
+        if (any(item.get('aggregation') != aggregation for item in uncertainty)
+                or not uncertainty[0]['scope']
+                or len({item['scope'] for item in uncertainty}) != 1
+                or uncertainty[0]['unit'] not in ('seed', 'unit_id')
+                or len({item['unit'] for item in uncertainty}) != 1
+                or any(row.get('sampling_unit') != uncertainty[0]['unit'] for row in rows)):
+            continue
+        a, b, paired = map(_computed_observation_sources, rows)
+        if not a or not b or a & b or paired != a | b:
+            continue
+        n = contrast.get('n_pairs')
+        if (n is None or any(row.get('n_units') != n for row in rows)
+                or n > min(len(a), len(b))
+                or contrast.get('n_seeds') is None
+                or any(row.get('n_seeds') != contrast['n_seeds'] for row in rows)):
+            continue
+        # _paired uses the same two unit-mean collections as _record_rows.
+        # The mean of differences equals the difference of means in exact
+        # arithmetic; allow roundoff at the scale of the original operands.
+        if n > 1 and any(row.get('sd') is None for row in (left, right)):
+            continue
+        expected = left['estimate'] - right['estimate']
+        if contrast['direction'] == 'lower':
+            expected = -expected
+        scale = max(abs(left['estimate']), abs(right['estimate']),
+                    left.get('sd') or 0, right.get('sd') or 0)
+        tolerance = max(1e-12, 32 * np.finfo(float).eps * n * scale)
+        if math.isfinite(expected) and not math.isclose(
+                contrast['improvement'], expected, rel_tol=1e-10, abs_tol=tolerance):
+            raise ValueError('Computed paired improvement contradicts its matching recomputed method estimates')
+
+
 def _definition(metric, definitions):
     definition = deepcopy(definitions.get(metric, {}))
     known = _KNOWN.get(metric)
@@ -426,6 +493,7 @@ def _reported_results(protocols, definitions):
         if kind != 'computed':
             continue
         computed = protocol['_computed']
+        validated = {'records': [], 'comparisons': []}
         for collection, target in (('records', records), ('comparisons', comparisons)):
             rows = computed.get(collection, [])
             if not isinstance(rows, list):
@@ -492,6 +560,7 @@ def _reported_results(protocols, definitions):
                 row['sampling_unit'] = row.get('sampling_unit', uncertainty['unit'])
                 # Preserve historical provenance without treating it as a current
                 # bundle location: this result is measured in the current run.
+                validated[collection].append(dict(row))
                 row['upstream_source_locations'] = deepcopy(row.get('source_locations', []))
                 row.pop('refs', None)
                 row['source_refs'] = []
@@ -500,6 +569,7 @@ def _reported_results(protocols, definitions):
                     for field in _VALUE_FIELDS if isinstance(supplied.get(field), (int, float)) and not isinstance(supplied[field], bool)]
                 row['origin'] = 'reported_statistical_results'
                 target.append(row)
+        _check_computed_paired_improvements(validated)
     return records, comparisons
 
 
