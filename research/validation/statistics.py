@@ -57,20 +57,23 @@ def paired_csv(path, *, unit_column, baseline_column, candidate_column,
     groups = {}
     with (Path(path).open(newline='') if input_stream is None else
           nullcontext(input_stream)) as stream:
-        rows = csv.DictReader(stream)
-        fieldnames = rows.fieldnames or []
-        if len(fieldnames) != len(set(fieldnames)):
-            raise ValueError('Duplicate CSV column names')
-        if not {unit_column, baseline_column, candidate_column} <= set(fieldnames):
-            raise ValueError('Observed CSV is missing requested pairing or score columns')
-        for row in rows:
-            if None in row or any(value is None for value in row.values()):
-                raise ValueError(f'CSV row {rows.line_num} width differs from its header')
-            unit = row[unit_column]
-            if not unit.strip():
-                raise ValueError('Every observation needs a pairing identity')
-            baseline, candidate = paired_score(row[baseline_column]), paired_score(row[candidate_column])
-            groups.setdefault(unit, []).append((baseline, candidate))
+        try:
+            rows = csv.DictReader(stream, strict=True)
+            fieldnames = rows.fieldnames or []
+            if len(fieldnames) != len(set(fieldnames)):
+                raise ValueError('Duplicate CSV column names')
+            if not {unit_column, baseline_column, candidate_column} <= set(fieldnames):
+                raise ValueError('Observed CSV is missing requested pairing or score columns')
+            for row in rows:
+                if None in row or any(value is None for value in row.values()):
+                    raise ValueError(f'CSV row {rows.line_num} width differs from its header')
+                unit = row[unit_column]
+                if not unit.strip():
+                    raise ValueError('Every observation needs a pairing identity')
+                baseline, candidate = paired_score(row[baseline_column]), paired_score(row[candidate_column])
+                groups.setdefault(unit, []).append((baseline, candidate))
+        except csv.Error as exc:
+            raise ValueError(f'Malformed paired CSV: {exc}') from exc
     if len(groups) < 2:
         raise ValueError('Paired cluster inference requires at least two distinct units')
     scores, differences = paired_unit_statistics(groups, direction)
