@@ -10,6 +10,7 @@ import re
 import shutil
 
 from research.literature.sources import bibtex
+from research.validation.metrics import load_metrics_json
 from research.validation.protocol import validate_claims
 from research.paper.writing import review_defensive_writing
 
@@ -32,20 +33,6 @@ def _numbers(value, pointer=''):
         if not finite:
             raise ValueError(f'Nonfinite metric at {pointer}; repair or explicitly explain the missing measurement')
         yield pointer, value
-
-
-def _unique_keys(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ValueError(f'Duplicate JSON key {key!r} makes the metrics file ambiguous')
-        value[key] = item
-    return value
-
-
-def load_metrics_json(path):
-    """Parse a metrics file, refusing repeated keys instead of keeping the last value."""
-    return json.loads(Path(path).read_text(), object_pairs_hook=_unique_keys)
 
 
 def resolve_run_metrics_file(directory, configured='metrics.json'):

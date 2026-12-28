@@ -637,6 +637,42 @@ def test_forked_run_receives_reference_policy_data(actual_worker, policy, overri
     assert score(h.run(run)) == 1
 
 
+@pytest.mark.parametrize('kind', ['command', 'experiment'])
+@pytest.mark.parametrize('artifact,payload,invalid', [
+    ('metrics.json', '{"score":1,"score":99}', True),
+    ('metrics.json', '{"score":1,"sc\\u006fre":1}', True),
+    ('measurements.json', '{"score":42,"nested":[{"a":1,"a":2}]}', True),
+    ('measurements.json', '{"score":42,"nested":[{"a":1},{"a":2}]}', False),
+])
+def test_command_metrics_reject_duplicate_keys_before_current_result_promotion(
+        actual_worker, kind, artifact, payload, invalid):
+    h = actual_worker
+    _, node = h.project_node(seconds=.1)
+    script = f"from pathlib import Path; Path({artifact!r}).write_text({payload!r})"
+    h.request('PATCH', f"/api/nodes/{node['id']}", json={
+        'config': {'kind': kind, 'command': [sys.executable, '-c', script],
+                   'metrics_file': artifact}})
+    current = h.request('GET', f"/api/nodes/{node['id']}")
+    run = h.launch(current)
+    completed = h.terminal(run)
+    actual_file = h.output(run) / 'workspace' / artifact
+    receipt = json.loads((h.output(run) / 'execution.json').read_text())
+    assert receipt['status'] == 'completed' and receipt['exit_code'] == 0
+    assert actual_file.read_text() == payload
+    after = h.request('GET', f"/api/nodes/{node['id']}")
+    assert after['latest_run_id'] == run['id']
+    if invalid:
+        assert completed['status'] == 'failed', completed
+        assert 'Duplicate JSON key' in completed['error']
+        assert 'score' not in (completed.get('metrics') or {})
+        assert after['results_current'] is False
+    else:
+        assert completed['status'] == 'completed', completed
+        assert completed['metrics']['score'] == 42
+        assert completed['metrics']['nested'] == [{'a': 1}, {'a': 2}]
+        assert after['results_current'] is True
+
+
 def test_paper_picker_and_api_require_numeric_metrics_from_real_runs(actual_worker):
     h = actual_worker
     project = h.request("POST", "/api/projects", json={

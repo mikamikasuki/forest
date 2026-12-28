@@ -17,6 +17,8 @@ import tempfile
 import time
 import uuid
 
+from research.validation.metrics import load_metrics_json
+
 TERMINAL = {'completed', 'failed', 'cancelled', 'lost'}
 
 
@@ -474,7 +476,7 @@ def execute_container(config, workspace, output, env=None, require_metrics=False
     metrics_path = _relative(workspace, config.get('metrics_file', 'metrics.json'))
     if require_metrics and not metrics_path.is_file():
         raise ValueError('Experiment container completed without its required metrics file')
-    metrics = json.loads(metrics_path.read_text()) if metrics_path.is_file() else {}
+    metrics = load_metrics_json(metrics_path) if metrics_path.is_file() else {}
     if not isinstance(metrics, dict):
         raise ValueError('Metrics file must contain a JSON object')
     if require_metrics:

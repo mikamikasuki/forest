@@ -5,6 +5,8 @@ import shlex
 import subprocess
 import uuid
 
+from research.validation.metrics import load_metrics_json
+
 SUPERVISOR = r'''
 import json,os,pathlib,signal,subprocess,sys,time,fcntl
 spec=json.loads(sys.argv[1]); folder=pathlib.Path(spec['folder']); folder.mkdir(parents=True,exist_ok=True)
@@ -306,7 +308,7 @@ def execute_remote(config, workspace, output, env=None, require_metrics=False):
             if status['status']=='completed': raise
     if status['status'] != 'completed': raise RuntimeError('Remote task '+status['status']+': '+str(status.get('error',status.get('exit_code'))))
     metrics_path = workspace / config.get('metrics_file', 'metrics.json')
-    metrics = json.loads(metrics_path.read_text()) if metrics_path.is_file() else {}
+    metrics = load_metrics_json(metrics_path) if metrics_path.is_file() else {}
     return {**metrics, 'command_exit_code': status.get('exit_code'), 'remote_execution': status}
 
 
