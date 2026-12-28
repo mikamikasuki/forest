@@ -481,6 +481,10 @@ def execute(run_id):
             raise ValueError('Repository sources are supported for agent, command, experiment, and repository_clone tasks')
         config={**config,'repository':normalize_repository(config.get('repository'))}
         repository_source=prepare_repository(config['repository'],workspace,output)
+        if repository_source is not None:
+            with Session.begin() as s:
+                live=get(s,TaskRun,run_id)
+                live.resource={**(live.resource or {}),'repository_source':repository_source}
     # Entry points run inside this interpreter. Scrub inherited host Git auth
     # references here too, after the host-only repository preparation phase.
     from research.execution.repository import task_environment
