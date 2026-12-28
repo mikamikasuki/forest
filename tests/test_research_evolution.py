@@ -362,3 +362,22 @@ with TestClient(app) as client:
         'FOREST_DATABASE_URL':'sqlite:///'+str(tmp_path/'planning.db'),'FOREST_DATA_DIR':str(tmp_path/'data'),
         'FOREST_MODEL':'','PYTHONPATH':str(root)},capture_output=True,text=True,timeout=45)
     assert result.returncode==0,result.stdout+result.stderr
+
+
+def test_remap_identifiers_remaps_goal_scope_keys_only():
+    import types
+    if 'fcntl' not in sys.modules:
+        fcntl = types.ModuleType('fcntl')
+        fcntl.flock = lambda *args: None
+        fcntl.LOCK_EX = 1
+        sys.modules['fcntl'] = fcntl
+    from services.api.common import remap_identifiers
+    source = {
+        'goal_scope': {'goal-1': {'instructions': 'x'}, 'stale-goal': {'instructions': 'y'}},
+        'execution_context': {'history': [{'goal_scope': {'goal-1': {'instructions': 'x'}}}]},
+        'labels': {'goal-1': 'keep-authored-key'},
+    }
+    result = remap_identifiers(source, {'goal-1': 'new-goal'})
+    assert result['goal_scope'] == {'new-goal': {'instructions': 'x'}, 'stale-goal': {'instructions': 'y'}}
+    assert result['execution_context']['history'][0]['goal_scope'] == {'new-goal': {'instructions': 'x'}}
+    assert result['labels'] == {'goal-1': 'keep-authored-key'}
