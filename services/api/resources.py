@@ -546,7 +546,7 @@ def generate_manuscript(ident:str,body:dict=Body(...)):
             from research.paper.evidence import manuscript_metrics_eligibility
             try:
                 manuscript_metrics_eligibility(safe_path(project_dir(p.project_id),run.output_path,True),
-                    run.config.get('metrics_file','metrics.json'),run_id=run.id)
+                    run.config.get('metrics_file','metrics.json'),run_id=run.id,resource=run.resource)
             except (OSError,ValueError) as exc:
                 error('INVALID_EVIDENCE',str(exc),422,suggestion='Select a completed run with a readable metrics file containing finite numeric measurements.')
         return asdict(enqueue(s,p.project_id,'paper_generate',{**body,'manuscript_type':body.get('manuscript_type','full_paper')},body.get('request_id')))

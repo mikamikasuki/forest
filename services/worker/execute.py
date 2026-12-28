@@ -143,24 +143,29 @@ def relative_paths(value,root):
 
 def latest_experiment(s,pid,ids=None):
     from services.interventions.applicability import goal_applicability
+    from research.paper.evidence import require_measured_configuration
     if ids is not None:
         if not isinstance(ids,list) or not ids or any(not isinstance(rid,str) or not rid for rid in ids) or len(ids)!=len(set(ids)):
             raise ValueError('Explicit evidence run_ids must be a nonempty list of unique run IDs')
         result=[get(s,TaskRun,rid) for rid in ids]
         if any(r.project_id!=pid for r in result): raise ValueError('Cross-project run reference')
         if any(r.status!='completed' for r in result): raise ValueError('Evidence must come from completed runs')
+        for run in result: require_measured_configuration(run.id, run.resource)
         if any(not goal_applicability(s, r)['ready'] for r in result):
             raise ValueError('Review selected evidence against the current goal before using it')
         return result
     for run in s.scalars(select(TaskRun).where(TaskRun.project_id==pid,
             TaskRun.kind.in_(('experiment','agent','command')),TaskRun.status=='completed').order_by(TaskRun.created_at.desc())):
-        if goal_applicability(s, run)['ready']: return [run]
+        if goal_applicability(s, run)['ready']:
+            require_measured_configuration(run.id, run.resource)
+            return [run]
     return []
 
 
 def statistical_run_evidence(root, selected):
     """Read every explicitly selected scientific artifact with its saved design."""
-    from research.paper.evidence import collect_evidence, resolve_run_metrics_file
+    from research.paper.evidence import collect_evidence, require_measured_configuration, resolve_run_metrics_file
+    for run in selected: require_measured_configuration(run.id, run.resource)
     return collect_evidence([{'id':run.id,'status':run.status,
         'directory':str(safe_path(root,run.output_path,True)),
         'metrics_file':resolve_run_metrics_file(safe_path(root,run.output_path,True),run.config.get('metrics_file','metrics.json')),
