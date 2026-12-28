@@ -459,6 +459,65 @@ def test_computed_original_sources_are_rebound_to_actual_analysis_artifact():
             assert resolve_pointer(supplied['statistics'], metric['pointer']) == metric['value']
 
 
+def scoped_analysis(run_id, version, raw):
+    analysis = publication_analysis([raw])
+    analysis.update(id=run_id, status='COMPLETED',
+                    method_context={'comparison_signature': {'dataset_version': version}})
+    return analysis
+
+
+@pytest.mark.parametrize('values', [[10, 12], [20, 22]])
+def test_imported_records_follow_enclosing_scope_and_sources(values):
+    first = scoped_analysis('a', 'v1', explicit(observations([10, 12])))
+    second = scoped_analysis('b', 'v2', explicit(observations(values)))
+    runs = [first, second]
+    saved = deepcopy(runs)
+    result = build_statistical_results(runs)
+    assert runs == saved
+    assert len(result['records']) == len(result['groups']) == 2
+    by_version = {r['condition']['comparison_scope']['dataset_version']: r for r in result['records']}
+    for version, run, estimate in [('v1', first, 11), ('v2', second, sum(values) / 2)]:
+        row = by_version[version]
+        assert (row['estimate'], row['n_units']) == (estimate, 2)
+        assert {loc['run_id'] for loc in row['source_locations']} == {run['id']}
+        assert any(loc['pointer'] == '/statistical_results/records/0/estimate' for loc in row['source_locations'])
+
+
+def test_imported_comparisons_keep_row_condition_and_merge_only_within_scope():
+    rows = observations([10, 12], condition='fixed') + observations([1, 2], method='B', condition='fixed')
+    raw = explicit(rows, comparisons=[{'candidate': 'A', 'baseline': 'B', 'condition': 'fixed'}])
+    runs = [scoped_analysis('a', 'v1', raw), scoped_analysis('b', 'v2', raw), scoped_analysis('c', 'v1', raw)]
+    result = build_statistical_results(runs)
+    assert len(result['records']) == 4 and len(result['comparisons']) == 2
+    for row in result['records'] + result['comparisons']:
+        assert row['condition']['row_condition'] == 'fixed'
+        version = row['condition']['comparison_scope']['dataset_version']
+        assert {loc['run_id'] for loc in row['source_locations']} == {'v1': {'a', 'c'}, 'v2': {'b'}}[version]
+
+
+def test_imported_scope_is_idempotent_and_cannot_be_relabelled():
+    raw = explicit(observations([10, 12], condition='fixed'))
+    analysis = scoped_analysis('a', 'v1', raw)
+    raw['method_context'] = analysis['method_context']
+    scoped = build_statistical_results([raw])
+    analysis['metrics']['statistical_results'] = scoped
+    assert build_statistical_results([analysis])['records'][0]['condition'] == scoped['records'][0]['condition']
+    analysis['method_context']['comparison_signature']['dataset_version'] = 'v2'
+    with pytest.raises(ValueError, match='comparison scope'):
+        build_statistical_results([analysis])
+
+
+@pytest.mark.parametrize('version', ['v1', 'v2'])
+def test_inherited_missing_cell_requires_matching_import_scope(version):
+    partial = explicit(observations([10, 12]), design={'methods': ['A', 'B']})
+    complete = explicit(observations([10, 12]) + observations([1, 2], method='B'))
+    runs = [scoped_analysis('a', 'v1', partial), scoped_analysis('b', version, complete)]
+    coverage = build_statistical_results(runs)['coverage']
+    assert coverage['complete'] == (version == 'v1')
+    assert [(r['method'], r['condition']['comparison_scope']['dataset_version'])
+            for r in coverage['missing']] == ([] if version == 'v1' else [('B', 'v1')])
+
+
 def test_computed_analysis_preserves_missing_grid_status():
     raw = explicit(observations([2, 5]), design={'datasets': ['D'], 'methods': ['A', 'B'], 'seeds': [0, 1, 2]})
     analysis = publication_analysis([raw])
