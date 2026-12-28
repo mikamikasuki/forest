@@ -485,6 +485,69 @@ def test_computed_paired_contrasts_preserve_actual_ci_and_holm_adjustment():
     assert merged['comparisons'][0]['n_pairs'] == 3
 
 
+@pytest.mark.parametrize('test', ['paired_t', 'permutation'])
+def test_computed_single_pair_cannot_report_hypothesis_test(test):
+    rows = observations([2], method='candidate') + observations([1], method='baseline')
+    request = {'candidate': 'candidate', 'baseline': 'baseline'}
+    raw = explicit(rows, uncertainty={'type': 'sd', 'independent': True},
+                   comparisons=[request])
+    analysis = publication_analysis([raw])
+    comparison = analysis['metrics']['statistical_results']['comparisons'][0]
+    assert comparison['n_pairs'] == comparison['n_units'] == 1
+    comparison.update(test=test, p_value=.001, adjusted_p=.001, family='main')
+    with pytest.raises(ValueError, match='at least two independent pairs'):
+        build_statistical_results([analysis])
+
+    # The raw inference path enforces the same minimum independent sample size.
+    request.update(test=test, exchangeable_signs=True)
+    with pytest.raises(ValueError, match='at least two independent pairs'):
+        build_statistical_results([raw])
+
+
+@pytest.mark.parametrize('count_field', ['n_pairs', 'n_units'])
+@pytest.mark.parametrize('test_fields', [
+    {'test': 'paired_t'},
+    {'p_value': .001},
+    {'adjusted_p': .001},
+])
+def test_computed_single_pair_rejects_partial_test_metadata(count_field, test_fields):
+    rows = observations([2], method='candidate') + observations([1], method='baseline')
+    analysis = publication_analysis([explicit(rows, comparisons=[
+        {'candidate': 'candidate', 'baseline': 'baseline'}])])
+    comparison = analysis['metrics']['statistical_results']['comparisons'][0]
+    # Guard each explicit count independently, including a conflicting count.
+    comparison.update(n_pairs=2, n_units=2)
+    comparison[count_field] = 1
+    comparison.update(test_fields)
+    with pytest.raises(ValueError, match='at least two independent pairs'):
+        build_statistical_results([analysis])
+
+
+def test_computed_single_pair_descriptive_comparison_is_allowed():
+    rows = observations([2], method='candidate') + observations([1], method='baseline')
+    analysis = publication_analysis([explicit(rows, comparisons=[
+        {'candidate': 'candidate', 'baseline': 'baseline'}])])
+    result = build_statistical_results([analysis])['comparisons'][0]
+    assert result['n_pairs'] == result['n_units'] == 1
+    assert result['improvement'] == 1
+    assert result['test'] is result['p_value'] is result['adjusted_p'] is None
+
+
+@pytest.mark.parametrize('test', ['paired_t', 'permutation'])
+def test_computed_two_pair_hypothesis_test_round_trips(test):
+    rows = observations([2, 5], method='candidate') + observations([1, 2], method='baseline')
+    analysis = publication_analysis([explicit(rows, uncertainty={'type': 'sd', 'independent': True},
+        comparisons=[{'candidate': 'candidate', 'baseline': 'baseline', 'test': test,
+                      'exchangeable_signs': True}])])
+    before = analysis['metrics']['statistical_results']['comparisons'][0]
+    after = build_statistical_results([analysis])['comparisons'][0]
+    expected = stats.ttest_1samp([1, 3], 0).pvalue if test == 'paired_t' else .5
+    assert after['n_pairs'] == after['n_units'] == 2
+    assert after['p_value'] == pytest.approx(expected)
+    assert after['adjusted_p'] == before['adjusted_p'] == before['p_value']
+    assert after['multiplicity'] == before['multiplicity']
+
+
 def declared_family_runs():
     def run(run_id, x):
         rows = []
