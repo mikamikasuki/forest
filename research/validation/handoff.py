@@ -568,7 +568,7 @@ def _paired(check, producer, verifier):
         if None in row or any(value is None for value in row.values()):
             issues.append({'row': index, 'problem': 'Paired CSV row width differs from its header'})
         identity = row.get(check['unit_column'])
-        if not identity:
+        if not identity or not identity.strip():
             issues.append({'row': index, 'problem': 'Missing statistical unit identity'})
             continue
         values = []
