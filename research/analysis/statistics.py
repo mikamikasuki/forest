@@ -84,9 +84,21 @@ def paired_comparison(frame, candidate, baseline, samples=1000, seed=0, confiden
     }
 
 
+def _load_protocol_json(path):
+    """Load required protocol JSON without silently accepting duplicate object keys."""
+    def no_duplicate_keys(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError(f"Duplicate JSON key in required protocol file {path.name}: {key!r}")
+            value[key] = item
+        return value
+    return json.loads(path.read_text(), object_pairs_hook=no_duplicate_keys)
+
+
 def analyze(predictions_path, output_dir, config=None):
     source_directory = Path(predictions_path).parent
-    stored_config = json.loads((source_directory / "config.json").read_text()) if (source_directory / "config.json").is_file() else {}
+    stored_config = _load_protocol_json(source_directory / "config.json") if (source_directory / "config.json").is_file() else {}
     config = {**stored_config, **(config or {})}
     ece_bins = _validate_ece_bins(config.get("ece_bins", 10))
     stored_protocol_two = stored_config.get("protocol_version") == 2
@@ -105,7 +117,7 @@ def analyze(predictions_path, output_dir, config=None):
     expected_datasets = config.get("datasets", sorted(frame.dataset.unique()))
     expected_seeds = config.get("seeds", sorted(frame.seed.unique()))
     manifest_path = source_directory / "training.json"
-    training_manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else []
+    training_manifest = _load_protocol_json(manifest_path) if manifest_path.exists() else []
     manifest_runs = {}
     for row in training_manifest:
         key = (row["dataset"], int(row["seed"]))

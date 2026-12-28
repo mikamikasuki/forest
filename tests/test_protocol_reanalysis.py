@@ -221,3 +221,16 @@ def test_reproduction_compares_exact_sample_ids(tmp_path, repeated, status):
     result = verify_reproduction(tmp_path / "first", tmp_path / "second")
     assert result["status"] == status
     assert result["exact_predictions"] is (status == "VERIFIED")
+
+
+def test_protocol_two_reanalysis_rejects_duplicate_json_keys_in_training_receipt(tmp_path):
+    frame = _predictions()
+    frame = frame[frame.sample_id != 12]
+    path = _run(tmp_path, frame)
+    manifest_path = path.parent / "training.json"
+    text = manifest_path.read_text()
+    assert '"test_n": 3' in text
+    manifest_path.write_text(text.replace('"test_n": 3', '"test_n": 3, "test_n": 2'))
+    with pytest.raises(ValueError, match=r"Duplicate JSON key .*test_n"):
+        analyze(path, tmp_path / "out")
+    assert not (tmp_path / "out" / "metrics.json").exists()
