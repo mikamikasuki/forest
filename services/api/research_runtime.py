@@ -162,7 +162,14 @@ def run_lineage(ident:str):
                         if source:
                             entry['inherited_reference'] = True
                         freshness.append(entry)
-            rows.append({'source_freshness':freshness,'id':r.id,'node_id':r.node_id,'node_title':cfg.get('node_title'),'status':r.status,'node_revision':r.node_revision,'current_node_revision':n.revision if n else None,'current':bool(n and n.revision==r.node_revision and n.extra.get('results_current',True)),'dependencies':r.dependencies,'config':cfg,'metrics':r.metrics,'resource':r.resource,'files':files})
+            # latest_run_id tracks attempts, including queued or running reruns.
+            # last_run_id identifies the result which the worker actually promoted.
+            extra = n.extra or {} if n else {}
+            result_id = extra.get('last_run_id') or extra.get('latest_run_id')
+            is_current = bool(n and r.status == 'completed' and n.revision == r.node_revision
+                              and result_id == r.id and extra.get('results_current', True)
+                              and extra.get('result_revision', r.node_revision) == r.node_revision)
+            rows.append({'source_freshness':freshness,'id':r.id,'node_id':r.node_id,'node_title':cfg.get('node_title'),'status':r.status,'node_revision':r.node_revision,'current_node_revision':n.revision if n else None,'current':is_current,'dependencies':r.dependencies,'config':cfg,'metrics':r.metrics,'resource':r.resource,'files':files})
             pending.extend(r.dependencies)
         return {'run_id':ident,'project_id':original.project_id,'runs':rows}
 
