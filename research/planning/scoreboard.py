@@ -1,6 +1,7 @@
 """Declared measured trial comparison without discarding editable work."""
 import math
-from research.validation.comparability import comparison_declaration, execution_scope_changed
+from research.validation.comparability import (comparison_declaration, execution_scope_changed,
+                                               local_command_run, unscoped_command_receipt_metric)
 
 def metric_value(metrics,path):
     value=metrics
@@ -24,9 +25,19 @@ def compare_trials(runs,objective):
         if run['status']!='completed':
             row['disposition']='failed' if run['status'] in ('failed','interrupted') else 'pending';rows.append(row);continue
         metrics=run.get('metrics',{})
-        try:value=metric_value(metrics,objective['metric'])
+        metric=objective['metric']
+        scope=metric.strip('/').replace('/','.').split('.')[0]
+        # An unqualified historical elapsed or exit-code value could describe
+        # either the executor or the command's own measurement. Require scope.
+        if unscoped_command_receipt_metric(run,metric):
+            rows.append(row);continue
+        try:value=metric_value(metrics,metric)
         except (KeyError,ValueError,IndexError,TypeError):
-            try:value=metric_value(metrics.get('observed_metrics',{}),objective['metric'])
+            # Explicit paths must never fall back into a different scope:
+            # a user-defined execution_metrics object isn't an executor receipt.
+            if local_command_run(run) and scope in ('execution_metrics','observed_metrics'):
+                rows.append(row);continue
+            try:value=metric_value(metrics.get('observed_metrics',{}),metric)
             except (KeyError,ValueError,IndexError,TypeError):rows.append(row);continue
         declaration=comparison_declaration(run,objective)
         verification=run.get('verification_status','unverified')

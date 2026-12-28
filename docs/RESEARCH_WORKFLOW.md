@@ -82,6 +82,17 @@ and `budget`. The budget describes the fair comparison conditions, separately
 from an agent's spending allowance or task timeout. Metric definitions can
 include units and aggregation. Objective `comparison_fields` add constraints.
 
+Local command runs keep the complete user-written metrics object in
+`run.metrics.observed_metrics` and the measured command wall time (seconds)
+and exit status in `run.metrics.execution_metrics`. The existing top-level
+executor fields and ordinary non-reserved measurement aliases remain readable.
+Use explicit metric paths such as `observed_metrics/elapsed` for a scientific
+quantity or `execution_metrics/elapsed` for the executor's duration in the
+objective and any comparison signature. Unqualified `elapsed` and
+`command_exit_code` do not establish comparable scopes or rank local
+commands; historical results with collisions must be rerun to establish valid
+separate scopes.
+
 Missing or contradictory declarations do not create a winner. Different data,
 evaluation scopes or budgets require comparable reruns. Score differences are
 descriptive rankings; meaningful effects, uncertainty and confirmation remain

@@ -572,10 +572,19 @@ def execute(run_id):
         # whole process group. subprocess.run(timeout=...) kills only its
         # direct child and can leave grandchildren after a competing receipt.
         started=time.monotonic(); proc=local_command(command,workspace,output,config)
+        elapsed=time.monotonic()-started
         if proc.returncode: raise RuntimeError(f'Command exited with code {proc.returncode}')
         metrics_path=safe_path(workspace,config.get('metrics_file','metrics.json'))
         if metrics_path.is_file():require_command_artifact(proc,metrics_path,workspace)
-        return with_repository({'command_exit_code':proc.returncode,'elapsed':time.monotonic()-started,**(load_metrics_json(metrics_path) if metrics_path.is_file() else {})})
+        observed=load_metrics_json(metrics_path) if metrics_path.is_file() else {}
+        if not isinstance(observed,dict):raise ValueError('Command metrics must be a JSON object')
+        execution={'command_exit_code':proc.returncode,'elapsed':elapsed}
+        # Preserve the complete scientific artifact separately. Keep ordinary
+        # flat metric aliases for existing consumers, but never let a metric
+        # claim executor-owned fields or replace either explicit scope.
+        reserved=set(execution)|{'observed_metrics','execution_metrics','repository_source'}
+        aliases={key:value for key,value in observed.items() if key not in reserved}
+        return with_repository({**aliases,**execution,'observed_metrics':observed,'execution_metrics':execution})
     if kind=='experiment':
         if config.get('command'):
             command=(config.get('recovery',{}).get('resume_command') if config.get('execution_attempt',{}).get('mode')=='checkpoint' else None) or config['command']; command=['/bin/sh','-c',command] if isinstance(command,str) else command
