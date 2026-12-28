@@ -497,6 +497,7 @@ def _data_contract(check, producer, verifier):
     missing = sorted(set(schemas)-set(columns))
     extra = sorted(set(columns)-set(schemas)) if not check.get('allow_extra_columns', False) else []
     if missing or extra: issue({'check': 'schema_columns', 'missing': missing, 'extra': extra})
+    text_identities = {name for name in check['identity_columns'] + check['split']['identity_columns'] if schemas[name]['type'] == 'string'}
     identities = set(); partitions = {}; counts = defaultdict(int); nullable_counts = defaultdict(int); row_count = 0
     try:
         units = json.loads(_file(producer, check['units_file']).read_text(), object_pairs_hook=_reject_duplicate_json_keys)
@@ -511,7 +512,8 @@ def _data_contract(check, producer, verifier):
             normalized = {}
             for name, schema in schemas.items():
                 value = row.get(name)
-                if value is None or value == '':
+                blank_identity = name in text_identities and isinstance(value,str) and not value.strip()
+                if value is None or value == '' or blank_identity:
                     nullable_counts[name] += 1; normalized[name] = None
                     if not schema['nullable']: issue({'check': 'missing_value', 'row': index, 'column': name})
                     continue
