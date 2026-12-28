@@ -245,6 +245,22 @@ def test_method_context_excludes_credentials_but_retains_actual_parameters(tmp_p
     assert 'private' not in json.dumps(context)
 
 
+def test_method_context_retains_numeric_token_budgets_and_excludes_credentials(tmp_path):
+    evidence = computed_evidence(tmp_path)
+    run = evidence['runs'][0]
+    run['config'] = {'command': ['python', 'integrate.py'],
+                     'comparison_signature': {'method': 'integrate', 'budget': {'tokens': 100}},
+                     'token_budget': {'tokens': 1000, 'max_tokens': 500},
+                     'api_token': 'secret-access-value', 'access_token': 77,
+                     'authorization': 'Bearer private', 'token': 'private-token'}
+    context = collect_evidence([run])['runs'][0]['method_context']
+    assert context['comparison_signature']['budget'] == {'tokens': 100}
+    assert context['token_budget'] == {'tokens': 1000, 'max_tokens': 500}
+    assert 'secret-access-value' not in json.dumps(context)
+    assert 'private' not in json.dumps(context)
+    assert 'api_token' not in context and 'access_token' not in context and 'token' not in context
+
+
 def test_statistical_catalog_coverage_is_not_a_fabricated_pass():
     review = {'checks': [{'id': key, 'status': 'not_assessed', 'finding': 'No relevant study material supplied',
                           'evidence': [], 'resolution': question} for key, question in CHECKS.items()],
