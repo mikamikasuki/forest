@@ -140,6 +140,130 @@ def _source_extent(source):
     return _main_extent(['\n'.join(grouped[page]) for page in sorted(grouped)])
 
 
+_DOI_EMBEDDED = re.compile(
+    r'(?:https?://(?:www\.)?(?:dx\.)?doi\.org/|doi:)\s*(10\.\d{4,9}/[^\s?#]+)', re.I)
+_DOI_BARE = re.compile(r'(10\.\d{4,9}/[^\s?#]+)', re.I)
+_ARXIV_ID = r'(?:[a-z][a-z-]*(?:\.[a-z]{2})?/\d{7}|\d{4}\.\d{4,5})'
+_ARXIV_URL = re.compile(
+    rf'https?://(?:www\.)?(?:export\.)?arxiv\.org/(?:abs|pdf|html)/({_ARXIV_ID})(v\d+)?(?:\.pdf)?', re.I)
+_ARXIV_DOI = re.compile(rf'10\.48550/arxiv\.({_ARXIV_ID})(v\d+)?', re.I)
+_ARXIV_BARE = re.compile(rf'(?:arxiv:)?({_ARXIV_ID})(v\d+)?(?:\.pdf)?', re.I)
+
+
+def _clean_doi(value):
+    text = value.strip().lower()
+    while text.endswith(('.', '/')):
+        text = text[:-1]
+    return text
+
+
+def _dois(value):
+    if not isinstance(value, str):
+        return []
+    text = value.strip()
+    if not text:
+        return []
+    found = [_clean_doi(match.group(1)) for match in _DOI_EMBEDDED.finditer(text)]
+    if not found:
+        bare = _DOI_BARE.fullmatch(text)
+        if bare:
+            found.append(_clean_doi(bare.group(1)))
+    return [doi for doi in found if doi.startswith('10.')]
+
+
+def _arxiv_ids(value):
+    if not isinstance(value, str):
+        return []
+    text = value.strip()
+    if not text:
+        return []
+    found = [match.group(1).lower() for match in _ARXIV_URL.finditer(text)]
+    found.extend(match.group(1).lower() for match in _ARXIV_DOI.finditer(text))
+    bare = _ARXIV_BARE.fullmatch(text)
+    if bare:
+        found.append(bare.group(1).lower())
+    return found
+
+
+def _record_url(value):
+    """Normalize one http(s) record URL. A site root or empty URL is not an identity."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = urlparse(value.strip())
+        scheme = (parsed.scheme or '').lower()
+        host = (parsed.hostname or '').lower()
+        port = parsed.port
+    except ValueError:
+        # A malformed stored URL is not an identity; it must not break the audit.
+        return None
+    if scheme not in ('http', 'https'):
+        return None
+    if host.startswith('www.'):
+        host = host[4:]
+    if not host:
+        return None
+    if port and not ((scheme == 'http' and port == 80) or (scheme == 'https' and port == 443)):
+        host = host + ':' + str(port)
+    path = parsed.path or ''
+    if path != '/' and path.endswith('/'):
+        path = path.rstrip('/')
+    if path == '/':
+        path = ''
+    query = parsed.query
+    if not path and not query:
+        return None
+    return 'https://' + host + path + (('?' + query) if query else '')
+
+
+def _publication_keys(source, peer):
+    """DOI, arXiv, and record-URL keys from source data and the peer. Title is not a key."""
+    values = []
+    if isinstance(source, dict):
+        values.extend(source.get(name) for name in ('doi', 'arxiv_id', 'url', 'acceptance_url', 'proceedings_url'))
+    if isinstance(peer, dict):
+        values.append(peer.get('acceptance_url'))
+    keys = set()
+    for value in values:
+        for doi in _dois(value):
+            keys.add(('doi', doi))
+        for arxiv in _arxiv_ids(value):
+            keys.add(('arxiv', arxiv))
+        url = _record_url(value)
+        if url:
+            keys.add(('url', url))
+    return keys
+
+
+def _publication_groups(usable):
+    """Usable records that share any identity key are one paper, including transitive chains."""
+    parent = list(range(len(usable)))
+
+    def find(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left, right):
+        left, right = find(left), find(right)
+        if left != right:
+            parent[right] = left
+
+    owners = {}
+    for index, (sid, _peer, _extent, keys) in enumerate(usable):
+        for key in keys or {('source', sid)}:
+            prior = owners.get(key)
+            if prior is None:
+                owners[key] = index
+            else:
+                union(prior, index)
+    groups = {}
+    for index in range(len(usable)):
+        groups.setdefault(find(index), []).append(index)
+    return [groups[root] for root in sorted(groups, key=lambda root: groups[root][0])]
+
+
 def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None):
     """Cross-check editable manifests against actual source, run and file evidence."""
     root = Path(root)
@@ -181,6 +305,7 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
     peers = []
     peer_extents=[]
     seen = set()
+    usable = []
     for peer in array('comparable_papers'):
         if not isinstance(peer, dict):
             gap('invalid_peer', 'Comparable-paper analyses must be objects.', 'Benchmark Curator'); continue
@@ -223,9 +348,17 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
             if not extent['main_words'] or not extent['main_pages']:
                 gap('missing_peer_extent','Read page-indexed full text to derive actual manuscript length for '+str(sid)+'.','Benchmark Curator')
                 continue
-            seen.add(sid); peers.append(peer);peer_extents.append(extent)
+            seen.add(sid)
+            usable.append((sid, peer, extent, _publication_keys(source, peer)))
         else:
             gap('unverified_peer', 'Read full text and official acceptance evidence, and source each design/visual/scale finding for ' + str(sid) + '.', 'Benchmark Curator')
+    for group in _publication_groups(usable):
+        sid, peer, extent, _keys = usable[group[0]]
+        peers.append(peer)
+        peer_extents.append(extent)
+        if len(group) > 1:
+            aliases = ', '.join(str(usable[index][0]) for index in group[1:])
+            gap('duplicate_peer_alias', aliases + ' duplicate comparable paper ' + str(sid) + '; aliases of one publication count once.', 'Benchmark Curator')
     if len(peers) < profile['accepted_papers']:
         gap('accepted_corpus', f"Only {len(peers)} usable accepted-paper analyses; require {profile['accepted_papers']} closely related accepted papers.", 'Literature Scout')
     compatible_values={k:[p['scale'][k] for p in peers if _number(p['scale'].get(k)) and p.get('scale_comparability',{}).get(k) is True]
