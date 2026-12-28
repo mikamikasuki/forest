@@ -57,6 +57,63 @@ def test_protocol_two_reanalysis_rejects_truncated_holdout(tmp_path):
     assert not (tmp_path / "out" / "metrics.json").exists()
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_protocol_two_reanalysis_rejects_conflicting_training_receipts(tmp_path, reverse):
+    frame = _predictions()
+    frame = frame[frame.sample_id != 12]
+    path = _run(tmp_path, frame)
+    manifest_path = path.parent / "training.json"
+    originals = json.loads(manifest_path.read_text())
+    conflicting = [{**row, "test_n": 2} for row in originals]
+    manifest = conflicting + originals if reverse else originals + conflicting
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match=r"Duplicate training manifest receipt for adult/7"):
+        analyze(path, tmp_path / "out")
+    assert not (tmp_path / "out" / "metrics.json").exists()
+
+
+def test_protocol_two_reanalysis_rejects_identical_training_receipts(tmp_path):
+    path = _run(tmp_path, _predictions())
+    manifest_path = path.parent / "training.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.append(manifest[0])
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match=r"Duplicate training manifest receipt for adult/7"):
+        analyze(path, tmp_path / "out")
+    assert not (tmp_path / "out" / "metrics.json").exists()
+
+
+@pytest.mark.parametrize("extra", [{"dataset": "bank"}, {"seed": 23}])
+def test_protocol_two_reanalysis_rejects_unexpected_training_receipts(tmp_path, extra):
+    path = _run(tmp_path, _predictions())
+    manifest_path = path.parent / "training.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.append({**manifest[0], **extra})
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Unexpected Protocol 2 training manifest receipts"):
+        analyze(path, tmp_path / "out")
+    assert not (tmp_path / "out" / "metrics.json").exists()
+
+
+def test_protocol_two_reanalysis_rejects_missing_training_receipt(tmp_path):
+    path = _run(tmp_path, _predictions())
+    manifest_path = path.parent / "training.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest_path.write_text(json.dumps(manifest[:1]))
+    with pytest.raises(ValueError, match="complete training manifest"):
+        analyze(path, tmp_path / "out")
+
+
+def test_protocol_two_reanalysis_is_invariant_to_receipt_order(tmp_path):
+    path = _run(tmp_path, _predictions())
+    first = analyze(path, tmp_path / "first")
+    manifest_path = path.parent / "training.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest_path.write_text(json.dumps(list(reversed(manifest))))
+    second = analyze(path, tmp_path / "second")
+    assert first == second
+
+
 def test_protocol_two_reanalysis_rejects_relabelled_holdout(tmp_path):
     frame = _predictions()
     frame.loc[(frame.seed == 19) & (frame.sample_id == 12), "y_true"] = 1
