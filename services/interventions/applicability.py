@@ -7,6 +7,37 @@ from .models import Intervention
 from .application import readback
 
 
+_TRANSIENT_CONTEXT_KEYS = ('needs_refresh', 'refreshed_at', 'context_refreshed_at', 'built_at', 'cache', 'cached_at')
+
+
+def _semantic_context_overrides(value):
+    """Drop transient refresh/cache bookkeeping from semantic goal-scope identity."""
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        lowered = str(key).lower()
+        if lowered in _TRANSIENT_CONTEXT_KEYS or 'refresh' in lowered or 'cache' in lowered:
+            continue
+        result[key] = item
+    return result
+
+
+def _semantic_goal_scope(scope):
+    if not isinstance(scope, dict):
+        return scope
+    normalized = {}
+    for node_id, fields in scope.items():
+        if not isinstance(fields, dict):
+            normalized[node_id] = fields
+            continue
+        item = dict(fields)
+        if 'context_overrides' in item:
+            item['context_overrides'] = _semantic_context_overrides(item.get('context_overrides'))
+        normalized[node_id] = item
+    return normalized
+
+
 def goal_scope_snapshot(session, project, node_id):
     """Record the relevant editable direction separately from numerical inputs."""
     if not node_id: return {}
@@ -22,9 +53,10 @@ def goal_scope_snapshot(session, project, node_id):
     for node in graph['nodes']:
         if node['id'] not in relevant: continue
         if node.get('type') in ('goal', 'research_goal'):
-            scope[node['id']] = {key: node.get(key) for key in ('instructions', 'context_overrides')}
+            scope[node['id']] = {'instructions': node.get('instructions'),
+                'context_overrides': _semantic_context_overrides(node.get('context_overrides'))}
         elif node['id'] == node_id and node.get('context_overrides'):
-            scope[node['id']] = {'context_overrides': node['context_overrides']}
+            scope[node['id']] = {'context_overrides': _semantic_context_overrides(node['context_overrides'])}
     cache[key]['nodes'][node_id] = scope
     return scope
 
@@ -36,9 +68,9 @@ def goal_applicability(session, run):
     history = run.metrics.get('execution_context', {}).get('history', [])
     goals = list(dict.fromkeys(entry['goal'] for entry in history if isinstance(entry.get('goal'), str)))
     if not goals and isinstance(run.config.get('project_goal'), str): goals = [run.config['project_goal']]
-    current_scope = goal_scope_snapshot(session, project, run.node_id)
-    recorded_scopes = [entry['goal_scope'] for entry in history if isinstance(entry.get('goal_scope'), dict)]
-    if not recorded_scopes and isinstance(run.config.get('goal_scope'), dict): recorded_scopes = [run.config['goal_scope']]
+    current_scope = _semantic_goal_scope(goal_scope_snapshot(session, project, run.node_id))
+    recorded_scopes = [_semantic_goal_scope(entry['goal_scope']) for entry in history if isinstance(entry.get('goal_scope'), dict)]
+    if not recorded_scopes and isinstance(run.config.get('goal_scope'), dict): recorded_scopes = [_semantic_goal_scope(run.config['goal_scope'])]
     scope_matches = all(scope == current_scope for scope in recorded_scopes) if recorded_scopes else not current_scope
     state = 'current' if goals == [project.goal] else 'needs_review' if goals else 'unknown'
     if state == 'current' and not scope_matches: state = 'needs_review'
@@ -60,7 +92,7 @@ def goal_applicability(session, run):
             by_run.setdefault(row.intent.get('run_id'), []).append(row)
         cache[cache_key]=by_run
     row=next((item for item in cache[cache_key].get(run.id, [])
-              if item.intent.get('goal_scope', {}) == current_scope and (
+              if _semantic_goal_scope(item.intent.get('goal_scope', {})) == current_scope and (
                   item.intent.get('goal_contract_version_id')==contract.id or
                   (not item.intent.get('goal_contract_version_id') and contract.revision==1))), None)
     if row:

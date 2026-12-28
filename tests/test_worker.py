@@ -2181,3 +2181,34 @@ def test_split_preserves_explicit_first_input_actual_worker(actual_worker):
     for node in (first, last):
         assert nodes[node["id"]]["inputs"] == [replacement]
         assert (run(node) / "checked.txt").read_text() == "99"
+
+
+def test_goal_context_refresh_does_not_invalidate_completed_evidence(monkeypatch):
+    import types
+    if 'fcntl' not in sys.modules:
+        fcntl = types.ModuleType('fcntl')
+        fcntl.flock = lambda *args: None
+        fcntl.LOCK_EX = 1
+        sys.modules['fcntl'] = fcntl
+    import services.interventions.applicability as applicability
+    from services.research_evolution import service as evolution
+    project = SimpleNamespace(id='project-1', goal='Study endpoint refresh', revision=2)
+    run = SimpleNamespace(id='run-1', project_id='project-1', node_id='node-1', metrics={},
+        config={'project_goal': 'Study endpoint refresh',
+                'goal_scope': {'goal-1': {'instructions': 'Scientific goal scope',
+                    'context_overrides': {'needs_refresh': True, 'max_chars': 123}}}})
+    snapshots = {'value': {'goal-1': {'instructions': 'Scientific goal scope',
+        'context_overrides': {'needs_refresh': False, 'max_chars': 123}}}}
+    monkeypatch.setattr(applicability, 'get', lambda session, model, ident: project)
+    monkeypatch.setattr(applicability, 'goal_scope_snapshot',
+        lambda session, project, node_id: snapshots['value'])
+    monkeypatch.setattr(evolution, 'current_goal',
+        lambda session, project: SimpleNamespace(id='contract-1', revision=1))
+    session = SimpleNamespace(info={'goal_applicability_decisions': {
+        (project.id, project.revision, 'contract-1'): {}}})
+    current = applicability.goal_applicability(session, run)
+    assert current['status'] == 'current' and current['ready'] is True
+    snapshots['value'] = {'goal-1': {'instructions': 'Scientific goal scope',
+        'context_overrides': {'needs_refresh': False, 'max_chars': 999}}}
+    changed = applicability.goal_applicability(session, run)
+    assert changed['status'] == 'needs_review' and changed['ready'] is False
