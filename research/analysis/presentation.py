@@ -420,6 +420,23 @@ def _observations(protocols, definitions, conditions):
     return observations, summaries, requests, policies
 
 
+def _validate_reported_adjustment(row):
+    if row['adjusted_p'] is None:
+        return
+    if row['p_value'] is None:
+        raise ValueError('Computed adjusted_p requires a raw p_value')
+    if row.get('family') is not None:
+        return  # Declared families are recomputed over the merged comparisons.
+    # Without a family label only a documented singleton can be checked locally.
+    reported = row.get('multiplicity')
+    if (not isinstance(reported, dict) or reported.get('family') is not None
+            or reported.get('method') != 'Holm' or type(reported.get('size')) is not int
+            or reported['size'] != 1):
+        raise ValueError('Computed adjusted_p without a family requires a single unscoped Holm test')
+    if row['adjusted_p'] != row['p_value']:
+        raise ValueError('A singleton Holm family must have adjusted_p equal to p_value')
+
+
 def _reported_results(protocols, definitions):
     records, comparisons = [], []
     for run_id, protocol, prefix, kind in protocols:
@@ -496,6 +513,8 @@ def _reported_results(protocols, definitions):
                     {'run_id': run_id, 'pointer': _pointer(*prefix, collection, position, field)}
                     for field in _VALUE_FIELDS if isinstance(supplied.get(field), (int, float)) and not isinstance(supplied[field], bool)]
                 row['origin'] = 'reported_statistical_results'
+                if collection == 'comparisons':
+                    _validate_reported_adjustment(row)
                 target.append(row)
     return records, comparisons
 

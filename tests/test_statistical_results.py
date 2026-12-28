@@ -526,6 +526,47 @@ def test_combined_computed_family_requires_complete_membership():
         build_statistical_results([analysis])
 
 
+def test_import_rejects_adjustment_with_lost_family():
+    rows = observations([1, 3, 4], method='A') + observations([0, 0, 0], method='B')
+    analysis = publication_analysis([explicit(rows, uncertainty={'type': 'sd', 'independent': True},
+                                             comparisons=[{'candidate': 'A', 'baseline': 'B', 'test': 'paired_t'}])])
+    comparison = analysis['metrics']['statistical_results']['comparisons'][0]
+    assert comparison['adjusted_p'] == comparison['p_value'] == pytest.approx(1 - 8 / math.sqrt(78))
+    comparison.update(family=None, adjusted_p=.001)
+    with pytest.raises(ValueError, match='family'):
+        build_statistical_results([analysis])
+
+
+@pytest.mark.parametrize('change', [
+    {'adjusted_p': .001}, {'adjusted_p': .5}, {'p_value': None},
+    {'multiplicity': None}, {'multiplicity': {'method': 'Holm', 'size': 2}},
+    {'multiplicity': {'method': 'other', 'size': 1}},
+])
+def test_import_rejects_unsupported_unscoped_adjustment(change):
+    run, _ = declared_family_runs()
+    run['metrics']['statistics']['comparisons'][0]['family'] = None
+    analysis = publication_analysis([run])
+    analysis['metrics']['statistical_results']['comparisons'][0].update(change)
+    with pytest.raises(ValueError, match='family|adjusted_p'):
+        build_statistical_results([analysis])
+
+
+def test_import_keeps_unscoped_singletons_separate_and_source_bound():
+    analyses = []
+    for run, p in zip(declared_family_runs(), (.04, .08)):
+        run['metrics']['statistics']['comparisons'][0]['family'] = None
+        analysis = publication_analysis([run])
+        analysis['id'] = run['id']
+        analysis['metrics']['statistical_results']['comparisons'][0].update(p_value=p, adjusted_p=p)
+        analyses.append(analysis)
+    comparisons = build_statistical_results(analyses)['comparisons']
+    assert sorted(row['adjusted_p'] for row in comparisons) == [.04, .08]
+    for row in comparisons:
+        assert row['adjusted_p'] == row['p_value']
+        assert row['multiplicity'] == {'method': 'Holm', 'family': None, 'size': 1}
+        assert any(loc['pointer'].endswith('/adjusted_p') for loc in row['source_locations'])
+
+
 def test_computed_result_does_not_replace_known_sd_with_new_estimate():
     raw = explicit(observations([2, 5, 11]))
     analysis = publication_analysis([raw])
