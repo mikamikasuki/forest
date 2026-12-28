@@ -106,13 +106,21 @@ def analyze(predictions_path, output_dir, config=None):
     expected_seeds = config.get("seeds", sorted(frame.seed.unique()))
     manifest_path = source_directory / "training.json"
     training_manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else []
-    manifest_runs = {(row["dataset"], int(row["seed"])): row for row in training_manifest}
-    expected_runs = {key: set(row["fit_seconds"]) for key, row in manifest_runs.items()}
+    manifest_runs = {}
+    for row in training_manifest:
+        key = (row["dataset"], int(row["seed"]))
+        if protocol_two and key in manifest_runs:
+            raise ValueError(f"Duplicate training manifest receipt for {key[0]}/{key[1]}")
+        manifest_runs[key] = row
     default_methods = set(config.get("expected_methods", frame.method.unique()))
     observed_grid = set(frame[["dataset", "seed"]].itertuples(index=False, name=None))
     expected_grid = {(dataset, seed) for dataset in expected_datasets for seed in expected_seeds}
-    if protocol_two and not expected_grid <= set(expected_runs):
-        raise ValueError("Protocol 2 analysis requires a complete training manifest for every configured dataset/seed")
+    if protocol_two:
+        if not expected_grid <= set(manifest_runs):
+            raise ValueError("Protocol 2 analysis requires a complete training manifest for every configured dataset/seed")
+        if set(manifest_runs) - expected_grid:
+            raise ValueError(f"Unexpected Protocol 2 training manifest receipts: {sorted(set(manifest_runs) - expected_grid)}")
+    expected_runs = {key: set(row["fit_seconds"]) for key, row in manifest_runs.items()}
     if observed_grid != expected_grid:
         raise ValueError(f"Incomplete configured dataset/seed grid: missing={sorted(expected_grid-observed_grid)}, unexpected={sorted(observed_grid-expected_grid)}")
     for dataset, seed in sorted(expected_grid):
