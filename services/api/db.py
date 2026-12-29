@@ -198,6 +198,10 @@ class Share(Identity,Base):
     token: Mapped[str] = mapped_column(String(100),unique=True)
     enabled: Mapped[bool] = mapped_column(Boolean,default=True)
     selection: Mapped[dict] = mapped_column(JSON,default=dict)
+class ProjectElapsedUsage(Base):
+    __tablename__='project_elapsed_usage'
+    project_id: Mapped[str] = mapped_column(ForeignKey('projects.id',ondelete='CASCADE'),primary_key=True)
+    elapsed_seconds: Mapped[float] = mapped_column(Float,default=0.0)
 class Preference(Base):
     __tablename__='preferences'
     key: Mapped[str] = mapped_column(String(100),primary_key=True)
@@ -213,6 +217,31 @@ def asdict(obj, secrets=False):
         result['has_key']=bool(result.pop('credential_ref',None))
     if 'extra' in result: result.update(result.pop('extra') or {})
     return result
+
+def settled_project_elapsed(session, project_id):
+    """Elapsed project compute retained independently of removable run history."""
+    value = session.scalar(select(ProjectElapsedUsage.elapsed_seconds)
+                          .where(ProjectElapsedUsage.project_id==project_id))
+    try:
+        return max(0.0, float(value or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+def add_settled_project_elapsed(session, project_id, elapsed):
+    """Move the elapsed time of deleted terminal runs into retained accounting."""
+    try:
+        amount = max(0.0, float(elapsed or 0))
+    except (TypeError, ValueError):
+        amount = 0.0
+    if amount <= 0:
+        return 0.0
+    row = session.get(ProjectElapsedUsage, project_id)
+    if row is None:
+        row = ProjectElapsedUsage(project_id=project_id, elapsed_seconds=amount)
+        session.add(row)
+    else:
+        row.elapsed_seconds = settled_project_elapsed(session, project_id) + amount
+    return row.elapsed_seconds
 
 def _event_cursor_insert(session):
     dialect=session.bind.dialect.name

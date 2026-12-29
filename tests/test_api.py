@@ -4214,6 +4214,45 @@ def case_resource_revisions_survive_project_roundtrips(client, app):
     legacy = ok(client.post("/api/projects/import", files={"file": ("legacy.zip", output.getvalue(), "application/zip")}))
     check(legacy, 0)
 
+def case_cleanup_retains_consumed_project_elapsed_time(client, app):
+    import datetime as dt
+    from services.api.common import project_dir
+    from services.api.db import Session, TaskRun
+    from services.worker.scheduler import enqueue
+
+    project = create(client)
+    pid = project["id"]
+    ok(client.patch(f"/api/projects/{pid}", json={"budget": {"seconds": 30, "allow_paid": False}}))
+    with Session.begin() as session:
+        run = TaskRun(project_id=pid, request_id="retention-elapsed", kind="command",
+                      status="completed", output_path="runs/retention-elapsed",
+                      finished_at=(dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=90)).isoformat(),
+                      resource={"elapsed_seconds": 29.5})
+        session.add(run)
+        session.flush()
+        output = project_dir(pid) / run.output_path
+        output.mkdir(parents=True)
+        (output / "result.txt").write_text("old result")
+    before = ok(client.get(f"/api/projects/{pid}/usage"))
+    assert before["elapsed_seconds"] == 29.5
+
+    assert ok(client.post("/api/settings/cleanup", json={"days": 0, "project_id": pid})) == {"deleted_runs": 1}
+    assert not output.exists()
+    after = ok(client.get(f"/api/projects/{pid}/usage"))
+    assert after["elapsed_seconds"] == 29.5
+    assert after["limits"]["seconds"] == 30
+
+    with Session.begin() as session:
+        queued = enqueue(session, pid, "command", {"command": [sys.executable, "-c", "print('ok')"],
+                                                   "timeout": 10}, request_id="after-retention-cleanup")
+        assert 0 < queued.config["timeout"] <= 0.5 + 1e-6
+
+    ok(client.patch(f"/api/projects/{pid}", json={"budget": {"seconds": 100, "allow_paid": False}}))
+    edited = ok(client.get(f"/api/projects/{pid}/usage"))
+    assert edited["elapsed_seconds"] == 29.5
+    assert edited["limits"]["seconds"] == 100
+
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 
