@@ -136,6 +136,14 @@ def test_protocol_two_reanalysis_override_cannot_omit_configured_seed(tmp_path):
     assert not (tmp_path / "out" / "metrics.json").exists()
 
 
+def test_protocol_two_reanalysis_saves_effective_protocol_version(tmp_path):
+    result = analyze(_run(tmp_path, _predictions()), tmp_path / "out", {"protocol_version": 1})
+    assert result["status"] == "ANALYZED"
+    saved = json.loads((tmp_path / "out" / "analysis_config.json").read_text())
+    assert saved["protocol_version"] == 2
+    assert saved["protocol_version_override"] == 1
+
+
 def test_protocol_two_reanalysis_requires_test_cardinality_receipt(tmp_path):
     frame = _predictions()
     path = _run(tmp_path, frame)
