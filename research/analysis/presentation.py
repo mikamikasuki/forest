@@ -254,21 +254,34 @@ def _context_condition(run, protocol):
     for key in ('hyperparameters', 'model_config', 'training_config', 'evaluation_config'):
         if key in context:
             settings[key] = deepcopy(context[key])
-    signatures = [context.get('comparison_signature')]
-    if isinstance(context.get('config.json'), dict):
-        signatures.append(context['config.json'].get('comparison_signature'))
-    scope = {}
-    for signature in signatures:
-        if not isinstance(signature, dict):
+    signatures = []
+    if isinstance(context.get('comparison_signature'), dict):
+        signatures.append(('task configuration', context['comparison_signature']))
+    for artifact, record in context.items():
+        if artifact == 'comparison_signature' or not isinstance(record, dict):
             continue
-        for key in ('dataset_version', 'split', 'evaluation_protocol', 'statistical_unit', 'budget'):
+        if isinstance(record.get('comparison_signature'), dict):
+            signatures.append((f'saved method artifact {artifact}', record['comparison_signature']))
+    declared = {}
+    for source, signature in signatures:
+        for key in ('dataset', 'dataset_version', 'split', 'evaluation_protocol',
+                    'metric', 'statistical_unit', 'budget'):
             if key not in signature:
                 continue
             value = deepcopy(signature[key])
             if key == 'evaluation_protocol' and isinstance(value, dict) and 'definition' in value:
                 # Protocol identity/revision labels do not change its definition.
                 value = {name: item for name, item in value.items() if name not in ('id', 'revision')}
-            scope[key] = value
+            canonical = _canonical(value)
+            if key in declared and declared[key][0] != canonical:
+                raise ValueError(
+                    f"Conflicting {key} declarations for run {run.get('id')} between "
+                    f"{declared[key][1]} and {source}"
+                )
+            declared[key] = (canonical, source, value)
+    scope = {key: declared[key][2] for key in
+             ('dataset_version', 'split', 'evaluation_protocol', 'statistical_unit', 'budget')
+             if key in declared}
     if scope:
         settings['comparison_scope'] = scope
     saved = context.get('config.json')
