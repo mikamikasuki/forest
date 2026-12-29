@@ -7,6 +7,8 @@ substituted.
 """
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -140,3 +142,91 @@ def test_no_prefix_recopy_on_large_output(tmp_path, monkeypatch):
         written['bytes'] = offset
     assert path.stat().st_size == total
     assert path.read_text() == 'a' * total
+
+
+def test_chunk_write_serializes_with_owner_publication_and_updates_revision(tmp_path):
+    env = {**os.environ, 'FOREST_DATA_DIR': str(tmp_path / 'data'),
+           'FOREST_DATABASE_URL': 'sqlite:///' + str(tmp_path / 'chunk-owner-race.sqlite'),
+           'FOREST_MODEL': '', 'PYTHONPATH': str(Path(__file__).resolve().parents[1])}
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), str(tmp_path)],
+                            cwd=Path(__file__).resolve().parents[1], env=env,
+                            capture_output=True, text=True, timeout=45)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+if __name__ == '__main__':
+    import threading
+    import uuid
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+
+    from fastapi.testclient import TestClient
+    from services.api.main import app
+    from services.api.db import Session, TaskRun, migrate
+    from services.api.common import project_dir
+    from research.agents.runtime import ToolRuntime
+    import research.agents.code_writes as code_writes
+
+    migrate()
+    with TestClient(app) as client:
+        project = client.post('/api/projects', json={'name': 'Chunk owner race'}).json()
+        pid = project['id']
+        with Session.begin() as s:
+            run = TaskRun(project_id=pid, request_id=str(uuid.uuid4()), status='running', kind='agent')
+            s.add(run); s.flush(); rid = run.id
+        workspace = project_dir(pid) / 'runs/probe/workspace'
+        workspace.mkdir(parents=True)
+        endpoint = f'/api/projects/{pid}/file'
+        relative = 'runs/probe/workspace/module.py'
+        (workspace / 'module.py').write_text('old')
+        before = client.get(endpoint, params={'path': relative}).json()
+        assert (before['content'], before['revision'], before['origin']) == ('old', 0, 'executor_or_import')
+        runtime = ToolRuntime(rid, workspace, config={'execution_backend': 'local'})
+
+        reached, resume = threading.Event(), threading.Event()
+        real_os = code_writes.os
+
+        class PausingOs:
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+
+            def write(self, fd, data):
+                reached.set()
+                if not resume.wait(10):
+                    raise TimeoutError('chunk writer was not resumed')
+                return real_os.write(fd, data)
+
+        code_writes.os = PausingOs()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                chunk_future = pool.submit(runtime.execute, 'write_file_chunk',
+                                           {'path': 'module.py', 'offset': 3, 'content': '+agent'})
+                assert reached.wait(5), 'chunk writer never reached the append'
+                owner_future = pool.submit(client.put, endpoint, json={
+                    'path': relative, 'content': 'USER UPDATE', 'expected_revision': 0,
+                })
+                try:
+                    owner_future.result(timeout=0.5)
+                    serialized = False
+                except FutureTimeout:
+                    serialized = True
+                finally:
+                    resume.set()
+                chunk_result = chunk_future.result(timeout=10)
+                owner_response = owner_future.result(timeout=10)
+        finally:
+            code_writes.os = real_os
+        assert serialized, 'owner save ran while the chunk publication was unfinished'
+        assert chunk_result.get('exit_code') == 0, chunk_result
+        assert owner_response.status_code == 200, owner_response.text
+        after = client.get(endpoint, params={'path': relative}).json()
+        assert (after['content'], after['revision'], after['origin']) == ('USER UPDATE', 1, 'user_edited')
+
+        tracked = 'runs/probe/workspace/notes.txt'
+        created = client.put(endpoint, json={'path': tracked, 'content': 'base', 'create_only': True})
+        assert created.status_code == 200, created.text
+        assert created.json()['revision'] == 1
+        result = runtime.execute('write_file_chunk', {'path': 'notes.txt', 'offset': 4, 'content': ' tail'})
+        assert result.get('exit_code') == 0, result
+        readback = client.get(endpoint, params={'path': tracked}).json()
+        assert (readback['content'], readback['revision'], readback['origin']) == ('base tail', 2, 'executor_or_import')
+    print('chunk write serialized with owner publication and revision metadata advanced')

@@ -197,8 +197,24 @@ class ToolRuntime:
             return {'path': str(p.relative_to(self.workspace)), 'bytes': p.stat().st_size, 'exit_code': 0}
         if name == 'write_file_chunk':
             p = safe_path(self.workspace, args['path'])
-            return {'path': str(p.relative_to(self.workspace)),
-                    **write_file_chunk(p, args['content'], args['offset'], replay=replay)}
+            from services.api.files import file_publication_lock
+            project_root = project_dir(pid).resolve()
+            try:
+                tracked_relative = str(p.resolve().relative_to(project_root))
+            except ValueError:
+                tracked_relative = None
+            with file_publication_lock(pid, tracked_relative or str(p)):
+                result = write_file_chunk(p, args['content'], args['offset'], replay=replay)
+                if tracked_relative is not None and not result.get('replayed'):
+                    with Session.begin() as s:
+                        revision = s.scalar(select(FileRevision).where(
+                            FileRevision.project_id == pid,
+                            FileRevision.path == tracked_relative,
+                        ).with_for_update())
+                        if revision is not None:
+                            revision.revision += 1
+                            revision.origin = 'executor_or_import'
+            return {'path': str(p.relative_to(self.workspace)), **result}
         if name == 'list_files':
             files = sorted(str(p.relative_to(self.workspace)) for p in self.workspace.rglob('*') if p.is_file() and not p.is_symlink() and not any(part.startswith('.forest-') for part in p.relative_to(self.workspace).parts))
             offset, limit = int(args.get('offset', 0)), max(1, min(1000, int(args.get('limit', 200))))
