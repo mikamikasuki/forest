@@ -130,6 +130,28 @@ def validate_display_labels(style, methods, datasets):
             raise ValueError('Statistical display labels cannot exchange method or dataset identities')
 
 
+def _curve_xlabel(result, style):
+    """Keep measured axis quantities and units independent of presentation."""
+    axis = result.get('axes', {}).get('x', {})
+    label = axis.get('label', axis.get('name'))
+    if not isinstance(label, str) or not label.strip() or label.strip().casefold() in ('seed', 'random seed'):
+        raise ValueError('Statistical curves require a named measured x variable, not repetition identities')
+    label = label.strip()
+    unit = axis.get('unit')
+    suffix = ' (' + str(unit) + ')' if unit else ''
+    if 'xlabel' in style:
+        alias = style['xlabel']
+        # Accept case/whitespace variants of the measured label, optionally
+        # including the exact unit. Arbitrary aliases cannot prove equivalence.
+        if isinstance(alias, str):
+            alias = ' '.join(alias.split())
+            if suffix and alias.endswith(suffix):
+                alias = alias[:-len(suffix)].strip()
+        if not isinstance(alias, str) or alias.casefold() != ' '.join(label.split()).casefold():
+            raise ValueError('Plot styling cannot change the named measured x-axis variable or unit')
+    return label + suffix
+
+
 def _select(result, style, kind):
     source = result.get('comparisons', []) if kind == 'forest' else result.get('records', [])
     if not source:
@@ -185,6 +207,7 @@ def render_statistical_plot(output_dir, data, style=None, kind='bar'):
         raise ValueError('This statistical recipe supports bar, line, forest, heatmap and scatter')
     result = validate_statistical_data(data)
     records, metric = _select(result, style, kind)
+    curve_xlabel = _curve_xlabel(result, style) if kind in ('line', 'scatter') else None
     identities = [item.get('statistical_identity', {}) for item in data['metric_bindings']]
     validate_display_labels(style,
         {record.get('method', record.get('candidate')) for record in records} |
@@ -289,13 +312,7 @@ def render_statistical_plot(output_dir, data, style=None, kind='bar'):
                                 if bounds is not None:
                                     ax.vlines(point, bounds[0], bounds[1], color=colors[method], linewidth=1)
                         displayed.extend(values)
-                    axis = result.get('axes', {}).get('x', {})
-                    xlabel = style.get('xlabel', axis.get('label', axis.get('name')))
-                    if not isinstance(xlabel, str) or not xlabel.strip() or xlabel.lower() in ('seed', 'random seed'):
-                        raise ValueError('Statistical curves require a named measured x variable, not repetition identities')
-                    if not style.get('xlabel') and axis.get('unit'):
-                        xlabel += ' (' + str(axis['unit']) + ')'
-                    ax.set_xlabel(xlabel)
+                    ax.set_xlabel(curve_xlabel)
                     ax.set_ylabel(textwrap.fill(style.get('ylabel', _label(metric, unit, direction)), 26))
                     if style.get('xscale'):
                         if style['xscale'] not in ('linear', 'log') or style['xscale'] == 'log' and any(item['x'] <= 0 for item in items):
