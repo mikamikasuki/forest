@@ -223,9 +223,26 @@ def analyze(predictions_path, output_dir, config=None):
     return result
 
 
+def _validate_reproduction_predictions(frame):
+    required = {"dataset", "seed", "sample_id", "method", "y_true", "probability"}
+    missing = required - set(frame.columns)
+    if missing:
+        raise ValueError(f"Missing prediction columns: {sorted(missing)}")
+    if frame.empty:
+        raise ValueError("Prediction files must contain at least one row")
+    if frame.duplicated(["dataset", "seed", "sample_id", "method"]).any():
+        raise ValueError("Duplicate observation/method predictions would bias the analysis")
+    labels = pd.to_numeric(frame.y_true, errors="coerce").to_numpy(dtype=float)
+    probabilities = pd.to_numeric(frame.probability, errors="coerce").to_numpy(dtype=float)
+    if not np.isfinite(probabilities).all() or not np.isin(labels, [0, 1]).all() or np.any((probabilities < 0) | (probabilities > 1)):
+        raise ValueError("Binary labels and finite probabilities in [0, 1] are required")
+
+
 def verify_reproduction(original_dir, repeated_dir):
     original = _read_predictions(Path(original_dir) / "predictions.csv")
     repeated = _read_predictions(Path(repeated_dir) / "predictions.csv")
+    _validate_reproduction_predictions(original)
+    _validate_reproduction_predictions(repeated)
     columns = ["dataset", "seed", "sample_id", "method", "y_true", "probability"]
     first = original[columns].sort_values(columns[:-1]).reset_index(drop=True)
     second = repeated[columns].sort_values(columns[:-1]).reset_index(drop=True)
