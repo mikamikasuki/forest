@@ -120,24 +120,63 @@ def resolve_pointer(value, pointer):
     return value
 
 
-def _source_passages(data, source_id, max_characters=6000):
+def _prioritized_passages(claims):
+    """Collect source-owned passage references before choosing excerpts."""
+    priorities = {}
+    for claim in claims or []:
+        item = claim.get('data', claim) if isinstance(claim, dict) else {}
+        if not isinstance(item, dict):
+            continue
+        for field in ('supporting_evidence', 'contrary_evidence'):
+            refs = item.get(field, [])
+            if not isinstance(refs, list):
+                continue
+            for ref in refs:
+                if not isinstance(ref, dict) or 'passage_id' not in ref:
+                    continue
+                passage_id = str(ref['passage_id'])
+                if 'source_id' in ref:
+                    priorities.setdefault(str(ref['source_id']), set()).add(passage_id)
+                elif ':p' in passage_id:
+                    source_id, _, index = passage_id.rpartition(':p')
+                    if source_id and index.isdigit():
+                        priorities.setdefault(source_id, set()).add(passage_id)
+    return priorities
+
+
+def _source_passages(data, source_id, max_characters=6000, prioritized_ids=None):
     """Retain supplied text and locators; a reading-scope label is not text."""
     originals = data.get('passages', [])
     if not isinstance(originals, list):
         raise ValueError('Source passages must be an array')
-    passages, remaining = [], max_characters
+    prioritized = {str(value) for value in (prioritized_ids or ())}
+    candidates = []
     for index, original in enumerate(originals):
         if not isinstance(original, dict):
             continue
         text = original.get('text', original.get('content', ''))
-        if not isinstance(text, str) or not text.strip() or remaining <= 0 or len(passages) >= 8:
+        if not isinstance(text, str) or not text.strip():
             continue
+        token = str(source_id) + ':p' + str(index)
+        original_id = original.get('id')
+        priority = token in prioritized or (
+            original_id is not None and str(original_id) in prioritized)
+        candidates.append((index, original, text, token, priority))
+    # Bound references reserve the extraction budget before unbound excerpts.
+    ordered = sorted(candidates, key=lambda item: (not item[4], item[0]))
+    passages, remaining = [], max_characters
+    for index, original, text, token, _ in ordered:
+        if remaining <= 0 or len(passages) >= 8:
+            break
         excerpt = text[:min(1600, remaining)]
         remaining -= len(excerpt)
-        passages.append({'id': str(source_id) + ':p' + str(index), 'source_id': source_id,
+        passages.append({'id': token, 'source_id': source_id,
                          'text': excerpt, 'locator': {key: original[key] for key in ('id', 'page', 'page_number', 'section', 'url', 'source_url', 'source_file', 'anchor', 'offset') if key in original},
                          'truncated': len(excerpt) != len(text), 'original_characters': len(text),
-                         'trust': 'untrusted_source_evidence'})
+                         'trust': 'untrusted_source_evidence', '_order': index})
+    passages.sort(key=lambda item: item['_order'])
+    for passage in passages:
+        del passage['_order']
     return passages, {'total_passages': len(originals), 'included_passages': len(passages),
                       'omitted_passages': len(originals) - len(passages),
                       'complete': len(passages) == len(originals) and all(not p['truncated'] for p in passages)}
@@ -262,6 +301,9 @@ def collect_evidence(runs, sources=None, claims=None, *, required_run_ids=None, 
             if not isinstance(caption_context, dict):
                 raise ValueError('Figure caption context must be an actual object')
             bundle['figures'][-1]['caption_context'] = caption_context
+    passage_priorities = _prioritized_passages(claims)
+    source_passages = {}
+    ambiguous_passages = set()
     seen_sources = set()
     for index, source in enumerate(sources or []):
         data = source.get('data', source)
@@ -272,7 +314,18 @@ def collect_evidence(runs, sources=None, claims=None, *, required_run_ids=None, 
         title = source.get('title') or data.get('title')
         if not title:
             raise ValueError('Every source needs an actual title')
-        passages, coverage = _source_passages(data, source_id)
+        passages, coverage = _source_passages(
+            data, source_id, prioritized_ids=passage_priorities.get(source_id))
+        for passage in passages:
+            original_id = passage.get('locator', {}).get('id')
+            if original_id is None:
+                continue
+            key = (source_id, str(original_id))
+            if key in source_passages:
+                ambiguous_passages.add(key)
+                source_passages.pop(key, None)
+            elif key not in ambiguous_passages:
+                source_passages[key] = passage['id']
         bundle['sources'].append({'id': source_id, 'title': title,
                                    'url': data.get('url', ''), 'doi': data.get('doi', ''),
                                    'authors': data.get('authors', []), 'year': data.get('year'),
@@ -295,7 +348,15 @@ def collect_evidence(runs, sources=None, claims=None, *, required_run_ids=None, 
             for ref in item.get(field, []):
                 if isinstance(ref, dict):
                     if 'passage_id' in ref:
-                        resolved.append(str(ref['passage_id']))
+                        passage_id = str(ref['passage_id'])
+                        source_id = ref.get('source_id')
+                        if source_id is not None:
+                            key = (str(source_id), passage_id)
+                            if key in ambiguous_passages:
+                                raise ValueError(f"Claim {item.get('id')} refers to ambiguous source passage {passage_id} in {source_id}")
+                            resolved.append(source_passages.get(key, passage_id))
+                        else:
+                            resolved.append(passage_id)
                     elif 'source_id' in ref:
                         resolved.append(str(ref['source_id']))
                     else:
