@@ -156,6 +156,47 @@ def test_imported_book_bibliographies_keep_their_type(text, format):
         assert records[0]["citation_key"] == "handbook"
 
 
+def test_imported_bibtex_preserves_publication_type_and_metadata():
+    text = """@inproceedings{a,title={An experiment},author={Smith, Jane},year={2026},booktitle={Proceedings of Fixture},pages={11--20},volume={2}}
+@article{b,title={Another experiment},author={Smith, Jane},year={2026},journal={Fixture Journal},volume={4},number={3},pages={23--30}}"""
+
+    proceedings, article = sources.import_bibliography(text)
+
+    assert proceedings["type"] == "inproceedings"
+    assert proceedings["journal"] == "Proceedings of Fixture"
+    assert proceedings["volume"] == "2"
+    assert proceedings["pages"] == "11--20"
+    exported_proceedings = entry(sources.bibtex([proceedings]))
+    assert exported_proceedings.type == "inproceedings"
+    assert exported_proceedings.fields["booktitle"] == "Proceedings of Fixture"
+    assert "journal" not in exported_proceedings.fields
+    assert exported_proceedings.fields["volume"] == "2"
+    assert exported_proceedings.fields["pages"] == "11--20"
+
+    assert article["type"] == "article"
+    assert article["journal"] == "Fixture Journal"
+    assert article["volume"] == "4"
+    assert article["number"] == "3"
+    assert article["pages"] == "23--30"
+    exported_article = entry(sources.bibtex([article]))
+    assert exported_article.type == "article"
+    assert exported_article.fields["journal"] == "Fixture Journal"
+    assert exported_article.fields["volume"] == "4"
+    assert exported_article.fields["number"] == "3"
+    assert exported_article.fields["pages"] == "23--30"
+
+
+def test_native_inproceedings_without_venue_does_not_assert_one():
+    records = sources.import_bibliography(
+        "@inproceedings{n, title={No venue}, year={2024}}"
+    )
+    exported = entry(sources.bibtex(records))
+
+    assert exported.type == "inproceedings"
+    assert "booktitle" not in exported.fields
+    assert "journal" not in exported.fields
+
+
 def test_doi_import_writes_book_metadata_and_bibtex(tmp_path, monkeypatch):
     requested = []
 

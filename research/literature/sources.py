@@ -119,7 +119,7 @@ def bibtex(records: list[dict], *, escape=_bib_escape, default_type: str = "arti
     for i, record in enumerate(records):
         authors = _author_names(record.get("authors"))
         publication_type = str(record.get("type") or "").lower()
-        if publication_type == "proceedings-article":
+        if publication_type in ("proceedings-article", "inproceedings", "conference"):
             entry_type = "inproceedings"
         elif publication_type in (
             "book", "edited-book", "monograph", "reference-book", "ebook", "edbook"
@@ -128,10 +128,11 @@ def bibtex(records: list[dict], *, escape=_bib_escape, default_type: str = "arti
         else:
             entry_type = "article" if record.get("journal") else default_type
         key = record.get("citation_key") or default_citation_key(record, i)
-        fields = {"title": record.get("title"), "author": " and ".join(authors), "year": record.get("year"), "doi": record.get("doi"), "url": record.get("url"), "journal": record.get("journal"), "volume": record.get("volume"), "number": record.get("number"), "pages": record.get("pages")}
+        venue = record.get("booktitle") or record.get("journal") if entry_type == "inproceedings" else record.get("journal")
+        fields = {"title": record.get("title"), "author": " and ".join(authors), "year": record.get("year"), "doi": record.get("doi"), "url": record.get("url"), "journal": venue, "volume": record.get("volume"), "number": record.get("number") or record.get("issue"), "pages": record.get("pages")}
         if entry_type == "inproceedings":
             fields.pop("journal", None)
-            fields["booktitle"] = record.get("journal")
+            fields["booktitle"] = venue
         if entry_type == "book":
             fields.pop("journal", None)
             fields["publisher"] = record.get("publisher")
@@ -417,8 +418,16 @@ def import_bibliography(text: str, format="bibtex") -> list[dict]:
         from pybtex.database import parse_string
         database = parse_string(text, "bibtex")
         for key, entry in database.entries.items():
+            entry_type = (entry.type or "").lower()
+            venue = entry.fields.get("journal") or entry.fields.get("booktitle")
+            if entry_type in ("inproceedings", "conference"):
+                venue = entry.fields.get("booktitle") or entry.fields.get("journal")
             records.append({"citation_key": key, "title": entry.fields.get("title", "Untitled"), "authors": [str(p) for p in entry.persons.get("author", [])], "year": entry.fields.get("year"), "doi": entry.fields.get("doi"), "url": entry.fields.get("url"), "source": "imported_bibtex", "read_scope": "metadata", "verification": "unverified", "passages": [],
                             "type": entry.type,
+                            "journal": venue,
+                            "volume": entry.fields.get("volume"),
+                            "number": entry.fields.get("number") or entry.fields.get("issue"),
+                            "pages": entry.fields.get("pages"),
                             "editors": [str(p) for p in entry.persons.get("editor", [])],
                             "publisher": entry.fields.get("publisher")})
     else:
