@@ -3,6 +3,7 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -551,6 +552,77 @@ while True:
     ticks_at_terminal = (tmp_path / 'ticks').read_text()
     time.sleep(.1)
     assert (tmp_path / 'ticks').read_text() == ticks_at_terminal
+
+
+def _live_group_members(group_id):
+    members = []
+    for process in psutil.process_iter():
+        try:
+            if os.getpgid(process.pid) == int(group_id) and process.status() != psutil.STATUS_ZOMBIE:
+                members.append(process.pid)
+        except (ProcessLookupError, psutil.NoSuchProcess, PermissionError, psutil.AccessDenied):
+            continue
+    return members
+
+
+def _wait_for_started_process(manager, process_id, deadline_seconds=5):
+    deadline = time.monotonic() + deadline_seconds
+    observed = manager.inspect(process_id)
+    while time.monotonic() < deadline and not (
+            observed.get('pid') and observed.get('process_created') and
+            observed.get('process_group_id') and observed.get('host_pid') and
+            observed.get('host_created')):
+        time.sleep(.02)
+        observed = manager.inspect(process_id)
+    assert observed.get('pid') and observed.get('process_group_id') and observed.get('host_pid')
+    return observed
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='process supervisor requires POSIX process groups')
+def test_control_folder_loss_stops_supervisor_and_command(tmp_path):
+    manager = ManagedProcesses(tmp_path)
+    process_id = 'folder-removal'
+    manager.start([sys.executable, '-c', 'import time; time.sleep(30)'], process_id=process_id)
+    observed = _wait_for_started_process(manager, process_id)
+    host = psutil.Process(observed['host_pid'])
+    command_process = psutil.Process(observed['pid'])
+    snapshot = _process_bindings([host, command_process])
+    folder = manager.folder(process_id)
+    try:
+        shutil.rmtree(folder)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if (not _process_identity_alive(observed['host_pid'], observed['host_created'])
+                    and not _process_identity_alive(observed['pid'], observed['process_created'])
+                    and not _live_group_members(observed['process_group_id'])):
+                break
+            time.sleep(.05)
+        assert not _process_identity_alive(observed['host_pid'], observed['host_created']), 'supervisor survived control-folder removal'
+        assert not _process_identity_alive(observed['pid'], observed['process_created']), 'command survived control-folder removal'
+        assert not _live_group_members(observed['process_group_id']), 'command group member survived control-folder removal'
+        assert not folder.exists()
+    finally:
+        _kill_bound_snapshot(snapshot)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='process supervisor requires POSIX process groups')
+def test_supervisor_interrupt_stops_command_and_records_cancelled(tmp_path):
+    manager = ManagedProcesses(tmp_path)
+    process_id = 'supervisor-interrupt'
+    manager.start([sys.executable, '-c', 'import time; time.sleep(30)'], process_id=process_id)
+    observed = _wait_for_started_process(manager, process_id)
+    host = psutil.Process(observed['host_pid'])
+    command_process = psutil.Process(observed['pid'])
+    snapshot = _process_bindings([host, command_process])
+    try:
+        os.kill(observed['host_pid'], signal.SIGTERM)
+        result = completed(manager, process_id, timeout=12)
+        assert result['status'] == 'cancelled'
+        assert 'Supervisor interrupted' in result.get('error', '')
+        assert not _process_identity_alive(observed['host_pid'], observed['host_created'])
+        assert not _live_group_members(observed['process_group_id'])
+    finally:
+        _kill_bound_snapshot(snapshot)
 
 
 def test_timeout_stops_child_after_parent_exit(tmp_path):
