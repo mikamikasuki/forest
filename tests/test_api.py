@@ -4214,6 +4214,44 @@ def case_resource_revisions_survive_project_roundtrips(client, app):
     legacy = ok(client.post("/api/projects/import", files={"file": ("legacy.zip", output.getvalue(), "application/zip")}))
     check(legacy, 0)
 
+def case_library_reindex_reports_actual_text_coverage(client, app):
+    from services.api.common import project_dir
+
+    project = create(client)
+    library = project_dir(project["id"]) / "library"
+    library.mkdir(parents=True, exist_ok=True)
+    for name, text in [("image.pdf", ""), ("text.pdf", "VISIBLE SOURCE TEXT")]:
+        (library / name).write_bytes(pdf_bytes(text))
+    scan = ok(client.post("/api/library/import", json={
+        "project_id": project["id"],
+        "paper": {"title": "Scan", "pdf_path": "library/image.pdf", "read_scope": "metadata"},
+    }))
+    scanned = ok(client.post(f"/api/library/{scan['id']}/reindex"))
+    assert scanned["data"]["passages"] == []
+    assert scanned["data"]["reading_scope"] == "metadata/abstract"
+    assert scanned["data"]["read_scope"] in ("metadata", "abstract")
+    comparison = ok(client.post("/api/library/compare", json={"ids": [scan["id"]]}))
+    assert comparison["papers"][0]["reading_scope"] == "metadata/abstract"
+
+    paper = ok(client.post("/api/library/import", json={
+        "project_id": project["id"],
+        "paper": {"title": "Text", "pdf_path": "library/text.pdf", "read_scope": "metadata"},
+    }))
+    extracted = ok(client.post(f"/api/library/{paper['id']}/reindex"))
+    assert [row["text"] for row in extracted["data"]["passages"]] == ["VISIBLE SOURCE TEXT"]
+    assert extracted["data"]["reading_scope"] == "fulltext"
+    assert extracted["data"]["read_scope"] == "full_text"
+    comparison = ok(client.post("/api/library/compare", json={"ids": [paper["id"]]}))
+    assert comparison["papers"][0]["reading_scope"] == "fulltext"
+
+    # A later reindex that finds no text must not leave a fulltext claim behind.
+    (library / "text.pdf").write_bytes(pdf_bytes(""))
+    emptied = ok(client.post(f"/api/library/{paper['id']}/reindex"))
+    assert emptied["data"]["passages"] == []
+    assert emptied["data"]["reading_scope"] == "metadata/abstract"
+    assert emptied["data"]["read_scope"] == "metadata"
+
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 
