@@ -211,6 +211,7 @@ def collect_evidence(runs, sources=None, claims=None, *, required_run_ids=None, 
                                        'pointer': pointer, 'value': value, 'evidence_label': 'MEASURED',
                                        'measurement_status': 'reported_by_completed_run'})
     seen_figures = set()
+    reported_selections = []
     for figure in figure_records:
         raw_run_id, raw_figure_id = figure.get('run_id'), figure.get('id')
         if (raw_run_id is None or isinstance(raw_run_id, bool) or not isinstance(raw_run_id, (str, int)) or not str(raw_run_id).strip()
@@ -249,6 +250,14 @@ def collect_evidence(runs, sources=None, claims=None, *, required_run_ids=None, 
             if not isinstance(measured_report, dict):
                 raise ValueError('Figure report must be an object')
             render_metadata.update({key: measured_report[key] for key in ('width_in', 'height_in', 'minimum_font_pt', 'unit', 'uncertainty', 'input_rows', 'plotted_rows', 'evidence_density', 'transformation', 'kind', 'evidence_role') if key in measured_report})
+            if 'selected_record_ids' in measured_report:
+                selected = measured_report['selected_record_ids']
+                if (not isinstance(selected, list) or not selected
+                        or any(not isinstance(identifier, str) or not identifier.strip() for identifier in selected)
+                        or len(set(selected)) != len(selected)):
+                    raise ValueError('Figure report selected record IDs must be unique nonempty strings')
+                render_metadata['selected_record_ids'] = list(selected)
+                reported_selections.append((figure_id, selected))
         seen_figures.add(figure_id)
         bundle['figures'].append({'id': figure_id, 'run_id': run_id, 'path': str(path.relative_to(directory)),
                                   'directory': str(directory), 'caption': str(figure.get('caption', '')),
@@ -309,7 +318,14 @@ def collect_evidence(runs, sources=None, claims=None, *, required_run_ids=None, 
         resolved_claims.append(item)
     bundle['claims'] = validate_claims(resolved_claims, available)
     from research.analysis.presentation import attach_statistical_evidence
-    return attach_statistical_evidence(bundle)
+    bundle = attach_statistical_evidence(bundle)
+    if reported_selections:
+        statistics = bundle.get('statistics') or {}
+        available_records = {record.get('id') for record in [*statistics.get('records', []), *statistics.get('comparisons', [])]}
+        for figure_id, selected in reported_selections:
+            if not set(selected) <= available_records:
+                raise ValueError(f'Figure {figure_id} report selected record IDs must reference computed statistical records')
+    return bundle
 
 
 def metric_layout(value, tokens, pointer=''):
