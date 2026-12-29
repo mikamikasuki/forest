@@ -195,6 +195,21 @@ def render_statistical_plot(output_dir, data, style=None, kind='bar'):
     from matplotlib.colors import is_color_like
     if not isinstance(palette, list) or not palette or any(not is_color_like(color) for color in palette):
         raise ValueError('Statistical palettes must contain valid colors')
+    # Multiple checkpoints are distinct measured comparisons. Label each row
+    # with its coordinate and the panel with the measured axis definition.
+    forest_checkpoints = kind == 'forest' and len({_key(record.get('x')) for record in records}) > 1
+    if forest_checkpoints:
+        axis = result.get('axes', {}).get('x', {})
+        axis_label = axis.get('label')
+        if not isinstance(axis_label, str) or not axis_label.strip():
+            raise ValueError('Multiple forest checkpoints require a named measured x variable')
+        if any(isinstance(record.get('x'), bool) or not isinstance(record.get('x'), (int, float))
+               or not math.isfinite(record['x']) for record in records):
+            raise ValueError('Multiple forest checkpoints require finite numeric x values')
+        if axis.get('unit'):
+            axis_unit = ' (' + str(axis['unit']) + ')'
+        else:
+            axis_unit = ''
     groups = defaultdict(list)
     for record in records:
         facet = (record['dataset'], _key(record.get('condition')))
@@ -226,7 +241,8 @@ def render_statistical_plot(output_dir, data, style=None, kind='bar'):
     legend_wrap = max(10, int(width * 72 / legend_columns / (font * .55) - 6))
     legend_line_count = max(len(textwrap.wrap(labels.get(method, method), legend_wrap)) for method in methods)
     legend_height = legend_rows * legend_line_count * font / 72 * 1.5 + .1 if kind in ('line', 'scatter', 'forest') else 0
-    cell_height = max(2.0, .38 * max(len(items) for items in groups.values()) + 1.0) if kind == 'forest' else 2.25
+    row_height = .5 if forest_checkpoints else .38
+    cell_height = max(2.0, row_height * max(len(items) for items in groups.values()) + 1.0) if kind == 'forest' else 2.25
     if kind == 'heatmap':
         cell_height = max(2.25, .62 * max(len({item['dataset'] for item in values}) for values in groups.values()) + 1.0)
     height = max(supplied_height, rows * cell_height + legend_height + note_height + .6)
@@ -245,6 +261,8 @@ def render_statistical_plot(output_dir, data, style=None, kind='bar'):
                 if condition_value not in (None, '', 'default'):
                     heading += ' · ' + (', '.join(f'{key}={value}' for key, value in condition_value.items())
                                       if isinstance(condition_value, dict) else str(condition_value))
+                if forest_checkpoints:
+                    heading += f' · {axis_label}{axis_unit}'
                 if len(groups) > 1:
                     heading = '(' + chr(97 + panel) + ') ' + heading
                 ax.set_title(textwrap.fill(heading, max(18, int(width / columns * 9))), loc='left', fontsize=font, pad=9)
@@ -327,8 +345,13 @@ def render_statistical_plot(output_dir, data, style=None, kind='bar'):
                         ax.plot(item['improvement'], index, marker=MARKERS[method_order.index(method) % len(MARKERS)],
                                 color=colors[method], markersize=4)
                         displayed.append(item)
-                    ax.set_yticks(range(len(items)), [textwrap.fill(labels.get(item['candidate'], item['candidate']), 16) + '\nvs ' + textwrap.fill(labels.get(item['baseline'], item['baseline']), 16)
-                                  for item in items])
+                    row_labels = [textwrap.fill(labels.get(item['candidate'], item['candidate']), 16) + '\nvs ' + textwrap.fill(labels.get(item['baseline'], item['baseline']), 16)
+                                  for item in items]
+                    if forest_checkpoints:
+                        row_labels = [label + '\n' + str(item['x']) for label, item in zip(row_labels, items)]
+                        if len(set(row_labels)) != len(row_labels):
+                            raise ValueError('Forest checkpoint panels require distinguishable paired comparisons')
+                    ax.set_yticks(range(len(items)), row_labels)
                     ax.invert_yaxis()
                     ax.axvline(0, color='#777777', linestyle='--', linewidth=.8)
                     ax.set_xlabel(style.get('xlabel', 'Paired improvement' + (' (' + str(unit) + ')' if unit else '') + ' →'))
