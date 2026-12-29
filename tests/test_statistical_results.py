@@ -817,3 +817,67 @@ def test_legacy_brier_direction_guard_keeps_other_conditions_and_x_separate():
     assert result['comparisons'][0]['improvement'] == .8
     assert result['comparisons'][0]['condition'] == 'C'
     assert result['comparisons'][0]['x'] == 10
+
+
+def test_blank_object_identities_cannot_create_independent_units():
+    rows = [{'dataset': 'D', 'method': 'A', 'metric': 'score', 'unit_id': unit, 'value': value}
+            for unit, value in [('u1', 1), (' ', 10), ('  ', 10)]]
+    with pytest.raises(ValueError, match='unit_id.*blank'):
+        build_statistical_results([explicit(rows, uncertainty={
+            'type': 'bootstrap', 'unit': 'unit_id', 'independent': True, 'samples': 100})])
+
+
+@pytest.mark.parametrize('blank', ['', ' \t\n', '\u00a0\u2003'])
+@pytest.mark.parametrize(('axis', 'field'), [('seed', 'seed'), ('unit_id', 'unit_id'),
+                                             ('unit_id', 'seed'), ('seed', 'unit_id')])
+def test_explicit_observation_rejects_blank_sampling_identities(blank, axis, field):
+    row = {'dataset': 'D', 'method': 'A', 'metric': 'score', 'value': 1, axis: 0, field: blank}
+    with pytest.raises(ValueError, match=field + '.*blank'):
+        build_statistical_results([explicit([row], uncertainty={'type': 'sd', 'unit': axis})])
+
+
+@pytest.mark.parametrize('blank', ['', ' \t\n', '\u00a0\u2003'])
+def test_legacy_observation_rejects_blank_seed_identity(blank):
+    run = {'id': 'r', 'metrics': {'per_seed': [
+        {'dataset': 'D', 'method': 'A', 'seed': blank, 'accuracy': .8}]}}
+    with pytest.raises(ValueError, match='seed.*blank'):
+        build_statistical_results([run])
+
+
+@pytest.mark.parametrize('axis', ['seed', 'unit_id'])
+@pytest.mark.parametrize('optional_null', [False, True])
+def test_observation_preserves_distinct_nonblank_identities(axis, optional_null):
+    ids = [0, '0', '001', ' x ', 'x']
+    optional = 'unit_id' if axis == 'seed' else 'seed'
+    rows = [{'dataset': 'D', 'method': 'A', 'metric': 'score', 'value': index, axis: identity}
+            for index, identity in enumerate(ids)]
+    if optional_null:
+        for row in rows:
+            row[optional] = None
+    record = build_statistical_results([explicit(rows, uncertainty={
+        'type': 'bootstrap', 'unit': axis, 'independent': True, 'samples': 100})])['records'][0]
+    assert record['n_units'] == record['n_observations'] == 5
+    assert record['n_seeds'] == (5 if axis == 'seed' else 0)
+    assert record['estimate'] == 2
+    assert len(record['source_locations']) == 5
+
+
+def test_legacy_observation_preserves_distinct_nonblank_seed_identities():
+    ids = [0, '0', '001', ' x ', 'x']
+    run = {'id': 'r', 'metrics': {'per_seed': [
+        {'dataset': 'D', 'method': 'A', 'seed': identity, 'accuracy': index / 4}
+        for index, identity in enumerate(ids)]}}
+    record = build_statistical_results([run])['records'][0]
+    assert record['n_units'] == record['n_seeds'] == record['n_observations'] == 5
+    assert record['estimate'] == .5
+    assert len(record['source_locations']) == 5
+
+
+def test_single_nonblank_object_identity_has_no_interval():
+    row = {'dataset': 'D', 'method': 'A', 'metric': 'score', 'unit_id': ' u1 ', 'value': 1}
+    record = build_statistical_results([explicit([row], uncertainty={
+        'type': 'bootstrap', 'unit': 'unit_id', 'independent': True, 'samples': 100})])['records'][0]
+    assert record['n_units'] == 1 and record['estimate'] == 1
+    assert record['sd'] is record['ci_low'] is record['ci_high'] is None
+    with pytest.raises(ValueError, match='seed or unit_id'):
+        build_statistical_results([explicit([{key: value for key, value in row.items() if key != 'unit_id'}])])
