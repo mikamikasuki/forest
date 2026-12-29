@@ -210,6 +210,20 @@ For an explicit Agent budget update during resume, use `--budget-file agent-budg
 
 Ctrl+C exits client observation with code 130. It does not issue a cancellation request. Use `run cancel` or `research stop` to stop backend work. Ctrl+C in the foreground `serve` process stops its API/worker process group; use that only when stopping the service is intended.
 
+## Live progress and optional narration
+
+Use the selected project in a running service:
+
+```sh
+forest progress show --json
+forest report show --json
+forest report settings --json
+```
+
+`progress show` reads deterministic progress and observation health without a model call. `report show` reads the latest narration job; `report settings` reads narration settings and usage. These reads do not trigger narration. `report refresh` explicitly requests narration and can consume provider quota.
+
+See [live progress and source inspection](LIVE_REPORTING.md#headless-use) for source inspection, configuration and refresh examples.
+
 ## Research controller
 
 ```sh
