@@ -1,5 +1,6 @@
 """Scientific revisions preserve runs and never restart project accounting."""
 from copy import deepcopy
+from datetime import datetime, timezone
 from sqlalchemy import select
 from services.api.db import Branch, Node, TaskRun, asdict, uid
 from services.api.common import error, emit
@@ -189,7 +190,7 @@ def _known_feedback(session, row):
     return list(dict.fromkeys(feedback))
 
 
-def bind_evaluation_context(session, project, config):
+def bind_evaluation_context(session, project, config, *, dispatch=False):
     version_id=config.get('evaluation_protocol_version_id')
     if not version_id: return config
     row=session.get(EvaluationProtocolVersion,version_id)
@@ -199,7 +200,29 @@ def bind_evaluation_context(session, project, config):
     feedback=_known_feedback(session,row)
     declaration=deepcopy(config.get('comparison_signature') or {})
     declaration['evaluation_protocol']={'id':row.protocol_id,'revision':row.revision,'definition':deepcopy(row.definition)}
-    return {**config,'comparison_signature':declaration,'evaluation_context':{
+    context={
         'protocol_version_id':row.id,'protocol_id':row.protocol_id,'protocol_revision':row.revision,
         'classification': _effective_classification(row.classification, feedback, _evaluation_scope(row.definition)),
-        'feedback_run_ids':feedback}}
+        'feedback_run_ids':feedback}
+    if dispatch:
+        # The enqueue context is provisional. If feedback was recorded before
+        # this run actually started, keep the requested protocol binding but
+        # record the classification transition for audit.
+        previous=config.get('evaluation_context')
+        if isinstance(previous,dict) and (
+                previous.get('protocol_version_id')!=context['protocol_version_id'] or
+                previous.get('protocol_revision')!=context['protocol_revision'] or
+                previous.get('classification')!=context['classification'] or
+                list(previous.get('feedback_run_ids') or [])!=context['feedback_run_ids']):
+            history=list(previous.get('dispatch_history') or [])
+            history.append({
+                'from_protocol_version_id':previous.get('protocol_version_id'),
+                'to_protocol_version_id':context['protocol_version_id'],
+                'from_classification':previous.get('classification'),
+                'to_classification':context['classification'],
+                'from_feedback_run_ids':list(previous.get('feedback_run_ids') or []),
+                'to_feedback_run_ids':context['feedback_run_ids'],
+                'reason':'evaluation_context_rebound_at_dispatch',
+                'recorded_at':datetime.now(timezone.utc).isoformat()})
+            context['dispatch_history']=history
+    return {**config,'comparison_signature':declaration,'evaluation_context':context}
