@@ -137,6 +137,64 @@ def case_project_request_id_replay_covers_non_configuration_edits(client, app):
     assert ok(client.get(f"/api/projects/{project['id']}"))['name'] == 'First name'
 
 
+def case_run_request_id_rejects_changed_parameters(client, app):
+    project = create(client)
+    node = add_node(client, project, instructions='Print a value')
+    url = f"/api/nodes/{node['id']}/run"
+
+    def submit(value, **extra):
+        return client.post(url, json={'request_id': 'fixed', 'config': {
+            'kind': 'command', 'command': [sys.executable, '-c', f'print({value})'], **extra}})
+
+    env = {'TOKEN': 'first-value'}
+    first = ok(submit(11, env=env))
+    assert ok(submit(11, env=env))['id'] == first['id']
+    for changed in (submit(99, env=env), submit(11, env=env, timeout=5), submit(11), submit(11, env={'TOKEN': 'other'})):
+        assert changed.status_code == 409
+        assert changed.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+    # Editing the node does not change what the accepted request asked for.
+    ok(client.patch(f"/api/nodes/{node['id']}", json={'instructions': 'Print another value'}))
+    assert ok(submit(11, env=env))['id'] == first['id']
+    # The run was accepted through one route; the project-wide selection route shares its identity.
+    selected = client.post(f"/api/projects/{project['id']}/runs/selected", json={
+        'request_id': 'fixed', 'node_ids': [node['id']], 'config': {'command': ['true']}})
+    assert selected.status_code == 409
+
+    runs = ok(client.get(f"/api/projects/{project['id']}/runs"))
+    assert [run['id'] for run in runs] == [first['id']]
+    assert runs[0]['config']['command'][-1] == 'print(11)'
+    # Views redact the environment from the configuration; the record must not repeat it.
+    assert 'first-value' not in json.dumps(runs[0]['resource'])
+
+
+def case_generic_request_id_rejects_changed_parameters(client, app):
+    project = create(client)
+
+    def submit(path='/api/research/ideas', **fields):
+        return client.post(path, json={'project_id': project['id'], 'request_id': 'fixed', **fields})
+
+    first = ok(submit(topic='baseline'))
+    assert ok(submit(topic='baseline'))['id'] == first['id']
+    assert submit(topic='other').status_code == 409
+    assert submit('/api/reviews', topic='baseline').json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+
+    # A run without a recorded intent, saved by an earlier version, still replays.
+    from services.api.db import Session, TaskRun
+    with Session.begin() as session:
+        run = session.get(TaskRun, first['id'])
+        run.resource = {key: value for key, value in run.resource.items() if key != 'request_intent'}
+    assert ok(submit(topic='other'))['id'] == first['id']
+
+
+def case_compile_request_replays_after_manuscript_edit(client, app):
+    project = create(client)
+    paper = ok(client.get(f"/api/papers/{project['id']}"))
+    url = f"/api/papers/{paper['id']}"
+    first = ok(client.post(url + '/compile', json={'request_id': 'compile'}))
+    ok(client.patch(url, json={'title': 'Edited title'}))
+    assert ok(client.post(url + '/compile', json={'request_id': 'compile'}))['id'] == first['id']
+
+
 def case_project_configuration_receipt_excludes_transition_provenance(client, app):
     project = create(client)
     response = ok(client.patch(f"/api/projects/{project['id']}", json={

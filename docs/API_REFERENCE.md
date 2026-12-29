@@ -115,9 +115,12 @@ manuscript and invalidate its previous layout/compilation state.
 Graph command receipts are deduplicated by `(project_id, request_id)` before a
 new command is applied. Batch commands use the same receipt namespace. Generic
 scheduler submissions also use project request IDs. Keep an ID for transport
-retries of the same submission and use a fresh ID for changed intent. Some
-handlers compare payloads on replay (repository, verifier and layout submission);
-do not assume every generic task checks payload equality. Idea adoption uses an
+retries of the same submission and use a fresh ID for changed intent. A run
+submission that repeats an ID with different parameters is rejected with
+`409 REQUEST_ID_CONFLICT` (`REQUEST_CONFLICT` for layout) and leaves the original
+run unchanged. Only what the client sent is compared, except `expected_revision`,
+so a retry still replays after the node, paper or figure was edited. Runs saved
+before this check was added replay without it. Idea adoption uses an
 adoption receipt prefix. Node PATCH creates its own request ID and is not a
 client-controlled idempotent graph-command replay.
 
@@ -2419,7 +2422,7 @@ Body: `application/json`: `RunRequest`; required.
 
 Success `200`: `application/json`: `Run or SelectedRunCollection`.
 
-Known domain failures: `400` Scheduling/input errors; `404` NOT_FOUND; `409` Submission/revision conflicts; `422` PROVIDER_SELECTION_REQUIRED.
+Known domain failures: `400` Scheduling/input errors; `404` NOT_FOUND; `409` REQUEST_ID_CONFLICT or submission/revision conflicts; `422` PROVIDER_SELECTION_REQUIRED.
 
 #### `GET /api/projects/{ident}/runs`
 
