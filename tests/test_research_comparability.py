@@ -362,3 +362,58 @@ def test_actual_http_comparison_rejects_missing_metadata_and_cross_project_ids(t
         audit=harness.request('GET',f"/api/projects/{guarded['id']}/publication")
         assert audit['ready'] and [item['run_id'] for item in audit['independent_verification']]==[newer['id']]
     finally:harness.cleanup()
+
+
+def test_http_compare_uses_service_verification_for_independent_confirmation(tmp_path):
+    import os
+    from pathlib import Path
+    script = '''
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+from services.api.main import app
+from services.api.db import Project, Session, TaskRun
+
+with TestClient(app) as client:
+    with Session.begin() as session:
+        project = Project(name='Independent comparison', goal='Compare verified runs',
+                          config={'objective': {'metric': 'score', 'direction': 'max'}})
+        session.add(project)
+        session.flush()
+        signature = {'dataset': 'D', 'dataset_version': '1', 'split': 'test',
+                     'evaluation_protocol': {'id': 'fixed', 'revision': 1,
+                                             'definition': {'dataset': 'D', 'split': 'test'}},
+                     'metric': 'score', 'statistical_unit': 'arithmetic-case',
+                     'budget': {'evaluations': 5}}
+        run_ids = []
+        for index in range(2):
+            context = {'protocol_version_id': 'version-1', 'classification': 'independent_confirmation',
+                       'feedback_run_ids': []}
+            run = TaskRun(project_id=project.id, request_id=f'verified-{index}', kind='command',
+                          status='completed', metrics={'score': 55},
+                          config={'kind': 'experiment', 'comparison_signature': signature,
+                                  'evaluation_protocol_version_id': 'version-1',
+                                  'evaluation_context': context})
+            session.add(run)
+            session.flush()
+            run_ids.append(run.id)
+    verification = patch('services.api.verification.verification_for_run',
+                         return_value={'verification_status': 'accepted'})
+    coverage = patch('services.api.verification.numerical_coverage_for_run',
+                     return_value={'ready': True, 'verification_status': 'accepted'})
+    with verification, coverage:
+        response = client.post('/api/experiments/compare', json={'run_ids': run_ids})
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report['comparison_status'] == 'directly_comparable', report
+    assert report['evaluation_classification'] == 'independent_confirmation', report
+    assert report['held_out_confirmation_eligible'], report
+    assert report['independent_held_out_confirmation'], report
+    assert all(row['verification_status'] == 'accepted' and
+               row['numerical_verification']['ready'] for row in report['runs']), report
+'''
+    env={**os.environ,'FOREST_DATABASE_URL':'sqlite:///'+str(tmp_path/'api.db'),
+         'FOREST_DATA_DIR':str(tmp_path/'data'),'FOREST_MODEL':'',
+         'PYTHONPATH':str(Path(__file__).resolve().parents[1])}
+    result=subprocess.run([sys.executable,'-c',script],cwd=Path(__file__).resolve().parents[1],
+                          env=env,capture_output=True,text=True,timeout=60)
+    assert result.returncode==0,result.stdout+result.stderr
