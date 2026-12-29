@@ -105,7 +105,8 @@ def test_global_flags_work_at_each_command_level(arguments, capsys):
 
 def test_init_transmits_goal_mode_and_explicit_budgets_and_binds(tmp_path, capsys):
     goal = tmp_path / "goal.md"
-    goal.write_text("Compare measured integration errors.\n保留原始测量。", encoding="utf-8")
+    goal_text = "Compare measured integration errors.\n保留原始测量。"
+    goal.write_text(goal_text, encoding="utf-8")
     budget = {"allow_paid": False, "max_runs": 4, "seconds": 60}
     config = {"publication_profile": {"id": "operational"}}
     scenario = HTTPScenario(lambda call: {"id": "created", **call["body"]}
@@ -113,7 +114,7 @@ def test_init_transmits_goal_mode_and_explicit_budgets_and_binds(tmp_path, capsy
     assert scenario.execute(["--json", "init", "--name", "Measurement", "--goal-file", str(goal),
                              "--mode", "manual", "--budget-file", object_file(tmp_path, "budget.json", budget),
                              "--config-file", object_file(tmp_path, "project.json", config)]) == 0
-    assert scenario.calls[0]["body"] == {"name": "Measurement", "goal": goal.read_text(),
+    assert scenario.calls[0]["body"] == {"name": "Measurement", "goal": goal_text,
                                          "description": "", "mode": "manual", "budget": budget, "config": config}
     binding = json.loads((tmp_path / ".forest/project.json").read_text())
     assert binding == {"endpoint": "http://127.0.0.1:8000", "project_id": "created"}
