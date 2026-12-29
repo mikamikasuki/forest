@@ -269,6 +269,40 @@ def case_library_reindex_replaces_passage_rows(client, app):
         monkeypatch.undo()
 
 
+def case_library_passage_patch_updates_indexed_rows(client, app):
+    from services.api.db import Session, SourcePassage
+    from sqlalchemy import select
+
+    project = create(client)
+    source = ok(client.post("/api/library/import", json={
+        "project_id": project["id"],
+        "paper": {"title": "Edited source", "passages": [
+            {"id": "p1", "page": 1, "text": "Old evidence"},
+        ]},
+    }))
+    endpoint = f"/api/library/{source['id']}"
+    assert [row["data"]["text"] for row in ok(client.get(endpoint + "/passages"))] == [
+        "Old evidence",
+    ]
+
+    patched = ok(client.patch(endpoint, json={
+        "expected_revision": source["revision"],
+        "data": {"passages": [{"id": "p1", "page": 1, "text": "New evidence"}]},
+    }))
+    assert patched["data"]["passages"][0]["text"] == "New evidence"
+    indexed = ok(client.get(endpoint + "/passages"))
+    assert [row["data"]["text"] for row in indexed] == ["New evidence"]
+    assert indexed[0]["data"]["id"] == "p1"
+    with Session() as session:
+        rows = [
+            row for row in session.scalars(select(SourcePassage).where(
+                SourcePassage.project_id == project["id"]))
+            if row.data.get("paper_id") == source["id"]
+        ]
+        assert len(rows) == 1
+        assert rows[0].data["text"] == "New evidence"
+
+
 def case_library_pdf_upload_invalidates_replaced_source(client, app):
     from services.api.common import project_dir
     from services.api.db import Session, SourcePaper, SourcePassage
