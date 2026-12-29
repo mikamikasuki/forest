@@ -127,6 +127,30 @@ def test_object_rows_require_an_explicit_sampling_unit():
         build_statistical_results([explicit(rows)])
 
 
+@pytest.mark.parametrize('identity', [
+    {'unit_id': ' '},
+    {'unit_id': '  '},
+    {'unit_id': 'u1', 'seed': ' '},
+    {'seed': '  '},
+])
+def test_blank_seed_or_unit_identity_is_rejected(identity):
+    row = {'dataset': 'D', 'method': 'A', 'metric': 'score', 'value': 10, **identity}
+    with pytest.raises(ValueError, match='must not be blank'):
+        build_statistical_results([explicit([row], uncertainty={
+            'type': 'bootstrap', 'unit': 'unit_id', 'independent': True, 'samples': 100})])
+
+
+def test_nonblank_unit_identities_are_preserved_verbatim():
+    rows = [
+        {'dataset': 'D', 'method': 'A', 'metric': 'score', 'unit_id': ' u1 ', 'value': 1},
+        {'dataset': 'D', 'method': 'A', 'metric': 'score', 'unit_id': 'u1', 'value': 10},
+    ]
+    row = build_statistical_results([explicit(rows, uncertainty={
+        'type': 'bootstrap', 'unit': 'unit_id', 'independent': True, 'samples': 100})])['records'][0]
+    assert row['n_units'] == 2
+    assert row['estimate'] == 5.5
+
+
 def test_unit_weighting_is_equal_not_accidental_row_weighting():
     rows = [{'dataset': 'D', 'method': 'A', 'metric': 'score', 'unit_id': 'p1', 'seed': 0, 'value': 0},
             {'dataset': 'D', 'method': 'A', 'metric': 'score', 'unit_id': 'p1', 'seed': 1, 'value': 0},
