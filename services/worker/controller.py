@@ -142,7 +142,7 @@ def advance_projects():
             periodic=health['settings']['enabled'] and len(set(real_runs)-last_reviewed)>=health['settings']['review_every_runs']
             if review_run and review_run.status=='completed' and not route_state.get('consumed'):
                 report=review_run.metrics
-                current=route_review_current(p,report)
+                current=route_review_current(p,report,graph['branches'])
                 route_state={**route_state,'consumed':True,'covered_run_ids':report.get('reviewed_run_ids',[]),
                              'handled_run_ids':route_state.get('trigger_run_ids',[]),'current':current}
                 control=route_review_transition({**control,'route_review':route_state},report,current)
