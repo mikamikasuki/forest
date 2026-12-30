@@ -526,7 +526,7 @@ def enqueue_selected(s, node_ids, request_id=None, overrides=None):
                 dependencies.append(created[edge['source']].id)
             else:
                 parent = get(s, Node, edge['source'])
-                previous = _current_producer_run(s, parent)
+                previous = _current_producer_run(s, parent, allow_configuration_change=n.type == 'verification')
                 dependencies.append(previous.id)
         cfg = dict(overrides or {})
         kind = cfg.get('kind') or n.config.get('kind')
@@ -537,9 +537,9 @@ def enqueue_selected(s, node_ids, request_id=None, overrides=None):
     return list(created.values())
 
 
-def _current_producer_run(s, parent):
+def _current_producer_run(s, parent, allow_configuration_change=False):
     previous = s.scalar(select(TaskRun).where(TaskRun.node_id == parent.id, TaskRun.status == 'completed', TaskRun.node_revision == parent.revision).order_by(TaskRun.created_at.desc(), TaskRun.id.desc()))
-    if previous and (previous.resource or {}).get('configuration_changed_after_execution'):
+    if previous and not allow_configuration_change and (previous.resource or {}).get('configuration_changed_after_execution'):
         error('INPUT_UNAVAILABLE', f'Input node {parent.title} has no current completed run', 409,
               'The producer run configuration changed after execution; rerun it before consuming its output.')
     if not previous or previous.node_revision != parent.revision or parent.extra.get('results_current') is False:
