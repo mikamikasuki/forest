@@ -232,7 +232,7 @@ def check_paper(directory, source_name="paper.tex"):
                 if not metric_file.is_relative_to(directory.resolve()):
                     raise ValueError('Metric file must be within the paper bundle')
                 value = resolve_pointer(load_metrics_json(metric_file), binding['pointer'])
-                if value != binding["value"]:
+                if isinstance(value, bool) or isinstance(binding["value"], bool) or value != binding["value"]:
                     issues.append({"code": "stale_metric", "message": binding["macro"], "expected": value, "bound": binding["value"]})
                 if 'display' in binding:
                     literal = '\\newcommand{\\' + binding['macro'] + '}{' + binding['display'] + '}'
