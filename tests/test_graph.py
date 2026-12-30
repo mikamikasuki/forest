@@ -45,6 +45,10 @@ INVALID_SHAPES = (
     + [("edit_node", {"params": {"patch": {"branch_id": value}}}, "params.patch.branch_id")
        for value in [[], {}, None, True]]
     + [("edit_node", {"params": {"branch_id": []}}, "params.branch_id")]
+    + [("edit_node", {"params": {field: value}}, "params." + field)
+       for field in ["title", "instructions"] for value in [None, 5, True, [], {}]]
+    + [("edit_node", {"params": {"patch": {field: value}}}, "params.patch." + field)
+       for field in ["title", "instructions"] for value in [None, 5, True, [], {}]]
 )
 
 

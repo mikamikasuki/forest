@@ -94,6 +94,31 @@ def case_delete_reconnect_preserves_file_producer_in_run_to_here(client, app):
     assert runs[1]["dependencies"] == [runs[0]["id"]]
 
 
+def case_edit_node_rejects_nontext_fields(client, app):
+    project = create(client)
+    node = add_node(client, project, instructions="Retain this instruction")
+    url = f"/api/nodes/{node['id']}"
+    before = graph(client, project)
+    for field in ("title", "instructions"):
+        for value in (None, 5, True, [], {}):
+            response = client.patch(url, json={
+                "expected_revision": before["revision"], field: value,
+            })
+            assert response.status_code == 422, response.text[:2000]
+            detail = response.json()["detail"]
+            assert detail["code"] == "invalid_command"
+            assert f"params.{field}" in detail["message"]
+            assert detail["retryable"] is False
+            assert graph(client, project) == before
+    ok(client.patch(url, json={
+        "expected_revision": before["revision"],
+        "title": "Revised title", "instructions": "",
+    }))
+    edited = ok(client.get(url))
+    assert edited["title"] == "Revised title"
+    assert edited["instructions"] == ""
+
+
 def case_bootstrap_and_persistence(client, app):
     health = ok(client.get("/api/health"))
     assert health["database"] == "sqlite"
