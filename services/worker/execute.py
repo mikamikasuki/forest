@@ -775,7 +775,8 @@ def execute(run_id):
             else: raise ValueError('Multiple-run statistical plots require identified statistics.observations or per_seed results in their metric artifacts')
         else: raise ValueError('Choose real completed runs or explicitly imported figure data')
         target=output/'figure'; selection=None
-        custom_code=fig.get('code') and fig.get('code_origin')!='renderer'
+        from research.figures.code_trust import require_trusted_custom_code
+        custom_code=require_trusted_custom_code(fig)
         provider=config.get('provider_snapshot')
         if fig.get('kind')=='method' and not data.get('nodes'):
             if not provider: raise ValueError('Supply method nodes/edges or connect the Method Illustrator model')

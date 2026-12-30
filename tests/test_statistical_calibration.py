@@ -6,6 +6,7 @@ import pytest
 from pypdf import PdfReader
 from scipy import stats
 
+from research.analysis.statistics import scores
 from research.figures.calibration import _build_calibration, render_calibration
 from research.figures.render import render_figure
 
@@ -131,6 +132,38 @@ def test_probability_one_enters_final_bin_without_loss():
     _, report, _ = _build_calibration(rows)
     assert report['per_seed_bins'][-1]['count'] == 1
     assert report['aggregate_bins'][-1]['x']['estimate'] == 1
+
+
+@pytest.mark.parametrize('bins', [3, 7, 10, 50])
+def test_equal_width_bins_agree_at_probability_boundaries(bins):
+    probabilities, expected = [0., 1.], [0, bins - 1]
+    for index in range(1, bins):
+        edge = index / bins
+        probabilities.extend([np.nextafter(edge, 0.), edge, np.nextafter(edge, 1.)])
+        expected.extend([index - 1, index, index])
+    labels = [i % 2 for i in range(len(probabilities))]
+    rows = [{'dataset': 'D', 'method': 'A', 'seed': 0, 'sample_id': str(i),
+             'y_true': label, 'probability': probability}
+            for i, (label, probability) in enumerate(zip(labels, probabilities))]
+    _, report, _ = _build_calibration(rows, {'bins': bins})
+    expected_ece = 0.
+    for entry in report['per_seed_bins']:
+        positions = [i for i, member in enumerate(expected) if member == entry['bin']]
+        assert entry['source_rows'] == positions
+        if positions:
+            expected_ece += len(positions) / len(rows) * abs(
+                np.mean([labels[i] for i in positions]) -
+                np.mean([probabilities[i] for i in positions]))
+    assert scores(labels, probabilities, bins=bins)['ece'] == pytest.approx(expected_ece)
+    assert report['per_seed_metrics'][0]['ece'] == pytest.approx(expected_ece)
+
+
+def test_custom_calibration_edges_remain_user_defined():
+    rows = [{'dataset': 'D', 'method': 'A', 'seed': 0, 'y_true': i % 2,
+             'probability': probability}
+            for i, probability in enumerate([0., .15, .25, .5, .9, 1.])]
+    _, report, _ = _build_calibration(rows, {'bin_edges': [0., .25, .9, 1.]})
+    assert [entry['source_rows'] for entry in report['per_seed_bins']] == [[0, 1], [2, 3], [4, 5]]
 
 
 @pytest.mark.parametrize('probability', [float('nan'), float('inf'), -.01, 1.01, True])

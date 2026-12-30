@@ -30,7 +30,9 @@ def scores(y, probability, bins=10):
     if len(y) == 0 or not np.isfinite(p).all() or not np.isin(y, [0, 1]).all() or np.any((p < 0) | (p > 1)):
         raise ValueError("Binary labels and finite probabilities in [0, 1] are required")
     safe = np.clip(p, 1e-15, 1 - 1e-15)
-    membership = np.minimum((p * bins).astype(int), bins - 1)
+    # Use the same equal-width edges as the calibration plot, including rounded boundaries.
+    edges = np.arange(bins + 1, dtype=float) / bins
+    membership = np.minimum(np.searchsorted(edges, p, side='right') - 1, bins - 1)
     ece = sum(float(np.sum(membership == b)) / len(y) * abs(float(y[membership == b].mean()) - float(p[membership == b].mean())) for b in range(bins) if np.any(membership == b))
     return {"brier": float(np.mean((p - y) ** 2)), "log_loss": float(-np.mean(y * np.log(safe) + (1 - y) * np.log1p(-safe))), "accuracy": float(np.mean((p >= 0.5) == y)), "auc": float(roc_auc_score(y, p)) if len(np.unique(y)) == 2 else None, "ece": ece, "prevalence": float(y.mean()), "n": len(y)}
 

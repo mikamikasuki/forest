@@ -141,7 +141,7 @@ def _edges(style):
         count = style.get('bins', 10)
         if isinstance(count, bool) or not isinstance(count, int) or not 2 <= count <= 50:
             raise ValueError('Calibration bin count must be an integer between two and fifty')
-        return np.linspace(0, 1, count + 1)
+        return np.arange(count + 1, dtype=float) / count
     if not isinstance(supplied, list) or len(supplied) < 3 or any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in supplied):
         raise ValueError('Calibration bin edges must be finite numbers')
     edges = np.array(supplied, dtype=float)

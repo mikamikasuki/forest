@@ -72,6 +72,21 @@ def test_equal_protocol_definitions_compare_directly_across_administrative_versi
     assert not adaptive['independent_held_out_confirmation']
 
 
+@pytest.mark.parametrize('left,right,same',[
+    ({'precision':True},{'precision':1},False),
+    ({'steps':[{'blind':False}]},{'steps':[{'blind':0}]},False),
+    ({'precision':True},{'precision':True},True),
+    ({'precision':1},{'precision':1.0},True),
+])
+def test_protocol_flags_are_not_numbers(tmp_path,left,right,same):
+    first,second=measured(tmp_path,'a'),measured(tmp_path,'b',True)
+    first['config']['comparison_signature']['evaluation_protocol']={'definition':left}
+    second['config']['comparison_signature']['evaluation_protocol']={'definition':right}
+    assert assess_comparability([first,second])['directly_comparable'] is same
+    rows=compare_trials([first,second],{'metric':'error','direction':'min'})
+    assert [row['disposition'] for row in rows]==['baseline','improved' if same else 'baseline']
+
+
 def test_unbound_caller_evaluation_context_is_only_exploratory(tmp_path):
     first,second=measured(tmp_path,'a'),measured(tmp_path,'b',True)
     for run in (first,second):

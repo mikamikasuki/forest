@@ -127,6 +127,27 @@ def test_plot_rejects_missing_checkpoint_and_seed_axis(tmp_path):
         render_figure(tmp_path / 'seed-axis', plot_data(evidence), {'metric': 'absolute_error', 'xlabel': 'seed'}, 'line')
 
 
+@pytest.mark.parametrize('kind', ['line', 'scatter'])
+@pytest.mark.parametrize('xlabel', ['Elapsed time (milliseconds)', 'Function evaluations (milliseconds)'])
+def test_curve_x_axis_cannot_change_measured_quantity_or_unit(tmp_path, kind, xlabel):
+    evidence = measured_evidence(tmp_path)
+    with pytest.raises(ValueError, match='measured x-axis'):
+        render_figure(tmp_path / 'mislabeled', plot_data(evidence),
+                      {'metric': 'absolute_error', 'xlabel': xlabel}, kind)
+
+
+@pytest.mark.parametrize('kind', ['line', 'scatter'])
+@pytest.mark.parametrize('xlabel', ['Function evaluations', 'function evaluations (count)'])
+def test_curve_x_axis_alias_preserves_measured_unit(tmp_path, kind, xlabel):
+    evidence = measured_evidence(tmp_path)
+    paths = render_figure(tmp_path / 'curve', plot_data(evidence),
+                          {'metric': 'absolute_error', 'xlabel': xlabel}, kind)
+    svg = Path(paths['svg']).read_text()
+    assert 'Function evaluations (count)' in svg
+    report = json.loads(Path(paths['report']).read_text())
+    assert {row['x'] for row in report['displayed_measurements']} == {16, 64, 256}
+
+
 def test_reported_sd_is_descriptive_not_a_confidence_interval():
     assert uncertainty_bounds({'estimate': 3, 'sd': .2, 'uncertainty': {'type': 'reported_sd'}}) == (2.8, 3.2)
 
