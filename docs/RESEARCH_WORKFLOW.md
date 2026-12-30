@@ -136,6 +136,14 @@ Review timing and diagnostic thresholds remain editable in the project configura
 
 The reviewer uses the configured model and shared spending controls. Its advice
 does not change the graph directly or issue an evidence acceptance receipt.
+The review records the versions of the source material it reads and the
+inventory of reviewable branch text files. Adding a new reviewable source or
+result file makes a pending or unconsumed review stale, even if its original
+files are unchanged. The controller revalidates this inventory before acting
+on the review. Files outside the review's source scope (such as hidden
+directories, dependency caches, and unreviewed binary files) do not invalidate
+the review merely by being added. A legacy review without the inventory needs
+a new review before it can guide further execution.
 Paused work, external input and exhausted budgets stay visible for a decision.
 
 ## Scientific decisions and writing
