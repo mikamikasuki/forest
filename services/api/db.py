@@ -220,7 +220,8 @@ def asdict(obj, secrets=False):
 
 def settled_project_elapsed(session, project_id):
     """Elapsed project compute retained independently of removable run history."""
-    row = session.get(ProjectElapsedUsage, project_id)
+    get = getattr(session, "get", None)
+    row = get(ProjectElapsedUsage, project_id) if get is not None else None
     try:
         return max(0.0, float((row.elapsed_seconds if row is not None else 0) or 0))
     except (TypeError, ValueError):
