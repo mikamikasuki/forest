@@ -280,7 +280,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "provider_id": field("string", nullable=True), "tools": array(JSON), "config": J, "enabled": B}),
     "AgentCreate": obj({"name": S, "role": S, "instructions": S,
         "provider_id": field("string", nullable=True), "tools": array(JSON), "config": J, "enabled": B}, ("name", "role")),
-    "CleanupRequest": obj({"days": field("integer", "Terminal runs older than this many days; int conversion, clamped at zero; default 30."),
+    "CleanupRequest": obj({"days": field("integer", "Terminal runs older than this many days; non-negative integer within the supported datetime range; default 30.", minimum=0, default=30),
         "project_id": field("string", "Optional restriction for run cleanup."),
         "clear_edit_history": field("boolean", "Clears graph edit history for ALL projects, independently of project_id.")}),
     "CleanupResult": obj({"deleted_runs": I}, ("deleted_runs",)),
