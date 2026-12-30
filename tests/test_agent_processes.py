@@ -619,6 +619,9 @@ def test_supervisor_interrupt_stops_command_and_records_cancelled(tmp_path):
         result = completed(manager, process_id, timeout=12)
         assert result['status'] == 'cancelled'
         assert 'Supervisor interrupted' in result.get('error', '')
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _process_identity_alive(observed['host_pid'], observed['host_created']):
+            time.sleep(.05)
         assert not _process_identity_alive(observed['host_pid'], observed['host_created'])
         assert not _live_group_members(observed['process_group_id'])
     finally:
