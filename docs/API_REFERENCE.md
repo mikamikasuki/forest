@@ -1446,15 +1446,17 @@ Known domain failures: `404` Project/source unavailable; `409` Revision conflict
 
 #### `GET /api/projects`
 
-Return a bare array ordered by updated_at descending. Optional archived filters the rows; limit is capped at 200 and offset is clamped to zero. Pagination is not wrapped in a total/cursor object.
+Return a bare array ordered by updated_at descending. Optional archived filters the rows; limit must be non-negative and is capped at 200, and offset is clamped to zero. Pagination is not wrapped in a total/cursor object.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |
 | `archived` | query | boolean or null | no |  |
-| `limit` | query | integer | no | Default `100`.  |
+| `limit` | query | integer | no | Default `100`. Maximum number of projects (non-negative), capped at 200. |
 | `offset` | query | integer | no | Default `0`.  |
 
 Success `200`: `application/json`: `Project[]`.
+
+Known domain failures: `422` INVALID_LIMIT.
 
 #### `POST /api/projects`
 
@@ -2423,18 +2425,18 @@ Known domain failures: `400` Scheduling/input errors; `404` NOT_FOUND; `409` Sub
 
 #### `GET /api/projects/{ident}/runs`
 
-Bare Run array, created_at descending; limit capped at 500. include_manuscript_evidence=true adds a readiness result based on each completed experiment/command/agent run's readable numeric metrics artifact.
+Bare Run array, created_at descending; limit must be non-negative and is capped at 500. include_manuscript_evidence=true adds a readiness result based on each completed experiment/command/agent run's readable numeric metrics artifact.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |
 | `ident` | path | string | yes |  |
-| `limit` | query | integer | no | Default `100`. Maximum number of runs, capped at 500. |
+| `limit` | query | integer | no | Default `100`. Maximum number of runs (non-negative), capped at 500. |
 | `offset` | query | integer | no | Default `0`. Number of runs to skip. |
 | `include_manuscript_evidence` | query | boolean | no | Default `False`. Attach manuscript evidence readiness and validation details. |
 
 Success `200`: `application/json`: `Run[]`.
 
-Known domain failures: `404` NOT_FOUND.
+Known domain failures: `404` NOT_FOUND; `422` INVALID_LIMIT.
 
 #### `POST /api/projects/{ident}/runs/selected`
 

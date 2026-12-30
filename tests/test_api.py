@@ -117,6 +117,31 @@ def case_bootstrap_and_persistence(client, app):
     assert client.get(f"/api/projects/{p['id']}").status_code == 404
 
 
+def case_negative_page_limits_reject_unbounded_project_and_run_queries(client, app):
+    from services.api.db import Session, TaskRun
+
+    projects = [create(client) for _ in range(4)]
+    selected = projects[0]
+    with Session.begin() as session:
+        for index in range(4):
+            session.add(TaskRun(project_id=selected['id'], request_id=f'pagination-{index}',
+                                status='completed'))
+
+    for path in ('/api/projects', f"/api/projects/{selected['id']}/runs"):
+        baseline = ok(client.get(path))
+        assert len(baseline) == 4
+        for invalid in (-1, -1000):
+            response = client.get(path, params={'limit': invalid})
+            detail = ok(response, 422)['detail']
+            assert detail['code'] == 'INVALID_LIMIT'
+            assert 'limit' in detail['message']
+            assert detail['retryable'] is False
+
+        assert ok(client.get(path, params={'limit': 0})) == []
+        assert ok(client.get(path, params={'limit': 2})) == baseline[:2]
+        assert ok(client.get(path, params={'limit': 2, 'offset': 2})) == baseline[2:]
+
+
 def case_project_request_id_replay_covers_non_configuration_edits(client, app):
     project = create(client)
     request_id = 'project-name-replay'

@@ -495,7 +495,7 @@ operation("get", "/api/auth/status", "Authentication", "Read owner sign-in state
 operation("get", "/api/health", "System", "Check API and database health",
     "Execute a database SELECT and return status, dialect and API version. This endpoint is public.", ref("Health"), public=True)
 operation("get", "/api/projects", "Projects", "List projects",
-    "Return a bare array ordered by updated_at descending. Optional archived filters the rows; limit is capped at 200 and offset is clamped to zero. Pagination is not wrapped in a total/cursor object.", array(ref("Project")))
+    "Return a bare array ordered by updated_at descending. Optional archived filters the rows; limit must be non-negative and is capped at 200, and offset is clamped to zero. Pagination is not wrapped in a total/cursor object.", array(ref("Project")), errors={422: "INVALID_LIMIT"}, parameters={"limit": "Maximum number of projects (non-negative), capped at 200."})
 operation("post", "/api/projects", "Projects", "Create a project",
     "Create a project and its main workspace/graph. When mode is omitted, use the saved default_mode preference, falling back to assisted if unset or invalid; an explicit mode takes precedence. Return the persisted project; successful creation uses HTTP 200.", ref("Project"))
 operation("get", "/api/projects/{ident}", "Projects", "Read a project",
@@ -561,7 +561,7 @@ operation("post", "/api/branches/{ident}/run", "Runs", "Enqueue a branch executi
 operation("get", "/api/branches/compare", "Graph", "Compare branch workspaces",
     "Require left and right branch IDs in the same project. Return the BranchWorkspace file/config comparison plus full left/right branch records and the combined run list.", obj({"left": ref("Branch"), "right": ref("Branch"), "runs": array(ref("Run"))}, ("left", "right", "runs")), errors={400: "CROSS_PROJECT", 404: "NOT_FOUND"})
 operation("get", "/api/projects/{ident}/runs", "Runs", "List saved project runs",
-    "Bare Run array, created_at descending; limit capped at 500. include_manuscript_evidence=true adds a readiness result based on each completed experiment/command/agent run's readable numeric metrics artifact.", array(ref("Run")), errors={404: "NOT_FOUND"}, parameters={"limit": "Maximum number of runs, capped at 500.", "offset": "Number of runs to skip.", "include_manuscript_evidence": "Attach manuscript evidence readiness and validation details."})
+    "Bare Run array, created_at descending; limit must be non-negative and is capped at 500. include_manuscript_evidence=true adds a readiness result based on each completed experiment/command/agent run's readable numeric metrics artifact.", array(ref("Run")), errors={404: "NOT_FOUND", 422: "INVALID_LIMIT"}, parameters={"limit": "Maximum number of runs (non-negative), capped at 500.", "offset": "Number of runs to skip.", "include_manuscript_evidence": "Attach manuscript evidence readiness and validation details."})
 operation("get", "/api/runs/{ident}", "Runs", "Inspect a run and tool executions",
     "Return RunDetail. Remove config.provider_snapshot and attach tools ordered by created_at; other task-specific configuration keys remain as saved.", ref("RunDetail"), errors={404: "NOT_FOUND"})
 operation("post", "/api/runs/{ident}/{action}", "Runs", "Control a saved run",

@@ -100,6 +100,8 @@ def health():
     return {'status':'ok','database':engine.dialect.name,'version':'0.1.0'}
 @app.get('/api/projects')
 def projects(archived:bool|None=None,limit:int=100,offset:int=0):
+    if limit < 0:
+        error('INVALID_LIMIT', 'limit must be a non-negative integer', 422)
     with Session() as s:
         q=select(Project).order_by(Project.updated_at.desc()).limit(min(limit,200)).offset(max(offset,0))
         if archived is not None: q=q.where(Project.archived==archived)
@@ -358,6 +360,8 @@ def compare_branches(left:str,right:str):
         return {**comparison,'left':asdict(a),'right':asdict(b),'runs':runs}
 @app.get('/api/projects/{ident}/runs')
 def runs(ident:str,limit:int=100,offset:int=0,include_manuscript_evidence:bool=False):
+    if limit < 0:
+        error('INVALID_LIMIT', 'limit must be a non-negative integer', 422)
     with Session() as s:
         get(s,Project,ident)
         records=list(s.scalars(select(TaskRun).where(TaskRun.project_id==ident).order_by(TaskRun.created_at.desc()).limit(min(limit,500)).offset(offset)))
