@@ -277,6 +277,10 @@ class GraphCommandService:
                 invalid(field, "an object")
             if "branch_id" in patch and not identifier(patch["branch_id"]):
                 invalid(field + ".branch_id", "a non-empty branch ID")
+            if operation == "edit_node":
+                for text_field in ("title", "instructions"):
+                    if text_field in patch and not isinstance(patch[text_field], str):
+                        invalid(field + "." + text_field, "a string")
         if operation in {"add_dependency", "remove_dependency"}:
             for index, key in enumerate(("source", "target")):
                 value = params[key] if key in params else (targets[index] if len(targets) > index else None)
