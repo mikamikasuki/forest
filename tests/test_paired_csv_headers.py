@@ -82,6 +82,26 @@ def test_malformed_row_width_fails_before_output(tmp_path, csv_text, line):
     assert output.read_bytes() == sentinel
 
 
+@pytest.mark.parametrize('last_score', ['"100', '"1"00'])
+def test_malformed_quoting_fails_before_output(tmp_path, last_score):
+    source = tmp_path / 'paired.csv'
+    source.write_text(f'unit,baseline,candidate\na,0,1\nb,0,{last_score}\n')
+    output = tmp_path / 'metrics.json'
+    output.write_bytes(b'previous result')
+
+    with pytest.raises(ValueError, match='Malformed paired CSV'):
+        paired_csv(source, direction='higher', output=output, **paired_options())
+
+    assert output.read_bytes() == b'previous result'
+
+
+def test_quoted_scores_and_multiline_units_are_valid(tmp_path):
+    stream = io.StringIO('unit,baseline,candidate\n"a,\n1",0,"1"\n"b""2",0,"100"\n')
+    result = paired_csv(tmp_path / 'paired.csv', input_stream=stream, direction='higher', **paired_options())
+    assert result['improvement'] == 50.5
+    assert not stream.closed
+
+
 def test_valid_quoted_and_empty_metadata_keep_expected_result(tmp_path):
     stream = io.StringIO('unit,baseline,candidate,metadata\nu1,10,9,"a,b"\nu2,10,9,\n')
 
@@ -163,7 +183,7 @@ def test_api_enqueue_and_direct_worker_preserve_csv_failure_and_valid_provenance
     """Exercise the actual API queue and paired worker branch in an isolated interpreter."""
     root = Path(__file__).resolve().parents[1]
     layouts = {}
-    for scenario in ('duplicate', 'wide', 'narrow', 'repeated', 'valid'):
+    for scenario in ('duplicate', 'wide', 'narrow', 'unterminated', 'repeated', 'valid'):
         scenario_root = (tmp_path / scenario).resolve()
         layout = {
             'root': scenario_root,
@@ -189,8 +209,7 @@ def test_api_enqueue_and_direct_worker_preserve_csv_failure_and_valid_provenance
         for index, left in enumerate(destinations)
         for right in destinations[index + 1:]
     )
-    for scenario in ('duplicate', 'wide', 'narrow', 'repeated', 'valid'):
-        layout = layouts[scenario]
+    for scenario, layout in layouts.items():
         env = {
             **os.environ,
             'FOREST_DATA_DIR': str(layout['data']),
@@ -275,6 +294,10 @@ def _run_api_worker_scenario(scenario):
         'narrow': (
             b'unit,baseline,candidate,metadata\nu1,10,9\nu2,10,9,b\n',
             'CSV row 2 width differs from its header',
+        ),
+        'unterminated': (
+            b'unit,baseline,candidate\na,0,1\nb,0,"100\n',
+            'Malformed paired CSV',
         ),
     }
     if scenario in invalid:

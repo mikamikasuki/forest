@@ -123,6 +123,14 @@ def _scopes_overlap(left, right):
     return left[:2] == right[:2] and (left[2] is None or right[2] is None or left[2] == right[2])
 
 
+def _effective_classification(requested, feedback, scope):
+    if feedback:
+        return 'adaptive'
+    if requested == 'independent_confirmation' and scope is None:
+        return 'exploratory'
+    return requested
+
+
 def revise_protocol(session, project, body):
     protocol_id=body.get('protocol_id') or uid()
     previous=session.scalar(select(EvaluationProtocolVersion).where(
@@ -148,7 +156,7 @@ def revise_protocol(session, project, body):
             prior_scope = _evaluation_scope(prior.definition)
             if prior_scope is not None and _scopes_overlap(scope, prior_scope):
                 feedback = list(dict.fromkeys([*feedback, *prior.feedback_run_ids]))
-    classification='adaptive' if feedback else body.get('classification','exploratory')
+    classification = _effective_classification(body.get('classification', 'exploratory'), feedback, scope)
     if classification not in ('adaptive','exploratory','independent_confirmation'):
         error('INVALID_CLASSIFICATION','Use adaptive, exploratory or independent_confirmation',422)
     row=EvaluationProtocolVersion(project_id=project.id,protocol_id=protocol_id,
@@ -193,4 +201,5 @@ def bind_evaluation_context(session, project, config):
     declaration['evaluation_protocol']={'id':row.protocol_id,'revision':row.revision,'definition':deepcopy(row.definition)}
     return {**config,'comparison_signature':declaration,'evaluation_context':{
         'protocol_version_id':row.id,'protocol_id':row.protocol_id,'protocol_revision':row.revision,
-        'classification':'adaptive' if feedback else row.classification,'feedback_run_ids':feedback}}
+        'classification': _effective_classification(row.classification, feedback, _evaluation_scope(row.definition)),
+        'feedback_run_ids':feedback}}

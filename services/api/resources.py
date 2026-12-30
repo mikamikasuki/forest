@@ -730,7 +730,7 @@ def install_resource_routes(name,model):
                     updated=validate_bindings(s,r.project_id,body['data'])
                 else:
                     updated=validate_bindings(s,r.project_id,{**r.data,**body['data']})
-                render_inputs=('kind','style','code','code_origin','run_ids','metric','data','caption','purpose','image_prompt','narrative_mode','image_variants','candidates')
+                render_inputs=('kind','style','code','code_origin','code_trusted','run_ids','metric','data','caption','purpose','image_prompt','narrative_mode','image_variants','candidates')
                 if name=='figures' and any(updated.get(key)!=r.data.get(key) for key in render_inputs):
                     for key in ('outputs','svg_path','png_path','pdf_path','jpg_path','jpeg_path','visual_selection'):
                         updated.pop(key,None)
