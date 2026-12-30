@@ -498,11 +498,13 @@ Success `200`: `application/json`: `JsonObject`.
 
 #### `PATCH /api/settings`
 
-Shallow-merge arbitrary preference keys. No revision guard; nested values replace their previous values.
+Shallow-merge extensible preference keys. Built-in values must be valid: language en/zh, theme light/dark/system, default_mode auto/assisted/manual, retention_days a non-negative integer. Invalid built-in values reject the entire patch. Unknown extension keys remain supported. No revision guard; nested values replace their previous values.
 
 Body: `application/json`: `JsonObject`; required.
 
 Success `200`: `application/json`: `JsonObject`.
+
+Known domain failures: `422` INVALID_SETTING.
 
 #### `POST /api/settings/cleanup`
 

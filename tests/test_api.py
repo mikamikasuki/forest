@@ -3329,6 +3329,34 @@ def case_first_settings_patch_preserves_defaults_and_unknown_fields(client, app)
     assert ok(client.get('/api/settings')) == changed
 
 
+def case_known_preference_validation_preserves_extensions_and_atomicity(client, app):
+    initial = ok(client.get('/api/settings'))
+    invalid_values = {
+        'language': [None, 5, 'fr', []],
+        'theme': [None, 5, 'bogus', {}],
+        'retention_days': [None, True, -1, 1.5, '30', []],
+        'default_mode': [None, 2, 'bogus', {}],
+    }
+    for field, values in invalid_values.items():
+        for value in values:
+            response = client.patch('/api/settings', json={field: value, 'extension': {'changed': True}})
+            detail = ok(response, 422)['detail']
+            assert detail['code'] == 'INVALID_SETTING'
+            assert field in detail['message']
+            assert detail['retryable'] is False
+            assert ok(client.get('/api/settings')) == initial
+
+    valid = {'language': 'zh', 'theme': 'system', 'retention_days': 0, 'default_mode': 'auto',
+             'extension': {'future': True}}
+    assert ok(client.patch('/api/settings', json=valid)) == valid
+    assert ok(client.get('/api/settings')) == valid
+    response = client.patch('/api/settings', json={'theme': 'invalid', 'language': 'en'})
+    assert ok(response, 422)['detail']['code'] == 'INVALID_SETTING'
+    assert ok(client.get('/api/settings')) == valid
+    merged = ok(client.patch('/api/settings', json={'theme': 'dark'}))
+    assert merged == {**valid, 'theme': 'dark'}
+
+
 def case_library_import_exports_books_with_persisted_publication_type(client, app):
     import httpx
     from pybtex.database import parse_string

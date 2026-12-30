@@ -530,6 +530,19 @@ def read_settings():
     with Session() as s: p=s.get(Preference,'settings'); return p.value if p else dict(DEFAULT_SETTINGS)
 @app.patch('/api/settings')
 def update_settings(body:dict=Body(...)):
+    # The preferences object remains extensible; constrain only the built-in
+    # fields whose values the application interprets.
+    for field, allowed in (
+        ('language', ('en', 'zh')),
+        ('theme', ('light', 'dark', 'system')),
+        ('default_mode', ('auto', 'assisted', 'manual')),
+    ):
+        if field in body and body[field] not in allowed:
+            error('INVALID_SETTING', f"{field} must be one of: {', '.join(allowed)}", 422)
+    if 'retention_days' in body:
+        days = body['retention_days']
+        if type(days) is not int or days < 0:
+            error('INVALID_SETTING', 'retention_days must be a non-negative integer', 422)
     with Session.begin() as s:
         p=s.get(Preference,'settings')
         if not p: p=Preference(key='settings',value=dict(DEFAULT_SETTINGS)); s.add(p)
