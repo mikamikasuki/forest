@@ -101,7 +101,7 @@ Put global flags before the command for clear scripts, for example `forest --jso
 
 ## Projects and configuration files
 
-Structured input files accept JSON or TOML objects. YAML is not supported. File contents are sent as API configuration; references to experiment paths are interpreted on the server, not on the client.
+Structured input files accept JSON or TOML objects. Duplicate JSON object keys, including within nested objects, are rejected. YAML is not supported. File contents are sent as API configuration; references to experiment paths are interpreted on the server, not on the client.
 
 ```sh
 forest init --name "My research" --goal-file goal.md \
