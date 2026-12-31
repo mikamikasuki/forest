@@ -154,6 +154,153 @@ def test_declared_distinct_analysis_scope_is_not_treated_as_contradiction(tmp_pa
                and 'analysis-b' in gap['finding'] for gap in audit['gaps'])
 
 
+def _assess_statistic(tmp_path, metrics, **statistic):
+    runs = analysis_runs(tmp_path, {'analysis-a': metrics, 'analysis-b': dict(metrics)})
+    manifest = {
+        'analysis_run_ids': ['analysis-a', 'analysis-b'],
+        'statistics': [{'analysis_run_id': 'analysis-a', **statistic}],
+    }
+    return assess_submission(tmp_path, runs=runs, manifest=manifest)
+
+
+def _statistic_codes(audit):
+    return {gap['code'] for gap in audit['gaps']}
+
+
+@pytest.mark.parametrize(('metrics', 'pointers', 'declared'), [
+    pytest.param(
+        {'score': 0.2},
+        {'effect': '/score', 'ci_low': '/score', 'ci_high': '/score'},
+        (0.2, 0.2, 0.2),
+        id='one-scalar',
+    ),
+    pytest.param(
+        {'effect': 0.4, 'bound': 0.2},
+        {'effect': '/effect', 'ci_low': '/bound', 'ci_high': '/bound'},
+        (0.4, 0.2, 0.2),
+        id='ci-endpoints-alias',
+    ),
+    pytest.param(
+        {'shared': 0.2, 'upper': 0.5},
+        {'effect': '/shared', 'ci_low': '/shared', 'ci_high': '/upper'},
+        (0.2, 0.2, 0.5),
+        id='effect-aliases-ci-low',
+    ),
+    pytest.param(
+        {'lower': 0.1, 'shared': 0.4},
+        {'effect': '/shared', 'ci_low': '/lower', 'ci_high': '/shared'},
+        (0.4, 0.1, 0.4),
+        id='effect-aliases-ci-high',
+    ),
+    pytest.param(
+        {'score': 0.2},
+        {'effect': '/score', 'ci_low': '/score/', 'ci_high': 'score'},
+        (0.2, 0.2, 0.2),
+        id='normalized-path',
+    ),
+    pytest.param(
+        {'score': 0.2},
+        {'effect': '/score//', 'ci_low': 'score', 'ci_high': '/score/'},
+        (0.2, 0.2, 0.2),
+        id='trailing-slashes',
+    ),
+    pytest.param(
+        {'score': 0.5, 'vals': [0.2, 0.9]},
+        {'effect': '/score', 'ci_low': '/vals/0', 'ci_high': '/vals/00'},
+        (0.5, 0.2, 0.2),
+        id='array-index-alias',
+    ),
+    pytest.param(
+        {'vals': [0.2, 0.9]},
+        {'effect': '/vals/+0', 'ci_low': '/vals/-1', 'ci_high': '/vals/1'},
+        (0.2, 0.9, 0.9),
+        id='negative-index-alias',
+    ),
+    pytest.param(
+        {'a~b': 0.2, 'delta': 0.5},
+        {'effect': '/delta', 'ci_low': '/a~0b', 'ci_high': '/a~b'},
+        (0.5, 0.2, 0.2),
+        id='tilde-escape-alias',
+    ),
+])
+def test_aliased_statistic_pointers_are_unbound(tmp_path, metrics, pointers, declared):
+    effect, low, high = declared
+    audit = _assess_statistic(
+        tmp_path, metrics, effect=effect, ci_low=low, ci_high=high, pointers=pointers,
+    )
+
+    codes = _statistic_codes(audit)
+    assert 'unbound_statistics' in codes
+    assert 'statistics' not in codes
+    assert 'independent_analysis' not in codes
+    assert any(gap['code'] == 'unbound_statistics' and 'distinct metric fields' in gap['finding']
+               for gap in audit['gaps'])
+
+
+@pytest.mark.parametrize(('metrics', 'pointers', 'declared'), [
+    pytest.param(
+        {'improvement': 0.2, 'ci_low': 0.2, 'ci_high': 0.2},
+        None,
+        (0.2, 0.2, 0.2),
+        id='zero-width-default-fields',
+    ),
+    pytest.param(
+        {'delta': 0.1, 'lower': 0.01, 'upper': 0.2},
+        {'effect': '/delta', 'ci_low': '/lower', 'ci_high': '/upper'},
+        (0.1, 0.01, 0.2),
+        id='custom-pointers',
+    ),
+    pytest.param(
+        {'0': 0.2, '00': 0.2, '000': 0.2},
+        {'effect': '/0', 'ci_low': '/00', 'ci_high': '/000'},
+        (0.2, 0.2, 0.2),
+        id='distinct-numeric-dict-keys',
+    ),
+    pytest.param(
+        {'vals': [0.2, 0.2, 0.2]},
+        {'effect': '/vals/0', 'ci_low': '/vals/1', 'ci_high': '/vals/2'},
+        (0.2, 0.2, 0.2),
+        id='distinct-array-indexes',
+    ),
+    pytest.param(
+        {'a/b': 0.1, 'a~b': 0.2, 'plain': 0.4},
+        {'effect': '/a~1b', 'ci_low': '/a~0b', 'ci_high': '/plain'},
+        (0.1, 0.2, 0.4),
+        id='escaped-pointers-stay-distinct',
+    ),
+    pytest.param(
+        {'c': 0.4, 'a': {'b': 0.1, '': {'b': 0.2}}},
+        {'effect': '/c', 'ci_low': '/a/b', 'ci_high': '/a//b'},
+        (0.4, 0.1, 0.2),
+        id='internal-empty-segment',
+    ),
+])
+def test_distinct_statistic_fields_stay_bound(tmp_path, metrics, pointers, declared):
+    effect, low, high = declared
+    statistic = {'effect': effect, 'ci_low': low, 'ci_high': high}
+    if pointers is not None:
+        statistic['pointers'] = pointers
+    audit = _assess_statistic(tmp_path, metrics, **statistic)
+
+    codes = _statistic_codes(audit)
+    assert 'unbound_statistics' not in codes
+    assert 'statistics' not in codes
+    assert 'independent_analysis' not in codes
+
+
+def test_non_string_statistic_pointer_is_unbound(tmp_path):
+    metrics = {'improvement': 0.1, 'ci_low': 0.01, 'ci_high': 0.2}
+    audit = _assess_statistic(
+        tmp_path, metrics, effect=0.1, ci_low=0.01, ci_high=0.2,
+        pointers={'effect': '/improvement', 'ci_low': None, 'ci_high': '/ci_high'},
+    )
+
+    codes = _statistic_codes(audit)
+    assert 'unbound_statistics' in codes
+    assert any(gap['code'] == 'unbound_statistics' and 'pointers must be strings' in gap['finding']
+               for gap in audit['gaps'])
+
+
 def _measured_cell_fixture(tmp_path, unit_ids):
     output = tmp_path / 'runs' / 'exp-1'
     workspace = output / 'workspace'

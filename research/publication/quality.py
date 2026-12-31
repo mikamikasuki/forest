@@ -34,19 +34,43 @@ def _number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _pointer(value,path):
+def _resolve_pointer(value, path):
+    """Walk one metrics document the same way a submission pointer is resolved.
+
+    The returned location is the sequence of container steps, not the raw pointer
+    text. Leading and trailing slashes, list-index spellings such as 0, 00 and
+    +0, negative list indexes, and JSON-pointer escapes can name one element.
+    Dict keys stay literal, so 0 and 00 are different fields.
+    """
+    if not isinstance(path, str):
+        raise ValueError('Statistic pointers must be strings')
+    steps=[]
     for key in path.strip('/').split('/'):
-        value=value[int(key)] if isinstance(value,list) else value[key.replace('~1','/').replace('~0','~')]
-    return value
+        if isinstance(value, list):
+            index=int(key)
+            # In-range negative indexes select the same element as their positive form.
+            steps.append(index+len(value) if index<0 else index)
+            value=value[index]
+        else:
+            name=key.replace('~1','/').replace('~0','~')
+            steps.append(name)
+            value=value[name]
+    return tuple(steps), value
 
 
 def _analysis_values(run, pointers):
     actual=run.get('metrics',{}).get('observed_metrics',run.get('metrics',{}))
+    resolved={}
+    for key in ('effect','ci_low','ci_high'):
+        resolved[key]=_resolve_pointer(actual,pointers[key])
+    # Equal endpoint numbers are admissible. Aliases of one stored field are not.
+    if len({location for location, _value in resolved.values()})!=3:
+        raise ValueError('Statistic effect, ci_low and ci_high must bind distinct metric fields')
     values={}
     for key in ('effect','ci_low','ci_high'):
         # Source values must already be actual finite numbers: a boolean flag or
         # numeric-looking string is not a measured effect or interval endpoint.
-        value=_pointer(actual,pointers[key])
+        value=resolved[key][1]
         if not _number(value):
             raise ValueError('Analysis metric must be an actual finite number, not a boolean or numeric string')
         values[key]=float(value)
