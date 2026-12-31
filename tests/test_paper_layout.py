@@ -146,6 +146,38 @@ def test_figure_unknown_methods_units_and_uncertainty_are_preserved(tmp_path):
         render_figure(tmp_path/'empty',rows,{'metric':'score','methods':[]})
 
 
+@pytest.mark.parametrize('uncertainty, seeds', [
+    ('ci95', ('', ' ')),
+    ('sd', (0, '\t')),
+    ('se', (None, 1)),
+    ('ci95', (float('nan'), 1)),
+    ('none', ('run', '')),
+])
+def test_raw_bar_aggregation_requires_identified_units(tmp_path, uncertainty, seeds):
+    rows = [{'dataset': 'D', 'method': 'A', 'seed': seed, 'score': score}
+            for seed, score in zip(seeds, (.1, .9))]
+    style = {'metric': 'score', 'aggregation': {'method': 'mean', 'unit': 'seed', 'uncertainty': uncertainty}}
+    with pytest.raises(ValueError, match='nonblank'):
+        render_figure(tmp_path, rows, style, 'bar')
+    assert not (tmp_path / 'figure_report.json').exists()
+
+
+def test_raw_bar_aggregation_preserves_distinct_unit_identities(tmp_path):
+    rows = [{'dataset': dataset, 'method': 'A', 'seed': seed, 'score': score}
+            for dataset, seed, score in [('D1', 0, .1), ('D1', 1, .9), ('D2', 'id', .2), ('D2', ' id ', .6)]]
+    style = {'metric': 'score', 'aggregation': {'method': 'mean', 'unit': 'seed', 'uncertainty': 'ci95'}}
+    outputs = render_figure(tmp_path, rows, style, 'bar')
+    report = json.loads(Path(outputs['report']).read_text())
+    assert json.loads(Path(outputs['data']).read_text()) == rows
+    assert report['evidence_density']['statistical_units']['seed'] == 4
+    points = report['displayed_measurements']
+    assert [point['dataset'] for point in points] == ['D1', 'D2']
+    assert [point['score'] for point in points] == pytest.approx([.5, .4])
+    # With two units per group the t quantile is the standard Cauchy quantile.
+    critical = math.tan(.475 * math.pi)
+    assert [point['_declared_error'] for point in points] == pytest.approx([.4 * critical, .2 * critical], rel=1e-9)
+
+
 def test_generic_method_diagram_requires_supplied_graph(tmp_path):
     with pytest.raises(ValueError,match='explicit nodes and edges'):
         render_figure(tmp_path/'missing',{},kind='method')

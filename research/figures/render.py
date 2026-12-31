@@ -122,6 +122,9 @@ def render_figure(output_dir, data, style=None, kind="bar"):
             unit = aggregation['unit']; uncertainty = aggregation.get('uncertainty', 'none')
             if unit not in frame or frame.duplicated(['dataset', 'method', unit]).any() or uncertainty not in ('none', 'sd', 'se', 'ci95'):
                 plt.close(fig); raise ValueError('Aggregation requires unique declared statistical units and a supported uncertainty definition')
+            if frame[unit].isna().any() or any(isinstance(value, str) and not value.strip() for value in frame[unit]):
+                plt.close(fig)
+                raise ValueError('Aggregation requires nonblank statistical unit identities')
             grouped = frame.groupby(['dataset', 'method'], sort=False)[metric].agg(['mean', 'std', 'count']).reset_index()
             if uncertainty != 'none' and (grouped['count'] < 2).any():
                 plt.close(fig); raise ValueError('Uncertainty across statistical units requires at least two observed units per group')
