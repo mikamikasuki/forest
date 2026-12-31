@@ -252,6 +252,34 @@ def test_paired_comparison_refuses_disjoint_within_object_seed_support():
         build_statistical_results([run])
 
 
+@pytest.mark.parametrize('extra_methods', [('A',), ('B',), ('A', 'B')])
+@pytest.mark.parametrize('omit_seed', [False, True])
+@pytest.mark.parametrize('all_objects', [False, True])
+def test_paired_comparison_refuses_mixed_seeded_and_unseeded_observations(extra_methods, omit_seed, all_objects):
+    rows = _object_rows('A', 7, 0) + _object_rows('B', 7, 0)
+    for method in extra_methods:
+        extra_rows = _object_rows(method, None, 10)
+        for extra in extra_rows if all_objects else extra_rows[:1]:
+            if omit_seed:
+                extra.pop('seed')
+            rows.append(extra)
+    run = explicit(rows, uncertainty={'type': 'sd', 'unit': 'unit_id'},
+        comparisons=[{'candidate': 'B', 'baseline': 'A'}])
+    with pytest.raises(ValueError, match='seed support'):
+        build_statistical_results([run])
+
+
+@pytest.mark.parametrize('seed', [None, 'null', 0])
+def test_paired_comparison_keeps_pure_object_or_matched_seed_support(seed):
+    rows = _object_rows('A', seed, 2) + _object_rows('B', seed, 5)
+    run = explicit(rows, uncertainty={'type': 'sd', 'unit': 'unit_id'},
+        comparisons=[{'candidate': 'B', 'baseline': 'A'}])
+    contrast = build_statistical_results([run])['comparisons'][0]
+    assert contrast['improvement'] == 3
+    assert contrast['n_pairs'] == 3
+    assert contrast['n_seeds'] == (0 if seed is None else 1)
+
+
 def test_paired_comparison_with_matched_seed_object_grid_is_zero():
     rows = []
     for seed, value in ((0, 0), (1, 10)):

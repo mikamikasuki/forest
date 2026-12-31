@@ -59,7 +59,7 @@ The default uncertainty is descriptive SD across seeds. SE, Student-t confidence
 
 Use `unit_id` for per-object measurements and declare `uncertainty.unit` as `seed` or `unit_id`. Repeated measurements are averaged within the declared unit before computing uncertainty. Object intervals condition on the supplied seeds; seed intervals condition on the evaluated datasets and objects. A single unit has no estimated SD or interval.
 
-Paired comparisons match actual unit identities within each dataset, metric, condition and checkpoint. Declare them in `statistics.comparisons`:
+Paired comparisons match actual unit identities within each dataset, metric, condition and checkpoint. Within each matched object, the methods must have identical seed support; a mix of seeded and unseeded observations within the object is not a comparable set of fitted-seed observations. Pairs containing only unseeded object measurements remain supported. Declare comparisons in `statistics.comparisons`:
 
 ```json
 [
