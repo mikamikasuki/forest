@@ -4257,6 +4257,14 @@ def case_library_doi_case_identity(client, app):
         separate = imported(create(client)["id"], second)
         assert separate["id"] != original["id"]
     assert len(ok(client.get("/api/library", params={"project_id": project["id"]}))) == 2
+    # DOI equivalence folds Basic Latin A-Z only, not Unicode case pairs.
+    for left, right in [("10.1234/Ä", "10.1234/ä"),
+                        ("10.1234/ß", "10.1234/ss")]:
+        first = imported(project["id"], left)
+        second = imported(project["id"], right)
+        assert first["id"] != second["id"]
+        assert first["data"]["doi"] == left
+        assert second["data"]["doi"] == right
 
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 

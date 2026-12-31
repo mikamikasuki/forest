@@ -50,7 +50,9 @@ def matches_publication(incoming: dict, existing_data: dict, existing_title: str
         return re.sub(r"v\d+$", "", value) if isinstance(value, str) and value else None
 
     def doi_key(value):
-        return value.casefold() if isinstance(value, str) else value
+        # DOI case equivalence applies only to ASCII Basic Latin A-Z.
+        ascii_case = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+        return value.translate(ascii_case) if isinstance(value, str) else value
 
     incoming_doi = incoming.get("doi")
     incoming_arxiv = base_arxiv(incoming.get("arxiv_id"))
