@@ -140,6 +140,25 @@ def test_custom_objective_fields_are_additional_and_missing_is_not_none_group(tm
     assert 'parameters.regularization' in comparison_declaration(first,objective)['conflicting_fields']
 
 
+@pytest.mark.parametrize('field,left,right,complete', [
+    ('higher_is_better', True, 1, False),
+    ('higher_is_better', 0, False, False),
+    ('aggregation', {'options': [True]}, {'options': [1]}, False),
+    ('higher_is_better', False, False, True),
+    ('scale', 1, 1.0, True),
+])
+def test_metric_declarations_within_one_run_respect_json_types(field, left, right, complete):
+    declared = signature()
+    declared['metric'][field] = left
+    run = {'id': 'r', 'config': {
+        'comparison_signature': declared,
+        'metric_definition': {'name': 'error', field: right},
+    }}
+    result = comparison_declaration(run)
+    assert result['complete'] is complete
+    assert result['conflicting_fields'] == ([] if complete else ['metric'])
+
+
 def test_fair_signature_budget_and_metric_definition_do_not_conflict_with_execution_limits(tmp_path):
     first,second=measured(tmp_path,'a'),measured(tmp_path,'b',True)
     for run in (first,second):
