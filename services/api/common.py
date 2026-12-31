@@ -15,6 +15,21 @@ RENAMED_FILE_REVISION_ORIGIN='renamed'
 FILE_REVISION_TOMBSTONE_ORIGINS=frozenset((
     DELETED_FILE_REVISION_ORIGIN, RENAMED_FILE_REVISION_ORIGIN,
 ))
+TRANSFER_FILE_ORIGINS = ('user_edited', 'user_import', 'generated', 'executor_or_import')
+
+def project_file_origins(s, project_id):
+    """Use portable paths for matching before project identifiers are remapped."""
+    return {
+        Path(path).as_posix(): origin
+        for path, origin in s.execute(select(FileRevision.path, FileRevision.origin).where(
+            FileRevision.project_id == project_id, FileRevision.origin.in_(TRANSFER_FILE_ORIGINS)))
+    }
+
+def copy_file_origin(s, project_id, root, destination, origin):
+    # Only the attribution travels. Editor revisions belong to the destination.
+    if origin is not None:
+        relative = str(destination.relative_to(root.resolve()))
+        s.add(FileRevision(project_id=project_id, path=relative, origin=origin, revision=0))
 
 def effective_file_origin(origin, fallback):
     """Return provenance for current bytes, not a retained path tombstone."""

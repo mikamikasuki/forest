@@ -917,6 +917,72 @@ def case_fork_merge_undo_and_files(client, app):
     assert redone["graph"]["branches"][-1]["requires_revalidation"]
 
 
+def case_copy_file_origins(client, app):
+    project = create(client)
+    base = f"/api/projects/{project['id']}"
+    workspace = graph(client, project)["branches"][0]["workspace"]
+    original = workspace + "/notes.txt"
+    for revision in range(2):
+        ok(client.put(base + "/file", json={
+            "path": original, "content": f"draft {revision}", "expected_revision": revision,
+        }))
+    ok(client.post(base + "/upload", params={"directory": "."}, files={
+        "file": ("sample.txt", b"uploaded", "text/plain"),
+    }))
+    duplicate = ok(client.post(base + "/duplicate"))
+    archive = client.post(base + "/export", json={})
+    assert archive.status_code == 200
+    restored = ok(client.post("/api/projects/import", files={
+        "file": ("project.zip", archive.content, "application/zip"),
+    }))
+    for target in (duplicate, restored):
+        endpoint = f"/api/projects/{target['id']}/file"
+        new_workspace = graph(client, target)["branches"][0]["workspace"]
+        assert new_workspace != workspace
+        path = new_workspace + "/notes.txt"
+        saved = ok(client.get(endpoint, params={"path": path}))
+        assert saved["content"] == "draft 1"
+        assert saved["origin"] == "user_edited"
+        assert saved["revision"] == 0
+        assert ok(client.get(endpoint, params={"path": "sample.txt"}))["origin"] == "user_import"
+        edit = {"path": path, "content": "local", "expected_revision": 0}
+        assert ok(client.put(endpoint, json=edit))["revision"] == 1
+        assert client.put(endpoint, json=edit).status_code == 409
+    unchanged = ok(client.get(base + "/file", params={"path": original}))
+    assert unchanged["revision"] == 2 and unchanged["content"] == "draft 1"
+
+
+def case_archive_file_origin_metadata(client, app):
+    project = create(client)
+    base = f"/api/projects/{project['id']}"
+    for path in ("keep.txt", "other.txt", "removed.txt"):
+        ok(client.put(base + "/file", json={"path": path, "content": path}))
+    ok(client.delete(base + "/file", params={"path": "removed.txt"}))
+    archive = client.post(base + "/export", json={"paths": ["keep.txt"]})
+    assert archive.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as saved:
+        manifest = json.loads(saved.read("forest-project.json"))
+        content = saved.read("files/keep.txt")
+    assert manifest["file_origins"] == {"keep.txt": "user_edited"}
+
+    def restore():
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as edited:
+            edited.writestr("forest-project.json", json.dumps(manifest))
+            edited.writestr("files/keep.txt", content)
+        return client.post("/api/projects/import", files={
+            "file": ("edited.zip", output.getvalue(), "application/zip"),
+        })
+
+    for invalid in ([], {"other.txt": "user_edited"}, {"keep.txt": "deleted"}, {"keep.txt": "unknown"}):
+        manifest["file_origins"] = invalid
+        assert restore().status_code == 422
+    del manifest["file_origins"]
+    legacy = ok(restore())
+    saved = ok(client.get(f"/api/projects/{legacy['id']}/file", params={"path": "keep.txt"}))
+    assert saved["origin"] == "executor_or_import" and saved["revision"] == 0
+
+
 def case_file_revision_and_escape(client, app):
     p = create(client)
     endpoint = f"/api/projects/{p['id']}/file"
