@@ -108,11 +108,38 @@ def _accepted_decision(text):
 
 def _rows(path):
     if path.suffix.lower() == '.csv':
-        with path.open(encoding='utf-8', newline='') as stream:
-            return list(csv.DictReader(stream))
+        with path.open(encoding='utf-8-sig', newline='') as stream:
+            reader = csv.reader(stream, strict=True)
+            try:
+                header = next(reader, [])
+                seen = set()
+                for name in header:
+                    if name in seen:
+                        raise ValueError(f'Duplicate CSV column {name!r} in raw observations')
+                    seen.add(name)
+                rows = []
+                for record in reader:
+                    if not record:  # Ignore blank lines as DictReader did.
+                        continue
+                    if len(record) != len(header):
+                        raise ValueError(f'CSV row ending on line {reader.line_num} has {len(record)} fields, '
+                                         f'expected {len(header)}')
+                    rows.append(dict(zip(header, record)))
+                return rows
+            except csv.Error as exc:
+                raise ValueError(f'Invalid CSV on line {reader.line_num}: {exc}') from exc
     if path.suffix.lower() == '.json':
-        value = _load(path)
-        rows = value if isinstance(value, list) else value.get('observations', value.get('rows'))
+        def observation_object(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError(f'Duplicate JSON key {key!r} in raw observations')
+                obj[key] = value
+            return obj
+
+        rows = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=observation_object)
+        if isinstance(rows, dict):
+            rows = rows.get('observations', rows.get('rows'))
         if isinstance(rows, list) and all(isinstance(x, dict) for x in rows):
             return rows
     raise ValueError('Raw observations must be a CSV or a JSON array/rows/observations')

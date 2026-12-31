@@ -230,6 +230,44 @@ def test_zero_and_padded_observation_identities_are_preserved(tmp_path):
     assert audit['counts']['measured_cells'] == 2
 
 
+@pytest.mark.parametrize(('suffix', 'content', 'problem'), [
+    ('csv', 'dataset,method,seed,study,unit_id,score,"score"\nD,A,1,S,1,1,0\n', 'Duplicate CSV'),
+    ('csv', 'dataset,method,seed,study,unit_id,score\nD,A,1,S,1,1,extra\n', 'CSV row'),
+    ('csv', 'dataset,method,seed,study,unit_id,score,note\nD,A,1,S,1,1\n', 'CSV row'),
+    ('json', '[{"dataset":"D","method":"A","seed":1,"study":"S","unit_id":1,'
+             '"score":0.9,"score":0.1}]', "Duplicate JSON key 'score' in raw observations"),
+    ('json', r'{"rows":[],"\u0072ows":[]}', "Duplicate JSON key 'rows' in raw observations"),
+    ('json', 'null', 'Raw observations must be'),
+    ('json', '42', 'Raw observations must be'),
+    ('json', '"text"', 'Raw observations must be'),
+    ('json', 'true', 'Raw observations must be'),
+], ids=['duplicate-header', 'extra-field', 'missing-field', 'duplicate-key',
+        'duplicate-wrapper-key', 'null', 'number', 'string', 'boolean'])
+def test_invalid_raw_observations_are_not_measured(tmp_path, suffix, content, problem):
+    runs, manifest = effectiveness_fixture(tmp_path, baselines=('B',))
+    name = f'observations.{suffix}'
+    manifest['measured_cells'][0]['raw_path'] = name
+    (tmp_path / 'runs/measure/workspace' / name).write_text(content, encoding='utf-8')
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+
+    assert audit['counts']['measured_cells'] == 0
+    assert any(gap['code'] == 'unmeasured_cell' and problem in gap['finding'] for gap in audit['gaps'])
+
+
+def test_raw_csv_allows_quoted_fields_and_empty_cells(tmp_path):
+    runs, manifest = effectiveness_fixture(tmp_path, baselines=('B',))
+    (tmp_path / 'runs/measure/workspace/observations.csv').write_text(
+        'dataset,method,seed,study,unit_id,score,note\nD,A,1,S,1,1,"a,b\nc"\nD,A,1,S,2,2,\n',
+        encoding='utf-8',
+    )
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+
+    assert audit['counts']['measured_cells'] == 1
+    assert not any(gap['code'] == 'unmeasured_cell' for gap in audit['gaps'])
+
+
 def test_candidate_cannot_be_its_own_declared_baseline(tmp_path):
     runs, manifest = effectiveness_fixture(tmp_path, candidate='A', baselines=('A',))
 
