@@ -201,6 +201,33 @@ def test_method_comparisons_retain_the_same_test_objects():
         _build_calibration(source)
 
 
+@pytest.mark.parametrize('identity', [
+    {'sample_id': ' '}, {'unit_id': '\t'}, {'sample_id': ' ', 'unit_id': '\u2003'},
+])
+def test_blank_object_ids_leave_pairing_unverified(identity):
+    rows = predictions(datasets=('D',), seeds=(0,), methods=('A', 'B'))
+    for row in rows:
+        if row['sample_id'] == '0':
+            del row['sample_id']
+            row.update(identity)
+    _, report, _ = _build_calibration(rows)
+    assert report['coverage']['object_id_available'] is False
+    assert report['coverage']['paired_method_object_sets_verified'] is False
+    assert report['coverage']['complete_selected_method_seed_grid'] is True
+    assert sum(entry['count'] for entry in report['per_seed_bins']) == len(rows)
+
+
+@pytest.mark.parametrize('left,right', [(0, '0'), (' id ', 'id')])
+def test_blank_sample_id_uses_verbatim_unit_id(left, right):
+    rows = [{'dataset': 'D', 'seed': 0, 'method': method, 'sample_id': ' ', 'unit_id': left,
+             'y_true': 0, 'probability': .125} for method in ('A', 'B')]
+    _, report, _ = _build_calibration(rows)
+    assert report['coverage']['paired_method_object_sets_verified'] is True
+    rows[1]['unit_id'] = right
+    with pytest.raises(ValueError, match='same saved test-object set'):
+        _build_calibration(rows)
+
+
 def test_saved_data_and_style_reproduce_exact_selected_statistics(tmp_path):
     outputs = render_calibration(tmp_path, predictions(), {'dataset': 'D2', 'seed': 1,
         'selection_scope': 'Prescribed shifted-distribution inspection', 'width': 3.25})
