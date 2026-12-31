@@ -1266,6 +1266,106 @@ def case_export_import_reference_roundtrip(client, app):
     assert ok(client.get(f"/api/runs/{new_runs[0]['id']}/output"))["text"] == "actual saved output\n"
 
 
+def case_project_copy_preserves_tool_receipts(client, app):
+    from research.planning.workspace_analysis import build_analysis_context
+    from services.api.db import Project, Session, TaskRun, ToolExecution, uid
+    from services.interventions.models import ActionDecision
+
+    project, other = create(client), create(client)
+    with Session.begin() as session:
+        for owner in (project, other):
+            run = TaskRun(project_id=owner["id"], request_id=uid(), kind="agent",
+                          status="completed", output_path="runs/fixture")
+            session.add(run)
+            session.flush()
+            action = uid()
+            session.add(ToolExecution(id=action, run_id=run.id, tool="read_file", status="completed", elapsed=0.25,
+                                      arguments={"path": "receipt-only-notes.txt"}, result={"content": run.id}))
+            if owner == project:
+                original_id = run.id
+                session.add(ActionDecision(project_id=project["id"], run_id=run.id, action_id=action,
+                                           observed_revision=0, proposed={"id": action, "tool": "read_file"},
+                                           status="accepted"))
+                session.add(ToolExecution(run_id=run.id, tool="python", status="failed",
+                                          arguments={"code": "receipt-only-code"}, result={"error": "receipt-only-error"}))
+
+    url = f"/api/projects/{project['id']}"
+    original = ok(client.get(f"/api/runs/{original_id}"))["tools"]
+    copied = ok(client.post(url + "/duplicate"))
+    archive = client.post(url + "/export", json={})
+    assert archive.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as zipped:
+        raw = zipped.read("forest-project.json")
+        assert b"receipt-only-" not in raw
+    restored = ok(client.post("/api/projects/import", files={
+        "file": ("project.zip", archive.content, "application/zip"),
+    }))
+    seen = {row["id"] for row in original}
+    for target in (copied, restored):
+        with Session() as session:
+            context = build_analysis_context(session, session.get(Project, target["id"]))
+        [run] = context["runs"]
+        assert run["id"] != original_id
+        tools = ok(client.get(f"/api/runs/{run['id']}"))["tools"]
+        assert len(tools) == len(context["tool_executions"]) == 2
+        assert set(context["coverage"]["tool_execution_ids"]) == {row["id"] for row in tools}
+        [decision] = context["resources"]["action_decisions"]
+        assert decision["status"] == "stale"
+        assert decision["run_id"] == run["id"]
+        assert decision["action_id"] == next(row["id"] for row in tools if row["tool"] == "read_file")
+        for receipt in tools:
+            assert receipt["id"] not in seen and receipt["run_id"] == run["id"]
+            seen.add(receipt["id"])
+            source = next(row for row in original if row["tool"] == receipt["tool"])
+            for key in ("status", "elapsed", "created_at", "updated_at"):
+                assert receipt[key] == source[key]
+            if target == copied:
+                assert receipt["arguments"] == source["arguments"]
+                assert receipt["result"] == source["result"]
+            else:
+                assert receipt["arguments"] == {}
+                assert receipt["result"] == {"payload_omitted": True}
+    assert ok(client.get(f"/api/runs/{original_id}"))["tools"] == original
+
+
+def case_import_validates_tool_receipts(client, app):
+    from services.api.db import TaskRun, Session, ToolExecution, uid
+
+    project = create(client)
+    with Session.begin() as session:
+        run = TaskRun(project_id=project["id"], request_id=uid(), kind="agent", status="running")
+        session.add(run)
+        session.flush()
+        session.add(ToolExecution(run_id=run.id, tool="read_file", status="running"))
+    archive = client.post(f"/api/projects/{project['id']}/export", json={})
+    assert archive.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as zipped:
+        manifest = json.loads(zipped.read("forest-project.json"))
+
+    def restore():
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as zipped:
+            zipped.writestr("forest-project.json", json.dumps(manifest))
+        return client.post("/api/projects/import", files={"file": ("test.zip", output.getvalue(), "application/zip")})
+
+    [receipt] = manifest["tool_executions"]
+    for bad in ([dict(receipt, run_id=uid())], [receipt, receipt], [dict(receipt, result={"ok": True})], None):
+        manifest["tool_executions"] = bad
+        response = restore()
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == "INVALID_ARCHIVE"
+    assert len(ok(client.get("/api/projects"))) == 1
+    manifest["tool_executions"] = [receipt]
+    imported = ok(restore())
+    [saved] = ok(client.get(f"/api/projects/{imported['id']}/runs"))
+    [tool] = ok(client.get(f"/api/runs/{saved['id']}"))["tools"]
+    assert tool["status"] == "interrupted"
+    del manifest["tool_executions"]
+    legacy = ok(restore())
+    [saved] = ok(client.get(f"/api/projects/{legacy['id']}/runs"))
+    assert ok(client.get(f"/api/runs/{saved['id']}"))["tools"] == []
+
+
 def case_export_omits_task_environments(client, app):
     secret = "EXPORT_SECRET_SENTINEL"
     p = create(client)
