@@ -430,7 +430,7 @@ def _csv(check, producer, verifier):
             issues.append({'check': 'row_shape', 'row': index, 'problem': 'CSV row width differs from header'})
         for column in check['required_columns']:
             value = row.get(column)
-            if value is None or value == '':
+            if value is None or value == '' or (column in check['unique_by'] and not value.strip()):
                 issues.append({'check': 'nonempty_required_value', 'row': index, 'column': column})
                 continue
             if column in check['numeric_columns']:
