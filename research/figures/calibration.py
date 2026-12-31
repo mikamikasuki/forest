@@ -89,6 +89,7 @@ def _read(data):
 
 def _selection(rows, style):
     selected = rows
+    requested_seeds = None
     scope = {'datasets': list(dict.fromkeys(row['dataset'] for row in rows)),
              'methods': list(dict.fromkeys(row['method'] for row in rows)),
              'seeds': list({_key(row['seed']): row['seed'] for row in rows}.values())}
@@ -108,15 +109,24 @@ def _selection(rows, style):
             explanation = style.get('comparison_scope') if plural == 'methods' else style.get('selection_scope')
             if not isinstance(explanation, str) or not explanation.strip():
                 raise ValueError('A calibration subset requires an explicit selection_scope or comparison_scope')
-        selected = [row for row in selected if _key(row[singular]) in wanted]
+        if singular == 'seed':
+            requested_seeds = {_key(value): value for value in choices}
+        else:
+            selected = [row for row in selected if _key(row[singular]) in wanted]
     if not selected:
         raise ValueError('Calibration selection has no saved predictions')
-    methods = style.get('methods', [style['method']] if 'method' in style else list(dict.fromkeys(row['method'] for row in selected)))
-    datasets = style.get('datasets', [style['dataset']] if 'dataset' in style else list(dict.fromkeys(row['dataset'] for row in selected)))
+
+    def groups(data):
+        methods = style.get('methods', [style['method']] if 'method' in style else list(dict.fromkeys(row['method'] for row in data)))
+        datasets = style.get('datasets', [style['dataset']] if 'dataset' in style else list(dict.fromkeys(row['dataset'] for row in data)))
+        return datasets, methods
+
+    # A requested seed can be missing from an entire dataset or method.
+    datasets, methods = groups(selected)
     present = {(row['dataset'], row['method'], _key(row['seed'])) for row in selected}
     missing = []
     for dataset in datasets:
-        seeds = {_key(row['seed']): row['seed'] for row in selected if row['dataset'] == dataset}
+        seeds = requested_seeds or {_key(row['seed']): row['seed'] for row in selected if row['dataset'] == dataset}
         if not seeds:
             raise ValueError('Every selected dataset must retain actual predictions')
         for method in methods:
@@ -125,6 +135,10 @@ def _selection(rows, style):
                     missing.append({'dataset': dataset, 'method': method, 'seed': seed})
     if missing:
         raise ValueError('Calibration requires the complete selected dataset/seed/method grid: ' + json.dumps(missing))
+    if requested_seeds is not None:
+        selected = [row for row in selected if _key(row['seed']) in requested_seeds]
+        # Preserve the first-seen display order of the plotted rows.
+        datasets, methods = groups(selected)
     if all(_object_identifier(row) is not None for row in selected):
         object_sets = defaultdict(dict)
         for row in selected:

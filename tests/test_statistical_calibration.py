@@ -95,6 +95,50 @@ def test_unbalanced_method_seed_grid_is_rejected():
         _build_calibration(rows)
 
 
+@pytest.mark.parametrize('dataset', ['D1', 'D2'])
+@pytest.mark.parametrize('seed', [0, 1])
+def test_explicit_seeds_require_each_dataset_even_when_both_methods_are_missing(dataset, seed):
+    rows = [row for row in predictions(seeds=(0, 1))
+            if not (row['dataset'] == dataset and row['seed'] == seed)]
+    with pytest.raises(ValueError, match='complete selected') as error:
+        _build_calibration(rows, {'seeds': [0, 1]})
+    assert json.loads(str(error.value).split(': ', 1)[1]) == [
+        {'dataset': dataset, 'method': method, 'seed': seed} for method in ('baseline', 'candidate')]
+
+    _, implicit, _ = _build_calibration(rows)
+    assert implicit['seeds_by_dataset'][dataset] == [1 - seed]
+    other = 'D2' if dataset == 'D1' else 'D1'
+    assert implicit['seeds_by_dataset'][other] == [0, 1]
+    _, subset, _ = _build_calibration(rows, {'dataset': other, 'seeds': [0, 1],
+                                            'selection_scope': 'Inspect the complete dataset'})
+    assert subset['seeds_by_dataset'] == {other: [0, 1]}
+
+
+@pytest.mark.parametrize('selector', [{'seed': '1'}, {'seeds': ['1']}])
+def test_seed_subset_cannot_remove_a_dataset_or_method(selector):
+    rows = predictions(seeds=(0, 1))
+    for row in rows:
+        row['seed'] = 1 if row['seed'] == 0 else '1'
+    source = [row for row in rows if row['seed'] == 1 or
+              (row['dataset'] == 'D2' and row['method'] == 'baseline')]
+    with pytest.raises(ValueError, match='selection_scope'):
+        _build_calibration(source, selector)
+    style = {**selector, 'selection_scope': 'Inspect the string seed'}
+    with pytest.raises(ValueError, match='complete selected') as error:
+        _build_calibration(source, style)
+    assert json.loads(str(error.value).split(': ', 1)[1]) == [
+        {'dataset': 'D1', 'method': 'baseline', 'seed': '1'},
+        {'dataset': 'D1', 'method': 'candidate', 'seed': '1'},
+        {'dataset': 'D2', 'method': 'candidate', 'seed': '1'}]
+
+    with pytest.raises(ValueError, match='comparison_scope'):
+        _build_calibration(source, {**style, 'method': 'baseline'})
+    _, report, _ = _build_calibration(source, {**style, 'dataset': 'D2', 'method': 'baseline',
+                                               'comparison_scope': 'Inspect only the baseline'})
+    assert report['seeds_by_dataset'] == {'D2': ['1']}
+    assert report['methods'] == ['baseline'] and report['selected_rows'] == 8
+
+
 def test_selection_requires_scope_and_preserves_actual_full_data(tmp_path):
     source = predictions()
     with pytest.raises(ValueError, match='selection_scope'):
