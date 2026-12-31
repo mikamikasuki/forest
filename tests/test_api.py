@@ -2360,6 +2360,23 @@ def case_duplicate_retains_bindings_without_following_links(client, app):
     assert client.get(f"/api/projects/{copied['id']}/file", params={"path": "secret.txt"}).status_code == 404
 
 
+def case_project_copy_preserves_current_direction(client, app):
+    source = create(client)
+    url = f"/api/projects/{source['id']}"
+    direction = "Compare on the held-out split\nKeep α = 0.05"
+    ok(client.patch(url, json={"current_direction": direction}))
+    duplicate = ok(client.post(url + "/duplicate"))
+    archive = client.post(url + "/export", json={})
+    assert archive.status_code == 200
+    restored = ok(client.post("/api/projects/import", files={
+        "file": ("project.zip", archive.content, "application/zip"),
+    }))
+
+    for project in (duplicate, restored):
+        assert project["current_direction"] == direction
+        assert ok(client.get(f"/api/projects/{project['id']}"))["current_direction"] == direction
+
+
 def case_project_copy_preserves_run_mode(client, app):
     for mode in ("auto", "assisted", "manual"):
         source = ok(client.post("/api/projects", json={
@@ -2399,6 +2416,7 @@ def case_project_copy_preserves_run_mode(client, app):
         contents = {item.filename: zipped.read(item.filename) for item in zipped.infolist()}
     manifest = json.loads(contents["forest-project.json"])
     manifest["project"].pop("mode")
+    manifest["project"].pop("current_direction")
     contents["forest-project.json"] = json.dumps(manifest).encode()
     legacy_archive = io.BytesIO()
     with zipfile.ZipFile(legacy_archive, "w", zipfile.ZIP_DEFLATED) as zipped:
@@ -2409,6 +2427,7 @@ def case_project_copy_preserves_run_mode(client, app):
         files={"file": ("legacy-project.zip", legacy_archive.getvalue(), "application/zip")},
     ))
     assert imported_legacy["mode"] == "assisted"
+    assert imported_legacy["current_direction"] == ""
 
 
 def case_duplicate_copy_failure_removes_partial_workspace(client, app):
@@ -2450,7 +2469,7 @@ def case_duplicate_copy_failure_removes_partial_workspace(client, app):
     assert len(ok(client.get("/api/projects"))) == 2
 
 
-def case_invalid_import_modes_rejected_before_project_creation(client, app):
+def case_invalid_import_metadata_rejected_before_project_creation(client, app):
     source = create(client)
     exported = client.post(f"/api/projects/{source['id']}/export", json={})
     assert exported.status_code == 200
@@ -2459,9 +2478,10 @@ def case_invalid_import_modes_rejected_before_project_creation(client, app):
 
     projects_root = Path(os.environ["FOREST_DATA_DIR"]) / "projects"
     existing_projects = {path.name for path in projects_root.iterdir()}
-    for mode in ("operator", None, "x" * 21):
+    for key, value in (("mode", "operator"), ("mode", None), ("mode", "x" * 21),
+                       ("current_direction", None), ("current_direction", {"text": "not a string"})):
         manifest = json.loads(entries["forest-project.json"])
-        manifest["project"]["mode"] = mode
+        manifest["project"][key] = value
         malformed = dict(entries)
         malformed["forest-project.json"] = json.dumps(manifest).encode()
         payload = io.BytesIO()
@@ -2471,7 +2491,7 @@ def case_invalid_import_modes_rejected_before_project_creation(client, app):
 
         response = client.post(
             "/api/projects/import",
-            files={"file": ("invalid-mode.zip", payload.getvalue(), "application/zip")},
+            files={"file": ("invalid-metadata.zip", payload.getvalue(), "application/zip")},
         )
         assert response.status_code == 400
         assert response.json()["detail"]["code"] == "INVALID_ARCHIVE"
