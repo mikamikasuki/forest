@@ -457,7 +457,9 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
             numeric = False
             for name in numeric_fields:
                 try:
-                    numeric = numeric or all(math.isfinite(float(row[name])) for row in matching)
+                    # CSV observations are strings, but JSON booleans are flags, not measurements.
+                    numeric = numeric or all(not isinstance(row[name], bool) and math.isfinite(float(row[name]))
+                                             for row in matching)
                 except (TypeError, ValueError, KeyError):
                     continue
             if not numeric:
