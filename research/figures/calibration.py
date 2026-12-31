@@ -47,20 +47,33 @@ def _object_identifier(row):
     return None
 
 
+_REQUIRED_COLUMNS = {'dataset', 'seed', 'method', 'y_true', 'probability'}
+
+
+def read_calibration_csv(path):
+    """Check the raw header before pandas makes duplicate names unique."""
+    header = pd.read_csv(path, header=None, nrows=1, dtype=str, keep_default_na=False).iloc[0]
+    duplicates = set(header[header.duplicated()]) & (_REQUIRED_COLUMNS | {'sample_id', 'unit_id'})
+    if duplicates:
+        raise ValueError(f'Duplicate calibration CSV columns: {sorted(duplicates)}')
+    return pd.read_csv(path, converters={'sample_id': str, 'unit_id': str})
+
+
 def _read(data):
     if isinstance(data, (str, Path)):
         path = Path(data)
-        data = json.loads(path.read_text()) if path.suffix.lower() == '.json' else pd.read_csv(
-            path, converters={'sample_id': str, 'unit_id': str}).to_dict('records')
+        if path.suffix.lower() == '.json':
+            data = json.loads(path.read_text())
+        else:
+            data = read_calibration_csv(path).to_dict('records')
     if isinstance(data, dict):
         data = data.get('predictions', data.get('rows'))
     if not isinstance(data, list) or not data:
         raise ValueError('Calibration requires the complete saved prediction rows')
-    required = {'dataset', 'seed', 'method', 'y_true', 'probability'}
     rows = deepcopy(data)
     seen, object_labels = set(), {}
     for index, row in enumerate(rows):
-        if not isinstance(row, dict) or not required <= row.keys():
+        if not isinstance(row, dict) or not _REQUIRED_COLUMNS <= row.keys():
             raise ValueError('Prediction rows require dataset, seed, method, y_true and probability')
         for label in ('dataset', 'method'):
             if not isinstance(row[label], str) or not row[label].strip():

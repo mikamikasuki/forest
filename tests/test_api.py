@@ -3300,6 +3300,36 @@ def case_run_output_keeps_utf8_character_split_at_page_boundary(client, app):
             if offset >= len(content.encode()):
                 break
         assert text == content, f"limit={limit} reassembled {text!r}"
+
+
+def case_calibration_rejects_duplicate_headers_in_selected_runs(client, app):
+    from services.api.common import project_dir
+    from services.api.db import Session
+    from services.worker.execute import execute
+    from services.worker.scheduler import enqueue
+
+    pid = create(client)['id']
+    ids = []
+    with Session.begin() as session:
+        for seed in (0, 1):
+            run = enqueue(session, pid, 'experiment', {'seed': seed})
+            run.status = 'completed'
+            ids.append(run.id)
+    root = project_dir(pid) / 'runs'
+    first, second = root / ids[0], root / ids[1] / 'workspace'
+    first.mkdir(parents=True, exist_ok=True)
+    second.mkdir(parents=True, exist_ok=True)
+    header = 'dataset,seed,method,sample_id,y_true,probability'
+    (first / 'predictions.csv').write_text(header + '\nD,0,A,1,1,0.9\n')
+    (second / 'predictions.csv').write_text(header + ',probability\nD,1,A,1,1,0.9,0.1\n')
+    figure = ok(client.post('/api/figures', json={
+        'project_id': pid, 'title': 'Calibration', 'data': {'kind': 'calibration', 'run_ids': ids},
+    }))
+    task = ok(client.post(f"/api/figures/{figure['id']}/render", json={}))
+    with pytest.raises(ValueError, match='Duplicate.*probability'):
+        execute(task['id'])
+
+
 def case_figure_render_is_invalidated_after_data_or_style_edit(client, app):
     p = create(client)
     image_path = 'figures/current.png'
