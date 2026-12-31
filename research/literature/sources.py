@@ -49,10 +49,13 @@ def matches_publication(incoming: dict, existing_data: dict, existing_title: str
     def base_arxiv(value):
         return re.sub(r"v\d+$", "", value) if isinstance(value, str) and value else None
 
+    def doi_key(value):
+        return value.casefold() if isinstance(value, str) else value
+
     incoming_doi = incoming.get("doi")
     incoming_arxiv = base_arxiv(incoming.get("arxiv_id"))
     return bool(
-        (incoming_doi and incoming_doi == existing_data.get("doi"))
+        (incoming_doi and doi_key(incoming_doi) == doi_key(existing_data.get("doi")))
         or (incoming_arxiv and incoming_arxiv == base_arxiv(existing_data.get("arxiv_id")))
         or (
             not incoming_doi
