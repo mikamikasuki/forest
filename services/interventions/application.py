@@ -8,6 +8,7 @@ from services.api.db import Session, Project, Node, TaskRun, CommandReceipt, uid
 from services.api.common import get, error, graph_from_db, save_graph, project_dir, emit, touch_dependents, safe_path
 from services.worker.scheduler import _lock_project, ACTIVE, TERMINAL, finalize_cancelled_run_elapsed
 from research.kernel import GraphCommandService
+from research.kernel.graph import json_equal
 from research.agents.budget import interrupt_run_reservations
 from .models import Intervention, InterventionEffect
 
@@ -43,7 +44,7 @@ def existing(session, project_id, request_id, intent):
         CommandReceipt.project_id == project_id, CommandReceipt.request_id == request_id))
     intervention = session.scalar(select(Intervention).where(
         Intervention.project_id == project_id, Intervention.request_id == request_id))
-    if intervention and intervention.intent != intent:
+    if intervention and not json_equal(intervention.intent, intent):
         error('REQUEST_ID_CONFLICT', 'This request identity belongs to different intent', 409)
     if receipt:
         return {**receipt.response, **({'intervention': readback(session, intervention)} if intervention else {})}

@@ -4,6 +4,7 @@ import uuid
 from sqlalchemy import (create_engine, event, String, Text, Integer, Float, Boolean, JSON,
                         ForeignKey, UniqueConstraint, Index, case, func, select, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from research.kernel.graph import json_equal
 from .config import settings
 
 def uid(): return str(uuid.uuid4())
@@ -51,6 +52,11 @@ class Branch(Identity,Base):
     is_main: Mapped[bool] = mapped_column(Boolean,default=False)
     config: Mapped[dict] = mapped_column(JSON,default=dict)
     extra: Mapped[dict] = mapped_column(JSON,default=dict)
+class NodeConfigJSON(JSON):
+    # Use the graph's comparison when SQLAlchemy decides whether to emit an UPDATE.
+    def compare_values(self, x, y):
+        return json_equal(x, y)
+
 class Node(Identity,Base):
     __tablename__='nodes'
     project_id: Mapped[str] = mapped_column(ForeignKey('projects.id',ondelete='CASCADE'),index=True)
@@ -59,7 +65,7 @@ class Node(Identity,Base):
     title: Mapped[str] = mapped_column(String(400))
     instructions: Mapped[str] = mapped_column(Text,default='')
     revision: Mapped[int] = mapped_column(Integer,default=0)
-    config: Mapped[dict] = mapped_column(JSON,default=dict)
+    config: Mapped[dict] = mapped_column(NodeConfigJSON,default=dict)
     position: Mapped[dict] = mapped_column(JSON,default=lambda:{'x':0,'y':0})
     execution_status: Mapped[str] = mapped_column(String(40),default='idle')
     research_status: Mapped[str] = mapped_column(String(40),default='unevaluated')
