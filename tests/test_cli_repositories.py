@@ -55,6 +55,18 @@ def test_repository_validate_is_offline_even_with_invalid_connection(tmp_path, m
                     'directory': 'source', 'transport': 'https', 'credential': 'github-read'}}
 
 
+def test_repository_validate_rejects_duplicate_url_keys(tmp_path, capsys):
+    path = tmp_path / 'repository.json'
+    path.write_text('{"url": "https://github.com/example/first.git", "url": "https://github.com/example/second.git"}')
+    args = ['--json', 'repo', 'validate', '--file', str(path)]
+    assert cli.main(args) == 2
+    output = capsys.readouterr()
+    assert not output.out
+    error = json.loads(output.err)['error']
+    assert error['code'] == 'INVALID_INPUT'
+    assert 'duplicate' in error['message'].lower()
+
+
 def test_repository_validator_does_not_import_backend_runtime():
     result = subprocess.run([sys.executable, '-c',
         "import sys; from research.execution.repository import normalize_repository; "
