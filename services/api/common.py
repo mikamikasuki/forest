@@ -182,6 +182,21 @@ def remap_identifiers(value,mapping,*,project_id=None,new_project_id=None):
         elif parts[index] in mapping: parts[index]=mapping[parts[index]]
     return '/'.join(parts)
 
+# Indexed passages travel with their papers, but have no standalone CRUD routes.
+PROJECT_RESOURCE_MODELS = {**RESOURCE_MODELS, 'source_passages': SourcePassage}
+
+def project_resources(s, project_id):
+    resources = {
+        key: [asdict(row) for row in s.scalars(select(model).where(model.project_id == project_id))]
+        for key, model in PROJECT_RESOURCE_MODELS.items()
+    }
+    paper_ids = {paper['id'] for paper in resources['library']}
+    resources['source_passages'] = [
+        row for row in resources['source_passages']
+        if isinstance(row['data'].get('paper_id'), str) and row['data']['paper_id'] in paper_ids
+    ]
+    return resources
+
 def remap_resource_data(kind, data, source_root, remap):
     """Keep copied Library references relative to the workspace that owns the PDF."""
     copied = remap(data)
