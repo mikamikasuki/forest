@@ -178,11 +178,11 @@ def test_analysis_rejects_methods_with_different_textual_sample_ids(tmp_path):
         analyze(path, tmp_path / "analysis", ANALYSIS)
 
 
-def test_analysis_keeps_ids_that_differ_only_in_their_spelling(tmp_path):
-    ids = ["1", "01", "NA", "x"]
+@pytest.mark.parametrize("ids", [["1", "01", "NA", "x"], ["x", " x "]])
+def test_analysis_keeps_ids_that_differ_only_in_their_spelling(tmp_path, ids):
     path = _write_predictions(tmp_path / "run", {"balanced_raw": ids, "prior_corrected": ids})
     result = analyze(path, tmp_path / "analysis", ANALYSIS)
-    assert result["comparisons"][0]["unique_test_objects"] == 4
+    assert result["comparisons"][0]["unique_test_objects"] == len(ids)
 
 
 def test_analysis_rejects_missing_explicit_candidate(tmp_path):
@@ -199,10 +199,12 @@ def test_analysis_rejects_missing_explicit_primary_baseline(tmp_path):
     assert not (tmp_path / "out" / "metrics.json").exists()
 
 
-def test_analysis_rejects_a_blank_sample_id(tmp_path):
-    path = _write_predictions(tmp_path / "run", {"balanced_raw": ["1", ""], "prior_corrected": ["1", ""]})
+@pytest.mark.parametrize("ids", [["1", ""], ["1", " \t"], [" ", "  "]])
+def test_analysis_rejects_a_blank_sample_id(tmp_path, ids):
+    path = _write_predictions(tmp_path / "run", {"balanced_raw": ids, "prior_corrected": ids})
     with pytest.raises(ValueError, match="missing sample_id"):
         analyze(path, tmp_path / "analysis", ANALYSIS)
+    assert not (tmp_path / "analysis" / "metrics.json").exists()
 
 
 def test_interval_does_not_depend_on_the_padding_of_numeric_ids(tmp_path):
