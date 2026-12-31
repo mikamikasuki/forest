@@ -13,6 +13,8 @@ import re
 from statistics import median
 from urllib.parse import urlparse
 
+from research.validation.metrics import pointer_array_index
+
 from .profile import publication_profile
 
 
@@ -36,7 +38,10 @@ def _number(value):
 
 def _pointer(value,path):
     for key in path.strip('/').split('/'):
-        value=value[int(key)] if isinstance(value,list) else value[key.replace('~1','/').replace('~0','~')]
+        if isinstance(value, list):
+            value = value[pointer_array_index(key)]
+        else:
+            value = value[key.replace('~1', '/').replace('~0', '~')]
     return value
 
 

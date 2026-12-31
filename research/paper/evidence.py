@@ -10,7 +10,7 @@ import re
 import shutil
 
 from research.literature.sources import bibtex
-from research.validation.metrics import load_metrics_json
+from research.validation.metrics import load_metrics_json, pointer_array_index
 from research.validation.protocol import validate_claims
 from research.paper.writing import review_defensive_writing
 
@@ -116,7 +116,7 @@ def resolve_pointer(value, pointer):
         raise ValueError('Metric pointers must be JSON pointers')
     for token in pointer[1:].split('/'):
         token = token.replace('~1', '/').replace('~0', '~')
-        value = value[int(token)] if isinstance(value, list) else value[token]
+        value = value[pointer_array_index(token)] if isinstance(value, list) else value[token]
     return value
 
 

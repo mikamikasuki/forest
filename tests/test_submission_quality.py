@@ -25,6 +25,19 @@ def analysis_runs(tmp_path, metrics_by_run):
     return runs
 
 
+@pytest.mark.parametrize(('index', 'unbound'), [('2', False), ('-1', True), ('02', True), ('+2', True)])
+def test_submission_requires_canonical_array_indices(tmp_path, index, unbound):
+    runs = analysis_runs(tmp_path, {name: {'values': [0.1, 0.01, 0.2]} for name in ('a', 'b')})
+    statistic = {
+        'analysis_run_id': 'a', 'effect': 0.1, 'ci_low': 0.01, 'ci_high': 0.2,
+        'pointers': {'effect': '/values/0', 'ci_low': '/values/1', 'ci_high': f'/values/{index}'},
+    }
+    audit = assess_submission(tmp_path, runs=runs, manifest={
+        'analysis_run_ids': ['a', 'b'], 'statistics': [statistic],
+    })
+    assert any(gap['code'] == 'unbound_statistics' for gap in audit['gaps']) is unbound
+
+
 @pytest.mark.parametrize(('analysis_ids', 'missing_independent_analysis'), [
     (['analysis-1'], True),
     (['analysis-1', 'analysis-1'], True),
