@@ -42,8 +42,9 @@ def paired_comparison(frame, candidate, baseline, samples=1000, seed=0, confiden
         raise ValueError("Use at least 100 bootstrap draws and confidence in (0,1)")
     left = frame[frame.method == candidate][["seed", "sample_id", "y_true", "probability"]]
     right = frame[frame.method == baseline][["seed", "sample_id", "y_true", "probability"]]
-    if left.sample_id.hasnans or right.sample_id.hasnans:
-        raise ValueError("Comparisons require identified test objects; missing sample_id")
+    for sample_ids in (left.sample_id, right.sample_id):
+        if sample_ids.hasnans or any(isinstance(value, str) and not value.strip() for value in sample_ids):
+            raise ValueError("Comparisons require identified test objects; missing sample_id")
     pair = left.merge(right, on=["seed", "sample_id"], suffixes=("_candidate", "_baseline"), validate="one_to_one")
     if pair.empty or len(pair) != len(left) or len(pair) != len(right) or not np.array_equal(pair.y_true_candidate, pair.y_true_baseline):
         raise ValueError("Comparisons require identical paired observations and labels")

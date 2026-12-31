@@ -56,9 +56,10 @@ def test_pairing_clusters_repeated_identity_and_detects_missing_rows():
         paired_comparison(frame.iloc[1:], "candidate", "baseline", samples=100)
 
 
-def test_paired_comparison_rejects_missing_object_identity():
+@pytest.mark.parametrize("missing_id", [np.nan, "", " \t"])
+def test_paired_comparison_rejects_missing_object_identity(missing_id):
     frame = _predictions().query('sample_id in [1, 2, 3]').copy()
-    frame.loc[frame.sample_id == 1, "sample_id"] = np.nan
+    frame["sample_id"] = frame.sample_id.replace(1, missing_id)
     with pytest.raises(ValueError, match="missing sample_id"):
         paired_comparison(frame, "candidate", "baseline", samples=100)
 
