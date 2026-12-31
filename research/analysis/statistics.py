@@ -8,7 +8,13 @@ from sklearn.metrics import roc_auc_score
 
 
 def _read_predictions(path):
-    """Read saved predictions with sample_id as text, so that 001 and 1 stay different objects."""
+    """Read unambiguous saved predictions, preserving sample_id as text."""
+    # Pandas silently renames repeated column names when interpreting the header.
+    # Read it as data first so conflicting prediction columns cannot go unnoticed.
+    header = pd.read_csv(path, header=None, nrows=1, dtype=str, keep_default_na=False).iloc[0]
+    duplicates = sorted(set(header[header.duplicated(keep=False)]))
+    if duplicates:
+        raise ValueError(f"Duplicate prediction column names: {duplicates!r}")
     frame = pd.read_csv(path, float_precision="round_trip", converters={"sample_id": str})
     if "sample_id" in frame:
         frame["sample_id"] = frame.sample_id.replace("", np.nan)
