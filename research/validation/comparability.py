@@ -156,7 +156,8 @@ def comparison_declaration(run, objective=None):
                 if not isinstance(value,dict):continue
                 for name,item in value.items():
                     if name in ('id','name','path'):continue
-                    if name in definition and definition[name]!=item:conflicting.append(field)
+                    if name in definition and not same_declaration(definition[name], item):
+                        conflicting.append(field)
                     definition[name]=deepcopy(item)
             values=[{'name':names[0],**definition} if definition else names[0]] if names else []
         identities = _unique(value for value in values if _present(value))
