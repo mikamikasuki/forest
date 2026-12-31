@@ -258,6 +258,48 @@ def test_partial_numeric_scope_does_not_authorize_whole_json(verification_worker
     h.request('POST',f"/api/runs/{run['id']}/cancel",json={})
 
 
+def test_numerical_coverage_pointers_compare_recorded_and_current_leaves():
+    from research.validation.metrics import metric_pointer, numerical_coverage_pointers, recorded_metric_numbers
+    assert metric_pointer('unverified') == '/unverified'
+    assert metric_pointer('/nested/score') == '/nested/score'
+    current = {'/score': 1}
+    recorded = recorded_metric_numbers({'score': 1, 'unverified': 99}, current)
+    assert recorded == {'/score': 1, '/unverified': 99}
+    assert numerical_coverage_pointers(current, recorded, {'/score'}, objective_metric='unverified') == (
+        ['/unverified'], ['/unverified'])
+    assert numerical_coverage_pointers({'/score': 1, '/extra': 2}, recorded, {'/score', '/extra'}, objective_metric='unverified') == (
+        ['/unverified'], ['/extra', '/unverified'])
+    command = recorded_metric_numbers(
+        {'command_exit_code': 0, 'elapsed': 1.2, 'score': 1, 'count': 5},
+        {'/score': 1, '/count': 5}, strip_command_metadata=True)
+    assert command == {'/score': 1, '/count': 5}
+
+
+def test_deleted_objective_metric_stays_ineligible_after_fresh_verification(verification_worker):
+    h=verification_worker
+    p=h.request('POST','/api/projects',json={'name':'Deleted objective metric','mode':'manual',
+        'budget':{'max_runs':20,'seconds':120,'allow_paid':False},
+        'config':{'verification_policy':'required','publication_profile':{'id':'operational'},
+                  'objective':{'metric':'unverified','direction':'max'}}})
+    declared={'dataset':'fixture','dataset_version':'1','split':'test',
+        'evaluation_protocol':'fixed','metric':{'name':'unverified','unit':'score','aggregation':'max'},
+        'statistical_unit':'unit','budget':{'evaluations':1}}
+    producer=add_node(h,p,type='experiment',title='Measured objective and score',config={
+        'kind':'experiment','comparison_signature':declared,'command':[sys.executable,'-c',
+        "import json; from pathlib import Path; "
+        "Path('metrics.json').write_text(json.dumps({'score':1,'unverified':99}))"]})
+    source=h.launch(producer); assert h.terminal(source)['status']=='completed'
+    metrics_path=f"{source['output_path']}/workspace/metrics.json"
+    h.request('PUT',f"/api/projects/{p['id']}/file",json={'path':metrics_path,'content':json.dumps({'score':1})})
+    verifier,checked=verified(h,p,producer,1)
+    state=h.request('GET',f"/api/projects/{p['id']}/research")
+    row=next(item for item in state['trials'] if item['run_id']==source['id'])
+    assert row['verification_status']=='accepted'
+    assert row['numerical_verification']['missing_pointers']==['/unverified']
+    assert row['numerical_verification']['ready'] is False
+    assert row['comparison_eligible'] is False
+
+
 def test_reverified_edited_file_cannot_promote_old_recorded_numbers(verification_worker):
     h=verification_worker; p=project(h,required=True); producer,source=produced(h,p)
     subprocess.run(arithmetic_command(501),cwd=h.output(source)/'workspace',check=True)

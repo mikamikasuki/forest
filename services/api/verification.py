@@ -317,7 +317,7 @@ def verification_for_run(session, run_or_id):
 
 def numerical_coverage_for_run(session, run_or_id, relative=None):
     """Complete JSON handoffs require checks of every transmitted numeric leaf."""
-    from research.paper.evidence import _numbers, resolve_pointer
+    from research.paper.evidence import _numbers
     source=get(session,TaskRun,run_or_id) if isinstance(run_or_id,str) else run_or_id
     metrics_file=source.config.get('metrics_file') or source.metrics.get('metrics_file') or 'metrics.json'
     relative=relative or metrics_file
@@ -337,17 +337,20 @@ def numerical_coverage_for_run(session, run_or_id, relative=None):
         return {'ready':False,'verification_status':'inconclusive','metric_file':relative,
             'checked_pointers':sorted(checked),'missing_pointers':[],
             'verification_scope':'Numerical handoff has no complete readable accepted artifact scope'}
-    missing=sorted(set(numbers)-checked)
-    mismatches=[]
+    from research.validation.metrics import numerical_coverage_pointers, recorded_metric_numbers
+    recorded={}
+    objective_metric=None
     if relative==metrics_file:
         stored_metrics=source.metrics.get('observed_metrics',source.metrics)
-        for pointer,value in numbers.items():
-            try:
-                stored=resolve_pointer(stored_metrics,pointer)
-            except (KeyError,IndexError,ValueError,TypeError):
-                stored=None
-            if isinstance(stored,bool) or not isinstance(stored,(int,float)) or stored!=value:
-                mismatches.append(pointer)
+        try:
+            recorded=recorded_metric_numbers(stored_metrics, numbers,
+                strip_command_metadata=source.kind=='command' and 'observed_metrics' not in source.metrics)
+        except (TypeError,ValueError):
+            recorded={}
+        project=get(session,Project,source.project_id)
+        objective=(project.config or {}).get('objective') if isinstance(project.config,dict) else None
+        objective_metric=objective.get('metric') if isinstance(objective,dict) else None
+    missing,mismatches=numerical_coverage_pointers(numbers,recorded,checked,objective_metric=objective_metric)
     accepted=observed['verification_status']=='accepted' and not missing and not mismatches
     return {'ready':accepted,'verification_status':'accepted' if accepted else 'inconclusive',
         'metric_file':relative,'checked_pointers':sorted(checked),'missing_pointers':missing,
