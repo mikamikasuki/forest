@@ -12,6 +12,7 @@ from fastapi import APIRouter, Body, UploadFile, File
 from fastapi.responses import Response, FileResponse
 from sqlalchemy import select
 from research.literature.sources import bibtex, default_citation_key, unique_citation_key
+from research.validation.comparability import same_declaration
 from .common import *
 from .schemas import ResourceCreate
 from services.worker.scheduler import _lock_project, enqueue
@@ -250,6 +251,11 @@ def adopt(ident:str,body:dict=Body(default={})):
         s.refresh(idea)
         g=graph_from_db(s,p)
         request_id=body.get('request_id')
+        # Keep the caller's supplied material fields, before resolving defaults
+        # or normalizing the executable config. Revision is a precondition,
+        # not part of the replayed adoption intent.
+        adoption_intent = deepcopy({key: body[key] for key in
+            ('branch_id', 'title', 'instructions', 'config', 'inputs') if key in body})
         if request_id is not None:
             if not isinstance(request_id,str) or not request_id or len(request_id)>120:
                 error('INVALID_REQUEST_ID','Use a nonempty request_id of at most 120 characters',422)
@@ -257,6 +263,10 @@ def adopt(ident:str,body:dict=Body(default={})):
             previous=s.scalar(select(CommandReceipt).where(CommandReceipt.project_id==p.id,CommandReceipt.request_id==receipt_key))
             if previous:
                 if previous.response.get('idea_id')!=idea.id: error('REQUEST_ID_CONFLICT','This request_id belongs to another idea',409)
+                if 'adoption_intent' not in previous.response:
+                    error('REQUEST_ID_CONFLICT','Original adoption intent is unavailable; inspect the current graph before retrying',409)
+                if not same_declaration(previous.response['adoption_intent'], adoption_intent):
+                    error('REQUEST_ID_CONFLICT','This request_id belongs to a different adoption intent',409)
                 g.pop('_history',None)
                 return g
         if body.get('expected_revision',p.revision)!=p.revision:
@@ -365,7 +375,7 @@ def adopt(ident:str,body:dict=Body(default={})):
         idea.status='adopted'
         idea.data={**idea.data,'adoption':{'node_ids':adopted_ids,'branch_id':branch_id,'graph_revision':g['revision']}}
         receipt=s.scalar(select(CommandReceipt).where(CommandReceipt.project_id==p.id,CommandReceipt.request_id==graph_request))
-        receipt.response={**receipt.response,'idea_id':idea.id,'node_ids':adopted_ids}
+        receipt.response={**receipt.response,'idea_id':idea.id,'node_ids':adopted_ids,'adoption_intent':adoption_intent}
         emit(s,p.id,'node_changed',{'adopted_idea_id':idea.id,'node_ids':adopted_ids})
         g=graph_from_db(s,p)
         g.pop('_history',None)
