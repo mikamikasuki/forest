@@ -42,7 +42,7 @@ def _key(value):
 def _object_identifier(row):
     for key in ('sample_id', 'unit_id'):
         value = row.get(key)
-        if value is not None and value != '':
+        if value is not None and (not isinstance(value, str) or value.strip()):
             return value
     return None
 
