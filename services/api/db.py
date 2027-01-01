@@ -83,6 +83,13 @@ class CommandReceipt(Identity,Base):
     project_id: Mapped[str] = mapped_column(ForeignKey('projects.id',ondelete='CASCADE'))
     request_id: Mapped[str] = mapped_column(String(160))
     response: Mapped[dict] = mapped_column(JSON)
+class LiteratureImportReceipt(Base):
+    __tablename__='literature_import_receipts'
+    project_id: Mapped[str] = mapped_column(ForeignKey('projects.id',ondelete='CASCADE'),primary_key=True)
+    action_id: Mapped[str] = mapped_column(String(160),primary_key=True)
+    # Retain the receipt after source deletion so retries cannot resurrect it.
+    source_id: Mapped[str] = mapped_column(String(64))
+
 class TaskRun(Identity,Base):
     __tablename__='task_runs'
     __table_args__=(UniqueConstraint('project_id','request_id'),)
@@ -281,6 +288,18 @@ def migrate():
         from services.research_evolution.service import current_goal
         for project in s.scalars(select(Project)):
             current_goal(s,project)
+        if not s.get(Migration,7):
+            # Only the last origin on each legacy paper is recoverable.
+            papers=select(SourcePaper).order_by(SourcePaper.created_at,SourcePaper.id)
+            for paper in s.scalars(papers):
+                if not isinstance(paper.data,dict):
+                    continue
+                action=paper.data.get('origin_action_id')
+                if isinstance(action,str) and action.strip() and len(action)<=160:
+                    if not s.get(LiteratureImportReceipt,(paper.project_id,action)):
+                        s.add(LiteratureImportReceipt(project_id=paper.project_id,
+                                                      action_id=action,source_id=paper.id))
+            s.add(Migration(version=7))
         if not s.get(Migration,6): s.add(Migration(version=6))
         if not s.get(Migration,1): s.add(Migration(version=1))
         if not s.get(Migration,3): s.add(Migration(version=3))
@@ -302,4 +321,4 @@ if __name__=='__main__':
     # same metadata rather than a second __main__ Base missing its registrations.
     from services.api.db import migrate as migrate_schema
     migrate_schema()
-    print('FOREST database schema 6 ready')
+    print('FOREST database schema 7 ready')
