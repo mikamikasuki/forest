@@ -66,6 +66,16 @@ def complete_draft(evidence):
             'claim_ids': []}
 
 
+@pytest.mark.parametrize('metric,bound', [(True, 1), (False, 0), (1, True), (0, False), (True, True)])
+def test_check_paper_rejects_boolean_metric_bindings(tmp_path, metric, bound):
+    (tmp_path / 'paper.tex').write_text(r'\Result')
+    (tmp_path / 'metrics.json').write_text(json.dumps({'score': metric}))
+    binding = {'macro': 'Result', 'file': 'metrics.json', 'pointer': '/score', 'value': bound}
+    (tmp_path / 'bindings.json').write_text(json.dumps([binding]))
+
+    assert [issue['code'] for issue in check_paper(tmp_path)['issues']] == ['stale_metric']
+
+
 def test_actual_multirun_equations_tables_figures_and_standalone_pdf(tmp_path):
     runs, sources = actual_materials(tmp_path)
     evidence = collect_evidence(runs, sources, required_run_ids=['run-40', 'run-160'])
