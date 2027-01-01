@@ -220,7 +220,8 @@ def _protocol(run):
         if not isinstance(computed, dict) or not isinstance(computed.get('records'), list):
             raise ValueError('statistical_results requires typed records')
         prefix = ['statistical_results'] if 'statistical_results' in metrics else ['statistics']
-        return {'_computed': computed, 'metrics': computed.get('metrics', {}),
+        return {'_computed': computed, 'condition': _context_condition(run, {}),
+                'metrics': computed.get('metrics', {}),
                 'axes': computed.get('axes', {}), 'duplicate_policy': 'merge_identical'}, prefix, 'computed'
     explicit = metrics.get('statistics')
     if explicit is None and 'observations' in metrics:
@@ -309,6 +310,24 @@ def _row_condition(row, declared):
     if 'condition' not in row:
         return deepcopy(declared)
     return _scoped_condition(row['condition'], declared)
+
+
+def _reported_row(row, declared):
+    """Bind imported identities to the run without wrapping an already scoped condition."""
+    row = deepcopy(row)
+    if not isinstance(declared, dict) or 'comparison_scope' not in declared:
+        return row
+    if not isinstance(row, dict):
+        raise ValueError('Computed coverage identities must be objects')
+    value = row.get('condition')
+    if value is None:
+        row['condition'] = deepcopy(declared)
+    elif isinstance(value, dict) and 'comparison_scope' in value:
+        if _canonical(value['comparison_scope']) != _canonical(declared['comparison_scope']):
+            raise ValueError('Computed condition declares a comparison scope that conflicts with its run')
+    else:
+        row['condition'] = _scoped_condition(value, declared)
+    return row
 
 
 def _axes(protocols):
@@ -440,7 +459,7 @@ def _reported_results(protocols, definitions):
             for position, supplied in enumerate(rows):
                 if not isinstance(supplied, dict):
                     raise ValueError('Computed statistical records must be objects')
-                row = deepcopy(supplied)
+                row = _reported_row(supplied, protocol['condition'])
                 metric = _label(row.get('metric'), 'metric')
                 row['metric'] = metric
                 row['dataset'] = _label(row.get('dataset'), 'dataset')
@@ -591,6 +610,7 @@ def _inherit_coverage(coverage, protocols, observations, records):
         for row in source.get('missing', []):
             if not isinstance(row, dict):
                 raise ValueError('Computed coverage identities must be objects')
+            row = _reported_row(row, protocol['condition'])
             if row.get('level', 'record') == 'record' and _key(row) in available:
                 continue
             if row.get('level') == 'observation' and any(_key(item) == _key(row) and
@@ -598,10 +618,11 @@ def _inherit_coverage(coverage, protocols, observations, records):
                 (row.get('unit_id') is None or _canonical(item['unit_id']) == _canonical(row['unit_id'])) for item in observations):
                 continue
             if _canonical(row) not in {_canonical(item) for item in coverage['missing']}:
-                coverage['missing'].append(deepcopy(row))
+                coverage['missing'].append(row)
         for row in source.get('unexpected', []):
+            row = _reported_row(row, protocol['condition'])
             if _canonical(row) not in {_canonical(item) for item in coverage['unexpected']}:
-                coverage['unexpected'].append(deepcopy(row))
+                coverage['unexpected'].append(row)
         if source.get('design_declared') is True:
             coverage['design_declared'] = True
         coverage['expected_count'] = max(coverage['expected_count'], source.get('expected_count', 0))
