@@ -546,8 +546,26 @@ def _advance_research_submission(session, run, output):
         'action_id':action_id,'run_ids':receipt.get('run_ids',[])})
 
 
-def _invalidate_failed_run_dependents(session, project_id, node_id):
-    """Invalidate graph consumers when a current run no longer has a result."""
+def _dependent_run_ids(session, project_id, superseded_run_id):
+    """Follow immutable execution dependencies, not arbitrary run references."""
+    dependents = {}
+    for run_id, dependencies in session.execute(
+            select(TaskRun.id, TaskRun.dependencies).where(TaskRun.project_id == project_id)):
+        for dependency in dependencies or ():
+            dependents.setdefault(dependency, []).append(run_id)
+    affected = set()
+    pending = list(dependents.get(superseded_run_id, ()))
+    while pending:
+        run_id = pending.pop()
+        if run_id in affected:
+            continue
+        affected.add(run_id)
+        pending.extend(dependents.get(run_id, ()))
+    return affected
+
+
+def _invalidate_run_dependents(session, project_id, node_id, *, superseded_run_id=None):
+    """Invalidate graph consumers of a failed or superseded current result."""
     from research.kernel.graph import ImpactAnalyzer
     from services.api.common import graph_from_db
 
@@ -557,20 +575,32 @@ def _invalidate_failed_run_dependents(session, project_id, node_id):
     impact = ImpactAnalyzer(graph_from_db(session, project)).resolve([{
         'id': node_id,
         'category': 'semantic',
-        'reason': 'Latest current run failed or was interrupted',
+        'reason': ('Current result was superseded by a completed run'
+                   if superseded_run_id else 'Latest current run failed or was interrupted'),
     }])
+    obsolete_runs = (_dependent_run_ids(session, project_id, superseded_run_id)
+                     if superseded_run_id else None)
     rerun_nodes = set(impact['rerun_nodes'])
     refresh_nodes = set(impact['refresh_nodes'])
     for dependent_id in (rerun_nodes | refresh_nodes) - {node_id}:
         dependent = session.get(Node, dependent_id)
         if dependent is None:
             continue
-        extra = {**(dependent.extra or {}), 'context_stale': True}
-        if dependent.outputs:
+        extra = dict(dependent.extra or {})
+        result_obsolete = obsolete_runs is None or extra.get('last_run_id') in obsolete_runs
+        execution_obsolete = obsolete_runs is None or extra.get('latest_run_id') in obsolete_runs
+        if not (result_obsolete or execution_obsolete):
+            continue
+        extra['context_stale'] = True
+        if result_obsolete and dependent.outputs:
             dependent.deliverable_status = 'needs_update'
             extra['results_current'] = False
         extra['needs_rerun'] = dependent_id in rerun_nodes
-        extra['rerun_generation'] = int(extra.get('rerun_generation', 0)) + 1
+        # A queued/running graph rerun can already be bound to the new producer.
+        # Its old visible result is stale, but its new execution must be allowed
+        # to promote the replacement without an artificial generation mismatch.
+        if execution_obsolete:
+            extra['rerun_generation'] = int(extra.get('rerun_generation', 0)) + 1
         dependent.extra = extra
 
 
@@ -1089,6 +1119,7 @@ class WorkerLoop:
                             n.deliverable_status='needs_update'
                             n.extra={**n.extra,'results_current':False}
                         else:
+                            previous_run_id = n.extra.get('last_run_id')
                             n.deliverable_status='ready_for_review' if r.status=='completed' else 'draft'
                             current_result={**n.extra,'results_current':r.status=='completed','last_run_id':r.id,'result_revision':r.node_revision,
                                 'verification_status':r.resource.get('verification_status','unverified')}
@@ -1103,7 +1134,13 @@ class WorkerLoop:
                             for filename in ('metrics.json','predictions.csv','sources.json','verification.json','workspace/agent_result.json','workspace/theory_check.json'):
                                 if (output/filename).is_file(): n.outputs.append({'kind':'file','path':r.output_path+'/'+filename,'project_scope':True,'node_revision':r.node_revision})
                             if r.status != 'completed':
-                                _invalidate_failed_run_dependents(s, r.project_id, n.id)
+                                _invalidate_run_dependents(s, r.project_id, n.id)
+                            elif previous_run_id and previous_run_id != r.id:
+                                previous = s.get(TaskRun, previous_run_id)
+                                if (previous and previous.node_id == n.id and previous.status == 'completed'
+                                        and previous.node_revision == r.node_revision):
+                                    _invalidate_run_dependents(s, r.project_id, n.id,
+                                                               superseded_run_id=previous.id)
                 self.processes.pop(ident,None)
     def run(self):
         self.reconcile_completed()
