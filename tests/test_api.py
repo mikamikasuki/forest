@@ -3042,6 +3042,55 @@ def case_regenerated_run_output_does_not_inherit_file_tombstone_origin(client, a
     assert rows['origin'] == 'measured', rows
 
 
+def case_data_rows_classifies_only_selected_run_output_as_measured(client, app):
+    from services.api.common import project_dir
+    from services.api.db import FileRevision, Session, TaskRun
+
+    project = create(client)
+    project_id = project['id']
+    with Session.begin() as session:
+        run = TaskRun(project_id=project_id, request_id='raw-origin',
+                      kind='experiment', status='completed', output_path='runs/fixture')
+        malformed_runs = [
+            TaskRun(project_id=project_id, request_id=f'malformed-origin-{i}',
+                    kind='experiment', status='completed', output_path=output)
+            for i, output in enumerate(('', ' ', '.', '..'))
+        ]
+        session.add_all([run, *malformed_runs])
+        session.flush()
+        run_id = run.id
+        malformed_run_ids = [item.id for item in malformed_runs]
+        session.add(FileRevision(project_id=project_id, path='edited.csv',
+                                 origin='user_edited', revision=1))
+        session.add(FileRevision(project_id=project_id, path='runs/fixture/deleted.csv',
+                                 origin='deleted', revision=2))
+        session.add(FileRevision(project_id=project_id, path='untracked.csv',
+                                 origin='renamed', revision=2))
+        session.add(FileRevision(project_id=project_id, path='runs/fixture/edited.csv',
+                                 origin='user_edited', revision=3))
+
+    root = project_dir(project_id)
+    for relative in ('unrelated.csv', 'runs/fixture2/result.csv',
+                     'runs/fixture/predictions.csv', 'runs/fixture/deleted.csv',
+                     'edited.csv', 'untracked.csv', 'runs/fixture/edited.csv'):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('value\n42\n')
+
+    endpoint = f'/api/data/{run_id}/rows'
+    assert ok(client.get(endpoint))['origin'] == 'measured'
+    assert ok(client.get(endpoint, params={'path': 'runs/./fixture/deleted.csv'}))['origin'] == 'measured'
+    for relative in ('unrelated.csv', 'runs/fixture2/result.csv', 'untracked.csv'):
+        result = ok(client.get(endpoint, params={'path': relative}))
+        assert result['rows'] == [{'value': 42}]
+        assert result['origin'] == 'executor_or_import', result
+    assert ok(client.get(endpoint, params={'path': './edited.csv'}))['origin'] == 'user_edited'
+    assert ok(client.get(endpoint, params={'path': 'runs/fixture/edited.csv'}))['origin'] == 'user_edited'
+    for malformed_run_id in malformed_run_ids:
+        assert ok(client.get(f'/api/data/{malformed_run_id}/rows',
+                             params={'path': 'unrelated.csv'}))['origin'] == 'executor_or_import'
+
+
 def case_data_rows_enforces_table_read_limits(client, app):
     import numpy as np
     import pyarrow as pa
