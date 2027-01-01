@@ -11,7 +11,9 @@ from tempfile import TemporaryDirectory
 from fastapi import APIRouter, Body, UploadFile, File
 from fastapi.responses import Response, FileResponse
 from sqlalchemy import select
+from sqlalchemy.orm.attributes import flag_modified
 from research.literature.sources import bibtex, default_citation_key, unique_citation_key
+from research.validation.comparability import same_declaration
 from .common import *
 from .schemas import ResourceCreate
 from services.worker.scheduler import _lock_project, enqueue
@@ -731,12 +733,19 @@ def install_resource_routes(name,model):
                 else:
                     updated=validate_bindings(s,r.project_id,{**r.data,**body['data']})
                 render_inputs=('kind','style','code','code_origin','code_trusted','run_ids','metric','data','caption','purpose','image_prompt','narrative_mode','image_variants','candidates')
-                if name=='figures' and any(updated.get(key)!=r.data.get(key) for key in render_inputs):
+                if name=='figures' and any(
+                    not same_declaration(updated.get(key),r.data.get(key)) for key in render_inputs
+                ):
                     for key in ('outputs','svg_path','png_path','pdf_path','jpg_path','jpeg_path','visual_selection'):
                         updated.pop(key,None)
                     updated['visual_review_status']='stale'
                     invalidated_figure=True
+                # SQLAlchemy uses Python equality for JSON, so an otherwise
+                # unchanged figure can silently lose a boolean/number edit.
+                force_data_write=(name=='figures' and updated==r.data
+                                  and not same_declaration(updated,r.data))
                 r.data=updated
+                if force_data_write: flag_modified(r,'data')
             if model is SourcePaper:
                 if _effective_library_pdf(r.project_id, r.data) != previous_pdf:
                     for passage in s.scalars(select(SourcePassage).where(
