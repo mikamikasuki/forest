@@ -235,6 +235,45 @@ def test_node_add_generates_one_submission_id_and_reuses_explicit_id(tmp_path, m
     assert generated == ["generated-id"]
 
 
+@pytest.mark.parametrize("response", [
+    *[{"runs": [{"id": "r1"}, {"id": "r2"}], "run_ids": ids}
+      for ids in ("r1", "", {"r1": True}, None, 1, ["r1", None], ["r1", []], [""], [" "], [".."])],
+    {"id": 1}, {"id": "r1", "run_ids": [None]}, {"runs": [{}]}, {"runs": [None]},
+    {"runs": [{"id": "r1"}, {"id": []}]},
+])
+def test_wait_rejects_invalid_submission_ids_before_polling(response):
+    def handler(call):
+        if call["method"] == "POST": return response
+        return {"id": call["path"].split("/")[-1], "status": "completed"}
+
+    scenario = HTTPScenario(handler)
+    with pytest.raises(CliError) as error:
+        scenario.execute(["--json", "node", "run", "n1", "--scope", "descendants", "--wait"])
+    assert error.value.code == "INVALID_RESPONSE" and error.value.exit_code == 1
+    assert [call["method"] for call in scenario.calls] == ["POST"]
+
+
+@pytest.mark.parametrize("response, expected", [
+    ({"id": "r1"}, ["r1"]),
+    ({"run_ids": ["r1", "r2"]}, ["r1", "r2"]),
+    ({"runs": [{"id": "r1"}]}, ["r1"]),
+    ({"run_ids": [], "runs": [{"id": "r1"}]}, ["r1"]),
+    ({"run_ids": []}, []),
+    ({"run_ids": [], "runs": []}, []),
+    ({"runs": []}, []),
+])
+def test_wait_polls_only_submitted_runs(response, expected):
+    def handler(call):
+        if call["method"] == "POST": return response
+        return {"id": call["path"].split("/")[-1], "status": "completed"}
+
+    scenario = HTTPScenario(handler)
+    assert scenario.execute(["--json", "node", "run", "n1", "--wait"]) == 0
+    assert sorted(call["path"] for call in scenario.calls if call["method"] == "GET") == [
+        f"/api/runs/{rid}" for rid in expected
+    ]
+
+
 def test_submission_is_accepted_without_wait_and_failed_ancestor_ends_multi_wait(capsys):
     def handler(call):
         if call["method"] == "POST": return {"runs": [{"id": "ancestor"}, {"id": "child"}]}
