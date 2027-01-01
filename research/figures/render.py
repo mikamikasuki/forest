@@ -113,6 +113,10 @@ def render_figure(output_dir, data, style=None, kind="bar"):
     if kind == "bar":
         if not {metric, 'method', 'dataset'} <= set(frame):
             plt.close(fig); raise ValueError(f"Bar charts require dataset, method and {metric} columns")
+        if any(frame[key].isna().any() or any(isinstance(value, str) and not value.strip() for value in frame[key])
+               for key in ('dataset', 'method')):
+            plt.close(fig)
+            raise ValueError('Bar charts require nonblank dataset and method identities')
         if not np.isfinite(pd.to_numeric(frame[metric], errors='coerce')).all():
             plt.close(fig); raise ValueError('Figure measurements must be finite numeric values')
         if frame.duplicated(['dataset', 'method']).any():
