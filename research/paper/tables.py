@@ -32,6 +32,14 @@ def _unique(values):
     return result
 
 
+def _metric_bindings(evidence):
+    items = evidence.get('metrics', [])
+    bindings = {item['id']: item for item in items}
+    if len(bindings) != len(items):
+        raise ValueError('Statistical tables require unique metric binding IDs')
+    return bindings
+
+
 def _finite(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
@@ -231,7 +239,7 @@ def _record_table(block, evidence, spec):
     selected = _selected(records, spec)
     if any(not isinstance(record.get('id'), str) or not _TOKEN_ID.fullmatch(record['id']) for record in selected) or len({record['id'] for record in selected}) != len(selected):
         raise ValueError('Statistical table record IDs must be distinct actual identifiers')
-    metrics = {metric['id']: metric for metric in evidence.get('metrics', [])}
+    metrics = _metric_bindings(evidence)
     complete = spec.get('require_complete', block.get('argumentative_duty') == 'effectiveness')
     if complete:
         coverage = statistics.get('coverage') or {}
@@ -379,7 +387,7 @@ def _comparison_table(block, evidence, spec):
         raise ValueError('Statistical comparison IDs must be distinct actual identifiers')
     if spec.get('uncertainty', 'auto') not in ('auto', 'ci'):
         raise ValueError('Paired effect tables display their computed confidence intervals')
-    metrics = {metric['id']: metric for metric in evidence.get('metrics', [])}
+    metrics = _metric_bindings(evidence)
     fields = ['improvement', 'ci_low', 'ci_high', 'n_pairs']
     include_p = all(record.get('adjusted_p') is not None for record in comparisons)
     columns = ['Comparison', 'Improvement', 'Confidence interval', 'Paired units'] + (['Adjusted p'] if include_p else [])
@@ -537,7 +545,7 @@ def default_statistical_tables(evidence):
                        'label': 'tab:statistical-effects', 'argumentative_duty': 'effectiveness',
                        'caption': 'Paired improvements for the evaluated method comparisons.'})
     checkpoints = _unique(record['x'] for record in records if record.get('x') is not None)
-    metrics = {metric['id']: metric for metric in evidence.get('metrics', [])}
+    metrics = _metric_bindings(evidence) if checkpoints else {}
     for index, checkpoint in enumerate(checkpoints):
         representative = next(record for record in records if _key(record.get('x')) == _key(checkpoint))
         checkpoint_label = _axis_setting(checkpoint, statistics, representative, metrics)
