@@ -33,7 +33,10 @@ def validate_statistical_data(data):
     if not isinstance(data, dict) or not isinstance(data.get('statistical_results'), dict):
         raise ValueError('Statistical plotting requires a structured analysis result')
     result = data['statistical_results']
-    bindings = {item['id']: item for item in data.get('metric_bindings', [])}
+    items = data.get('metric_bindings', [])
+    bindings = {item['id']: item for item in items}
+    if len(bindings) != len(items):
+        raise ValueError('Statistical plots require unique metric binding IDs')
     if not bindings:
         raise ValueError('Statistical plots require actual numeric source bindings')
     if not result.get('coverage', {}).get('complete', False):
