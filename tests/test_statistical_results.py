@@ -323,6 +323,10 @@ def test_legacy_comparison_reorients_ci_but_does_not_promote_bootstrap_tail():
     assert contrast['improvement'] == .1
     assert contrast['ci_low'] == .05 and contrast['ci_high'] == .15
     assert contrast['p_value'] is contrast['adjusted_p'] is None
+    analysis = publication_analysis([{'id': 'r', 'metrics': metrics}])
+    imported = build_statistical_results([analysis])['comparisons'][0]
+    assert imported['uncertainty'] == contrast['uncertainty']
+    assert imported['sampling_unit'] == 'reported paired object'
 
 
 def test_legacy_single_object_comparison_keeps_effect_but_drops_interval():
@@ -416,6 +420,114 @@ def test_computed_analysis_can_be_the_only_paper_evidence():
     assert all(location['run_id'] == 'analysis' and
                location['pointer'].startswith('/statistical_results/records/0/')
                for location in computed['source_locations'])
+
+
+@pytest.mark.parametrize('change', [
+    {'n_seeds': 50}, {'n_seeds': 2}, {'n_seeds': 0},
+    {'n_units': 4, 'n_seeds': None}, {'sampling_unit': 'unit_id'},
+])
+def test_computed_sampling_conflicts_do_not_reach_paper_evidence(change):
+    raw = explicit(observations([2, 5, 11]), uncertainty={'type': 't_ci', 'independent': True})
+    analysis = publication_analysis([raw])
+    analysis['metrics']['statistical_results']['records'][0].update(change)
+    supplied = bundle([analysis])
+    before = deepcopy(supplied)
+    with pytest.raises(ValueError, match='sampling|n_observations'):
+        attach_statistical_evidence(supplied)
+    assert supplied == before
+
+
+def test_computed_sampling_counts_remain_distinct_for_repeated_objects():
+    rows = observations([2, 5, 11], unit_id='a') + observations([1, 4, 7], unit_id='b')
+    analysis = publication_analysis([explicit(rows, uncertainty={'unit': 'unit_id'})])
+    row = build_statistical_results([analysis])['records'][0]
+    assert (row['n_units'], row['n_seeds'], row['n_observations']) == (2, 3, 6)
+    analysis['metrics']['statistical_results']['records'][0]['n_seeds'] = 7
+    with pytest.raises(ValueError, match='n_observations'):
+        build_statistical_results([analysis])
+
+    for row in rows:
+        row['unit_id'] += str(row.pop('seed'))
+    analysis = publication_analysis([explicit(rows, uncertainty={'unit': 'unit_id'})])
+    row = build_statistical_results([analysis])['records'][0]
+    assert row['n_units'] == 6 and row['n_seeds'] == 0
+
+
+def test_computed_sampling_checks_complementary_counts_after_merge():
+    raw = explicit(observations([2, 5, 11]))
+    first = publication_analysis([raw])
+    second = publication_analysis([raw])
+    second['id'] = 'other'
+    first['metrics']['statistical_results']['records'][0]['n_seeds'] = None
+    second['metrics']['statistical_results']['records'][0].update(n_units=None, n_seeds=2)
+    assert build_statistical_results([first])['records'][0]['n_seeds'] is None
+    assert build_statistical_results([second])['records'][0]['n_units'] is None
+    for runs in ([first, second], [second, first]):
+        with pytest.raises(ValueError, match='sampling'):
+            build_statistical_results(runs)
+
+
+def test_computed_overlapping_sample_counts_must_match_exactly():
+    def summary(n):
+        return {'id': str(n), 'metrics': {'summary': [
+            {'dataset': 'D', 'method': 'A', 'accuracy': .8, 'n': n}]}}
+
+    with pytest.raises(ValueError, match='disagree on n_units'):
+        build_statistical_results([summary(10**11), publication_analysis([summary(10**11 + 1)])])
+
+
+def test_computed_se_supplies_its_own_sampling_declaration_when_merged():
+    raw = explicit(observations([2, 5, 11]))
+    reported = publication_analysis([explicit(observations([2, 5, 11]),
+                                              uncertainty={'type': 'se', 'independent': True})])
+    row = build_statistical_results([raw, reported])['records'][0]
+    assert row['se'] == pytest.approx(row['sd'] / math.sqrt(3))
+    assert row['uncertainty']['type'] == 'se'
+    assert row['uncertainty']['independent'] is True
+
+
+@pytest.mark.parametrize('kind', ['se', 't_ci', 'bootstrap'])
+@pytest.mark.parametrize('independent', [False, 1, None])
+def test_computed_inference_requires_explicit_independence(kind, independent):
+    raw = explicit(observations([2, 5, 11]), uncertainty={'type': kind, 'independent': True})
+    analysis = publication_analysis([raw])
+    uncertainty = analysis['metrics']['statistical_results']['records'][0]['uncertainty']
+    if independent is None:
+        del uncertainty['independent']
+    else:
+        uncertainty['independent'] = independent
+    with pytest.raises(ValueError, match='independent'):
+        build_statistical_results([analysis])
+
+
+@pytest.mark.parametrize('kind, fields', [
+    ('reported_ci', {'ci_low': .63, 'ci_high': .89, 'confidence': .95}),
+    ('reported_se', {'se': .05}),
+])
+def test_reported_uncertainty_retains_external_sampling_scope(kind, fields):
+    uncertainty = {'type': kind, 'unit': 'unit_id', 'scope': 'Cluster-adjusted across five sites',
+                   'independent': False, 'confidence': fields.get('confidence')}
+    record = {'dataset': 'D', 'method': 'A', 'metric': 'accuracy', 'estimate': .8,
+              'n_units': 20, 'n_observations': 20, 'uncertainty': uncertainty, **fields}
+    run = {'id': 'external', 'metrics': {'statistical_results': {'records': [record]}}}
+    row = build_statistical_results([run])['records'][0]
+    assert row['uncertainty'] == uncertainty
+    assert row['sampling_unit'] == 'unit_id'
+    assert all(row[key] == value for key, value in fields.items())
+
+
+def test_computed_paired_sampling_checked_even_without_a_hypothesis_test():
+    rows = observations([2, 5, 11], method='A') + observations([1, 4, 7], method='B')
+    analysis = publication_analysis([explicit(rows, comparisons=[{
+        'candidate': 'A', 'baseline': 'B', 'uncertainty': {'type': 't_ci', 'independent': True}}])])
+    contrast = analysis['metrics']['statistical_results']['comparisons'][0]
+    contrast['n_pairs'] = 2
+    with pytest.raises(ValueError, match='sampling'):
+        build_statistical_results([analysis])
+    contrast['n_pairs'] = 3
+    contrast['uncertainty']['independent'] = False
+    with pytest.raises(ValueError, match='independent'):
+        build_statistical_results([analysis])
 
 
 def test_computed_and_original_evidence_merge_without_double_counting():

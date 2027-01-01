@@ -74,6 +74,7 @@ _KNOWN = {
     'latency': ('lower', 's'), 'parameters': ('lower', 'count'),
 }
 _IDENTITY = ('dataset', 'method', 'metric', 'condition', 'x')
+_COUNT_FIELDS = ('n_units', 'n_seeds', 'n_observations', 'n_pairs')
 _VALUE_FIELDS = ('estimate', 'sd', 'se', 'ci_low', 'ci_high', 'confidence',
                  'n_units', 'n_seeds', 'n_observations', 'improvement', 'n_pairs', 'p_value', 'adjusted_p')
 
@@ -132,6 +133,13 @@ def _definition(metric, definitions):
     return definition
 
 
+def _check_independence(uncertainty):
+    # Only the built-in inferential methods make this assumption. Reported
+    # intervals and standard errors retain the source's own sampling scope.
+    if uncertainty.get('type') in ('se', 't_ci', 'bootstrap') and uncertainty.get('independent') is not True:
+        raise ValueError('Inferential uncertainty requires independent:true for the chosen statistical unit')
+
+
 def _uncertainty(config, has_objects):
     config = deepcopy(config or {})
     kind = config.get('type', 'sd')
@@ -144,8 +152,7 @@ def _uncertainty(config, has_objects):
         unit = 'seed'
     if unit not in {'seed', 'unit_id'}:
         raise ValueError('uncertainty.unit must identify seed or unit_id')
-    if kind in {'se', 't_ci', 'bootstrap'} and config.get('independent') is not True:
-        raise ValueError('Inferential uncertainty requires independent:true for the chosen statistical unit')
+    _check_independence(config)
     confidence = _number(config.get('confidence', 0.95), 'confidence')
     if not 0 < confidence < 1:
         raise ValueError('Confidence must be between zero and one')
@@ -467,7 +474,7 @@ def _reported_results(protocols, definitions):
                     raise ValueError('Computed interval endpoints are reversed')
                 if row['ci_low'] is not None and (row['confidence'] is None or not 0 < row['confidence'] < 1):
                     raise ValueError('Computed intervals require a confidence level in (0,1)')
-                for field in ('n_units', 'n_seeds', 'n_observations', 'n_pairs'):
+                for field in _COUNT_FIELDS:
                     count = row.get(field)
                     if count is not None and (isinstance(count, bool) or not isinstance(count, int) or count < (0 if field == 'n_seeds' else 1)):
                         raise ValueError(f'Computed {field} requires a valid integer count')
@@ -481,8 +488,6 @@ def _reported_results(protocols, definitions):
                         raise ValueError('Computed nested uncertainty confidence must be a finite number')
                     if row['confidence'] is not None and not math.isclose(float(nested_confidence), row['confidence'], rel_tol=1e-10, abs_tol=1e-12):
                         raise ValueError('Computed nested uncertainty confidence disagrees with the interval confidence')
-                if row['n_units'] == 1 and any(row.get(field) is not None for field in ('sd', 'se', 'ci_low', 'ci_high')):
-                    raise ValueError('A single statistical unit cannot supply estimated uncertainty')
                 for field in ('p_value', 'adjusted_p'):
                     if row[field] is not None and not 0 <= row[field] <= 1:
                         raise ValueError('Computed p-values must be in [0,1]')
@@ -490,6 +495,7 @@ def _reported_results(protocols, definitions):
                         and any(row.get(field) is not None for field in ('test', 'p_value', 'adjusted_p'))):
                     raise ValueError('A paired hypothesis test requires at least two independent pairs')
                 row['sampling_unit'] = row.get('sampling_unit', uncertainty['unit'])
+                _validate_reported_sampling(row)
                 # Preserve historical provenance without treating it as a current
                 # bundle location: this result is measured in the current run.
                 row['upstream_source_locations'] = deepcopy(row.get('source_locations', []))
@@ -501,6 +507,31 @@ def _reported_results(protocols, definitions):
                 row['origin'] = 'reported_statistical_results'
                 target.append(row)
     return records, comparisons
+
+
+def _validate_reported_sampling(row):
+    uncertainty = row['uncertainty']
+    unit = uncertainty['unit']
+    if not unit.strip() or row['sampling_unit'] != unit:
+        raise ValueError('Computed sampling_unit disagrees with uncertainty.unit')
+
+    # Repeated objects can have more seeds than units, or no seeds at all.
+    # Only counts of the same sampling unit must agree. Keep missing counts unknown.
+    counts = {row.get('n_units'), row.get('n_pairs')}
+    if unit == 'seed':
+        counts.add(row.get('n_seeds'))
+    counts.discard(None)
+    if len(counts) > 1 or 0 in counts:
+        raise ValueError('Computed counts disagree for the declared sampling unit')
+    observations = row.get('n_observations')
+    if observations is not None:
+        for field in ('n_units', 'n_pairs', 'n_seeds'):
+            if row.get(field) is not None and row[field] > observations:
+                raise ValueError(f'Computed {field} cannot exceed n_observations')
+    if (1 in counts or observations == 1) and any(row.get(field) is not None for field in ('sd', 'se', 'ci_low', 'ci_high')):
+        raise ValueError('A single statistical unit cannot supply estimated uncertainty')
+
+    _check_independence(uncertainty)
 
 
 def _merge_reported(records, reported, *, comparison=False):
@@ -521,17 +552,22 @@ def _merge_reported(records, reported, *, comparison=False):
         # summary, but cannot change a known estimate, count or interval.
         for field in _VALUE_FIELDS:
             left, right = current.get(field), row.get(field)
-            if left is not None and right is not None and not math.isclose(float(left), float(right), rel_tol=1e-10, abs_tol=1e-12):
+            if left is None or right is None or left == right:
+                continue
+            if field in _COUNT_FIELDS or not math.isclose(left, right, rel_tol=1e-10, abs_tol=1e-12):
                 raise ValueError(f'Overlapping statistical results disagree on {field}')
         if current.get('ci_low') is not None and row.get('ci_low') is not None:
             for field in ('type', 'unit', 'scope'):
                 if current['uncertainty'].get(field) != row['uncertainty'].get(field):
                     raise ValueError('Overlapping intervals have different inferential scopes')
-        if current.get('ci_low') is None and row.get('ci_low') is not None:
+        adds_se = current.get('se') is None and row.get('se') is not None
+        if current.get('ci_low') is None and (row.get('ci_low') is not None or adds_se):
             current['uncertainty'] = deepcopy(row['uncertainty'])
         for field in _VALUE_FIELDS:
             if current.get(field) is None and row.get(field) is not None:
                 current[field] = row[field]
+        # Two individually valid partial reports can contradict each other.
+        _validate_reported_sampling(current)
         current['source_locations'] = _locations(current['source_locations'] + row['source_locations'])
         if row.get('upstream_source_locations'):
             current['upstream_source_locations'] = _locations(current.get('upstream_source_locations', []) + row['upstream_source_locations'])
