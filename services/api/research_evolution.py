@@ -2,6 +2,7 @@
 from copy import deepcopy
 from fastapi import APIRouter, Body
 from sqlalchemy import select
+from research.validation.comparability import same_declaration
 from .db import Session, Project, CommandReceipt, asdict
 from .common import get, error, emit
 from services.worker.scheduler import _lock_project
@@ -24,7 +25,9 @@ def _replay(session, project, body, operation):
     row=session.scalar(select(CommandReceipt).where(CommandReceipt.project_id==project.id,
         CommandReceipt.request_id==ident))
     if not row: return None
-    if row.response.get('operation')!=operation or row.response.get('intent')!=_intent(body):
+    if row.response.get('operation') != operation or not same_declaration(
+        row.response.get('intent'), _intent(body)
+    ):
         error('REQUEST_ID_CONFLICT','Request identity belongs to a different scientific revision',409)
     return deepcopy(row.response['result'])
 
