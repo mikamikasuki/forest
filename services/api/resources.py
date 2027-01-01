@@ -470,7 +470,9 @@ def data_rows(ident:str,path:str|None=None,offset:int=0,limit:int=100,filter:str
         if not run and not rec: error('NOT_FOUND','Dataset or analysis missing',404)
         pid=run.project_id if run else rec.project_id
         rel=path or (run.output_path+'/predictions.csv' if run else rec.data.get('path',''))
-    p = safe_path(project_dir(pid), rel, True)
+    root = project_dir(pid).resolve()
+    p = safe_path(root, rel, True)
+    rel = p.relative_to(root).as_posix()
     if not p.is_file():
         error('NOT_FILE', 'Select a CSV or Parquet table file', 400)
     with p.open('rb') as source:
@@ -494,7 +496,15 @@ def data_rows(ident:str,path:str|None=None,offset:int=0,limit:int=100,filter:str
         mask=frame.astype(str).apply(lambda col:col.str.contains(filter,case=False,regex=False)).any(axis=1); frame=frame[mask]
     if sort in frame.columns: frame=frame.sort_values(sort,ascending=not descending)
     with Session() as s: revision=s.scalar(select(FileRevision).where(FileRevision.project_id==pid,FileRevision.path==rel))
-    fallback='measured' if run else rec.data.get('source_origin','derived')
+    if run:
+        # A run is a browsing context, not provenance for unrelated files.
+        fallback = 'executor_or_import'
+        if run.output_path and run.output_path.strip():
+            output = (root / run.output_path).resolve()
+            if output != root and output.is_relative_to(root) and p.is_relative_to(output):
+                fallback = 'measured'
+    else:
+        fallback = rec.data.get('source_origin', 'derived')
     origin=effective_file_origin(revision.origin if revision else None,fallback)
     import math
     page=frame.iloc[max(0,offset):max(0,offset)+min(limit,1000)]
