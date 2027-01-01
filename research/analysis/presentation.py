@@ -588,11 +588,18 @@ def _inherit_coverage(coverage, protocols, observations, records):
             raise ValueError('Computed coverage requires a boolean complete flag')
         inherited.append({'run_id': run_id, 'complete': source['complete'],
                           'unit_grid_verified': source.get('unit_grid_verified', False)})
+        # Count only identities actually supplied by this source or explicitly
+        # declared missing. Unrelated merged records cannot explain a count gap.
+        accounted = {_key(row) for row in records
+                     if any(location['run_id'] == run_id for location in row['source_locations'])}
         for row in source.get('missing', []):
             if not isinstance(row, dict):
                 raise ValueError('Computed coverage identities must be objects')
             if row.get('level', 'record') == 'record' and _key(row) in available:
+                accounted.add(_key(row))
                 continue
+            if row.get('level', 'record') == 'record':
+                accounted.add(_key(row))
             if row.get('level') == 'observation' and any(_key(item) == _key(row) and
                 (row.get('seed') is None or _canonical(item['seed']) == _canonical(row['seed'])) and
                 (row.get('unit_id') is None or _canonical(item['unit_id']) == _canonical(row['unit_id'])) for item in observations):
@@ -605,6 +612,8 @@ def _inherit_coverage(coverage, protocols, observations, records):
         if source.get('design_declared') is True:
             coverage['design_declared'] = True
         coverage['expected_count'] = max(coverage['expected_count'], source.get('expected_count', 0))
+        if source.get('unverified_upstream') is True or source.get('expected_count', 0) > len(accounted):
+            coverage['unverified_upstream'] = True
         if source.get('complete') is False and not source.get('missing') and not source.get('unexpected'):
             coverage['unverified_upstream'] = True
     if inherited:
