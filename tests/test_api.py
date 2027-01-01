@@ -3386,6 +3386,66 @@ def case_figure_render_is_invalidated_after_data_or_style_edit(client, app):
     assert response.status_code == 409, response.text
 
 
+def case_figure_json_type_change_invalidates_render(client, app):
+    project = create(client)
+    svg = 'figures/synthetic.svg'
+    ok(client.put(f"/api/projects/{project['id']}/file", json={
+        'path': svg, 'content': '<svg xmlns="http://www.w3.org/2000/svg"/>',
+    }))
+    rendered = {'outputs': {'svg': svg}, 'svg_path': svg,
+                'visual_selection': {'path': svg}}
+    figure = ok(client.post('/api/figures', json={
+        'project_id': project['id'], 'title': 'Synthetic figure',
+        'data': {'kind': 'bar', 'data': {'x': [1], 'y': [True]},
+                 'visual_review_status': 'selected', **rendered},
+    }))
+    url = f"/api/figures/{figure['id']}"
+    figure = ok(client.patch(url, json={
+        'expected_revision': figure['revision'], 'status': 'ready_for_review',
+    }))
+
+    # Dictionary key order and numerically equal JSON numbers are not new render inputs.
+    unchanged = ok(client.patch(url, json={
+        'expected_revision': figure['revision'], 'data': {'data': {'y': [True], 'x': [1.0]}},
+    }))
+    assert unchanged['status'] == 'ready_for_review'
+    assert unchanged['data']['visual_review_status'] == 'selected'
+    assert all(unchanged['data'][key] == value for key, value in rendered.items())
+
+    edited = ok(client.patch(url, json={
+        'expected_revision': unchanged['revision'], 'data': {'data': {'x': [1], 'y': [1]}},
+    }))
+    persisted = ok(client.get(url))
+    for actual in (edited, persisted):
+        assert (type(actual['data']['data']['y'][0]), actual['status'],
+                set(rendered) & actual['data'].keys()) == (int, 'needs_review', set())
+        assert actual['data']['visual_review_status'] == 'stale'
+        assert actual['revision'] == unchanged['revision'] + 1
+
+
+def case_figure_json_type_change_persists_when_already_stale(client, app):
+    project = create(client)
+    original = {'kind': 'bar', 'data': {'y': [1, 0]}, 'visual_review_status': 'stale'}
+    figure = ok(client.post('/api/figures', json={
+        'project_id': project['id'], 'title': 'Unrendered figure',
+        'data': original,
+    }))
+    url = f"/api/figures/{figure['id']}"
+    figure = ok(client.patch(url, json={
+        'expected_revision': figure['revision'], 'status': 'needs_review',
+    }))
+    edited = ok(client.patch(url, json={
+        'expected_revision': figure['revision'], 'replace_data': True,
+        'data': {**original, 'data': {'y': [True, False]}},
+    }))
+    persisted = ok(client.get(url))
+    for actual in (edited, persisted):
+        assert actual['data']['data']['y'][0] is True
+        assert actual['data']['data']['y'][1] is False
+        assert actual['status'] == 'needs_review'
+        assert actual['revision'] == figure['revision'] + 1
+
+
 def case_new_projects_inherit_default_run_mode(client, app):
     ok(client.patch('/api/settings', json={'default_mode': 'manual'}))
     inherited = ok(client.post('/api/projects', json={'name': 'Inherit configured mode'}))
