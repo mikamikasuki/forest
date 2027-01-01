@@ -179,10 +179,17 @@ def render_figure(output_dir, data, style=None, kind="bar"):
         ax.set_ylabel(style.get('ylabel', metric.replace('_', ' ').title() + (' (' + str(style['unit']) + ')' if style.get('unit') else '')))
     elif kind == "line":
         xkey = style.get("x")
-        if not isinstance(xkey, str) or not xkey:
+        if not isinstance(xkey, str) or not xkey.strip() or xkey.strip().casefold() in ('seed', 'random seed', 'repeat'):
             plt.close(fig); raise ValueError('Line charts require an explicit measured x variable; seed is a repetition identity')
         if xkey not in frame or metric not in frame:
-            raise ValueError(f"Line chart requires {xkey} and {metric} columns")
+            plt.close(fig); raise ValueError(f"Line chart requires {xkey} and {metric} columns")
+        if 'dataset' in frame and (frame.dataset.nunique(dropna=False) != 1
+                or frame.dataset.isna().any()
+                or any(isinstance(value, str) and not value.strip() for value in frame.dataset)):
+            plt.close(fig); raise ValueError('Raw line charts require one identified dataset; select a single dataset before rendering')
+        if not all(not isinstance(value, bool) and isinstance(value, (int, float))
+                   and math.isfinite(value) for value in frame[xkey]):
+            plt.close(fig); raise ValueError('Line charts require actual finite numeric x coordinates')
         group = "method" if "method" in frame else None
         if frame.duplicated(([group] if group else []) + [xkey]).any():
             plt.close(fig); raise ValueError('Line charts require one value per method and x position; explicitly aggregate statistical units before rendering')
