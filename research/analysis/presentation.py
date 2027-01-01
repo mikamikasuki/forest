@@ -572,6 +572,16 @@ def _merge_reported(records, reported, *, comparison=False):
         if row.get('upstream_source_locations'):
             current['upstream_source_locations'] = _locations(current.get('upstream_source_locations', []) + row['upstream_source_locations'])
         current['overlap_policy'] = 'Matching identity, estimates, counts and known uncertainty; merged sources counted once'
+    if not comparison:
+        for row in records:
+            if row.get('ci_low') is not None and row['uncertainty'].get('type') == 't_ci':
+                # A matching source may supply a missing count, but row and seed
+                # counts do not establish the number of independent objects.
+                count = row.get('n_units')
+                if count is None and row['sampling_unit'] == 'seed':
+                    count = row.get('n_seeds')
+                if count is None or count < 2:
+                    raise ValueError('Mean t intervals require a count of at least two independent units')
     return records
 
 
