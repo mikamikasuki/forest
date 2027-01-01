@@ -130,7 +130,10 @@ def attach_context_ideas(s,p,graph,overrides=None):
 def save_graph(s,p,graph,*,historical=False):
     from services.research_evolution.service import validate_graph_evolution
     if not historical: validate_graph_evolution(s,p,graph)
-    goal_changed=graph.get('goal',p.goal)!=p.goal or graph.get('goal_contract',p.config.get('goal_contract',{}))!=p.config.get('goal_contract',{})
+    from research.validation.comparability import same_declaration
+    current_contract=p.config.get('goal_contract',{})
+    goal_changed=(graph.get('goal',p.goal)!=p.goal
+        or not same_declaration(graph.get('goal_contract',current_contract),current_contract))
     if goal_changed:
         from services.research_evolution.service import current_goal
         current_goal(s,p)
