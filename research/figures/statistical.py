@@ -51,7 +51,9 @@ def validate_statistical_data(data):
             reference = record.get('refs', {}).get(field)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError('Statistical plotting values must be finite numbers')
-            if reference not in bindings or bindings[reference]['value'] != value:
+            bound = bindings.get(reference, {}).get('value')
+            if (isinstance(bound, bool) or not isinstance(bound, (int, float))
+                    or bound != value):
                 raise ValueError('Statistical plot value does not match its analysis binding: ' + str(identifier) + '/' + field)
             identity = bindings[reference].get('statistical_identity')
             if isinstance(identity, dict):
