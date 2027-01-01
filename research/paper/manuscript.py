@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import json
 import io
 from pathlib import Path
@@ -196,6 +197,26 @@ def cited_keys(source):
             for key in keys.split(",")]
 
 
+def reference_issues(source, directory):
+    """Check literal LaTeX references against the editable manuscript bundle."""
+    directory = Path(directory).resolve()
+    issues = []
+    for figure in re.findall(r"\\includegraphics(?:\[[^]]*\])?\{([^}]+)\}", source):
+        try:
+            asset = (directory / figure).resolve()
+            available = not Path(figure).is_absolute() and asset.is_relative_to(directory) and asset.is_file()
+        except (ValueError, OSError, RuntimeError):
+            available = False
+        if not available:
+            issues.append({"code": "missing_figure", "message": figure})
+    labels = Counter(re.findall(r'\\label\{([^}]+)\}', source))
+    for label in sorted(label for label, count in labels.items() if count > 1):
+        issues.append({'code': 'duplicate_label', 'message': label})
+    for label in sorted(set(re.findall(r'\\(?:ref|eqref|autoref)\{([^}]+)\}', source)) - set(labels)):
+        issues.append({'code': 'undefined_reference', 'message': label})
+    return issues
+
+
 def check_paper(directory, source_name="paper.tex"):
     from research.paper.evidence import load_metrics_json, resolve_pointer
     directory = Path(directory)
@@ -208,14 +229,7 @@ def check_paper(directory, source_name="paper.tex"):
     for key in cited_keys(source):
         if key not in keys:
             issues.append({"code": "missing_citation", "message": key})
-    for figure in re.findall(r"\\includegraphics(?:\[[^]]*\])?\{([^}]+)\}", source):
-        if not (directory / figure).is_file():
-            issues.append({"code": "missing_figure", "message": figure})
-    labels = re.findall(r'\\label\{([^}]+)\}', source)
-    for label in sorted({label for label in labels if labels.count(label) > 1}):
-        issues.append({'code': 'duplicate_label', 'message': label})
-    for label in sorted(set(re.findall(r'\\(?:ref|eqref|autoref)\{([^}]+)\}', source)) - set(labels)):
-        issues.append({'code': 'undefined_reference', 'message': label})
+    issues.extend(reference_issues(source, directory))
     figure_binding_path = directory / 'figure_bindings.json'
     if figure_binding_path.is_file():
         for binding in json.loads(figure_binding_path.read_text()):

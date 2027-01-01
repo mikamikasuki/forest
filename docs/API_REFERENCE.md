@@ -1174,7 +1174,7 @@ Known domain failures: `404` NOT_FOUND; `409` REVISION_CONFLICT.
 
 #### `POST /api/papers/{ident}/check`
 
-Resolve existing paper/project ID without creating a draft. Return issues/status/coverage/writing_profile. Check citation keys, labels, selected literal defensive phrases, stale bindings and missing materials; this is not an exhaustive scientific semantic review.
+Resolve existing paper/project ID without creating a draft. Return issues/status/coverage/writing_profile. Check citation keys, duplicate labels, undefined references, literal figure file references, selected defensive phrases, stale bindings and missing materials; this does not compile the manuscript or review scientific validity.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |

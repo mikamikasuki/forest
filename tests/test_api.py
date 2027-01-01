@@ -4014,6 +4014,34 @@ def case_paper_check_reads_citations_with_notes_and_stars(client, app):
         "noted", "plain", "starred"]
 
 
+def case_paper_check_reports_saved_source_references(client, app):
+    project = create(client)
+    pid = project["id"]
+    paper = ok(client.get(f"/api/papers/{pid}"))
+    endpoint = f"/api/papers/{paper['id']}"
+    # Exercise the working manuscript's own asset directory, not a run's output.
+    ok(client.post(f"/api/projects/{pid}/upload", params={"directory": "paper/figures"},
+                   files={"file": ("present.pdf", pdf_bytes("A figure"))}))
+    source = r"""\label{sec:first}\label{sec:first}\label{sec:first}
+\ref{sec:first} \autoref{sec:unknown}
+\includegraphics[width=2cm]{figures/present.pdf}
+\includegraphics{figures/absent.pdf}"""
+    edited = ok(client.patch(endpoint, json={"expected_revision": paper["revision"],
+                                             "data": {"source": source}}))
+
+    def reference_errors():
+        result = ok(client.post(endpoint + "/check"))
+        return sorted((issue["kind"], issue["text"]) for issue in result["issues"]
+                      if issue["severity"] == "error")
+
+    assert reference_errors() == [
+        ("duplicate_label", "sec:first"), ("missing_figure", "figures/absent.pdf"),
+        ("undefined_reference", "sec:unknown")]
+    corrected = r"\label{sec:first}\ref{sec:first}\includegraphics{figures/present.pdf}"
+    ok(client.patch(endpoint, json={"expected_revision": edited["revision"], "data": {"source": corrected}}))
+    assert reference_errors() == []
+
+
 def case_cleanup_invalidates_file_bound_manuscripts(client, app):
     from services.api.common import project_dir
     from services.api.db import PaperDocument, Session, TaskRun

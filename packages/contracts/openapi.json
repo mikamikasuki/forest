@@ -15632,7 +15632,7 @@
     },
     "/api/papers/{ident}/check": {
       "post": {
-        "description": "Resolve existing paper/project ID without creating a draft. Return issues/status/coverage/writing_profile. Check citation keys, labels, selected literal defensive phrases, stale bindings and missing materials; this is not an exhaustive scientific semantic review.",
+        "description": "Resolve existing paper/project ID without creating a draft. Return issues/status/coverage/writing_profile. Check citation keys, duplicate labels, undefined references, literal figure file references, selected defensive phrases, stale bindings and missing materials; this does not compile the manuscript or review scientific validity.",
         "operationId": "check_paper_api_papers__ident__check_post",
         "parameters": [
           {
