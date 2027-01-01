@@ -3095,6 +3095,60 @@ def case_data_rows_enforces_table_read_limits(client, app):
                     "total": 2, "origin": "measured"}
 
 
+def case_data_rows_validates_csv_records_before_inference(client, app):
+    from services.api.common import project_dir
+    from services.api.db import Session, TaskRun
+
+    project = create(client)
+    with Session.begin() as session:
+        run = TaskRun(project_id=project["id"], request_id="csv-record-width", kind="experiment",
+                      status="completed", output_path="runs/fixture")
+        session.add(run)
+        session.flush()
+        url = f"/api/data/{run.id}/rows"
+    path = project_dir(project["id"]) / "runs/fixture/predictions.csv"
+    path.parent.mkdir(parents=True)
+    for malformed in (
+        "sample_id,score\nA,0.9,0.1\n",
+        "sample_id,score\nA,0.9\nB\n",
+        'sample_id,"score",score\nA,0.9,0.1\n',
+        'sample_id,score\nA,0.9\n" \t "\n',
+        'sample_id,score\nA,0.9\n" \n\t "\n',
+    ):
+        path.write_text(malformed)
+        detail = ok(client.get(url, params={"limit": 1}), 422)["detail"]
+        assert detail["code"] == "TABLE_PARSE_FAILED"
+
+    # Commas and newlines inside quoted fields are not column or row boundaries.
+    for newline in (b'\n', b'\r\n', b'\r'):
+        for bom in (b'', b'\xef\xbb\xbf'):
+            # pandas' C reader requires the CR-only header to begin without
+            # indentation; preserve its supported formats rather than changing it.
+            sample_id = b'sample_id' if newline == b'\r' else b' sample_id'
+            contents = bom + newline.join((
+                b' \t', b'  ', sample_id + b',label,score',
+                b'001,"a,b', b' \t', b'c",0.9',
+                b' \t  ', b'002,,', b'',
+            ))
+            path.write_bytes(contents)
+            result = ok(client.get(url))
+            assert result["rows"] == [
+                {sample_id.decode(): "001", "label": newline.decode().join(("a,b", " \t", "c")), "score": 0.9},
+                {sample_id.decode(): "002", "label": None, "score": None},
+            ]
+            assert path.read_bytes() == contents
+
+    # An EOF terminates the final record just as a newline does.
+    for contents in (b'sample_id,score', b'\xef\xbb\xbfsample_id,score',
+                     b'sample_id,score\n', b'\xef\xbb\xbf \t\nsample_id,score'):
+        path.write_bytes(contents)
+        result = ok(client.get(url))
+        assert result["columns"] == ["sample_id", "score"]
+        assert result["rows"] == []
+        assert result["total"] == 0
+        assert path.read_bytes() == contents
+
+
 def case_zero_padded_csv_identifiers_survive_data_rows(client, app):
     from services.api.db import Session, TaskRun
     project = create(client)
