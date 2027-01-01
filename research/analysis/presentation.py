@@ -656,8 +656,7 @@ def _record_rows(observations, definitions):
         for item in rows:
             key = _canonical(item[axis])
             units[key].append(item['value'])
-            if item['seed'] is not None:
-                seeds[key].add(_canonical(item['seed']))
+            seeds[key].add(_canonical(item['seed']))
         means = {key: float(np.mean(values)) for key, values in units.items()}
         record = {**_identity(row), **_definition(row['metric'], definitions),
                   **_describe(list(means.values()), uncertainty), 'id': 's' + str(len(records)),
@@ -794,6 +793,10 @@ def _paired(request, left, right, base_config):
         raise ValueError('Paired comparisons require exactly matching statistical unit identities')
     if left['config']['unit'] != right['config']['unit']:
         raise ValueError('Paired comparisons require the same statistical unit')
+    # Object-only rows have no seed at all. Next to seeded rows they have no known match.
+    if any(len(support) > 1 and _canonical(None) in support
+           for side in (left, right) for support in side['seeds'].values()):
+        raise ValueError('Paired comparisons cannot mix seeded and unseeded observations within a unit')
     if left['seeds'] != right['seeds']:
         raise ValueError('Paired comparisons require matching within-unit seed support across methods')
     config = _uncertainty({**base_config, **request.get('uncertainty', {})}, left['config']['unit'] == 'unit_id')
