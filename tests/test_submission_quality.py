@@ -230,6 +230,41 @@ def test_zero_and_padded_observation_identities_are_preserved(tmp_path):
     assert audit['counts']['measured_cells'] == 2
 
 
+@pytest.mark.parametrize(('scores', 'measured'), [
+    ([True, True], 0), ([False, False], 0), ([0, True], 0),
+    ([0, 1], 1), ([0.0, 1.0], 1),
+])
+def test_raw_json_boolean_outcomes_are_not_numeric_observations(tmp_path, scores, measured):
+    runs, manifest = effectiveness_fixture(tmp_path, baselines=('B',))
+    raw = tmp_path / 'runs/measure/workspace/observations.json'
+    raw.write_text(json.dumps([
+        {'dataset': 'D', 'method': 'A', 'seed': 1, 'study': 'S', 'unit_id': unit, 'score': score}
+        for unit, score in enumerate(scores, 1)
+    ]))
+    manifest['measured_cells'][0]['raw_path'] = raw.name
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+
+    assert audit['counts']['measured_cells'] == measured
+    assert any(gap['code'] == 'unmeasured_cell' for gap in audit['gaps']) == (measured == 0)
+
+
+def test_raw_json_boolean_flags_do_not_discard_real_numeric_observations(tmp_path):
+    runs, manifest = effectiveness_fixture(tmp_path, baselines=('B',))
+    raw = tmp_path / 'runs/measure/workspace/observations.json'
+    raw.write_text(json.dumps([
+        {'dataset': 'D', 'method': 'A', 'seed': 1, 'study': 'S',
+         'unit_id': unit, 'flag': True, 'score': score}
+        for unit, score in enumerate([0, 1], 1)
+    ]))
+    manifest['measured_cells'][0]['raw_path'] = raw.name
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+
+    assert audit['counts']['measured_cells'] == 1
+    assert not any(gap['code'] == 'unmeasured_cell' for gap in audit['gaps'])
+
+
 def test_candidate_cannot_be_its_own_declared_baseline(tmp_path):
     runs, manifest = effectiveness_fixture(tmp_path, candidate='A', baselines=('A',))
 
