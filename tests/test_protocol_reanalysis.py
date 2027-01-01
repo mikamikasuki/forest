@@ -95,6 +95,47 @@ def test_protocol_two_reanalysis_rejects_unexpected_training_receipts(tmp_path, 
     assert not (tmp_path / "out" / "metrics.json").exists()
 
 
+
+@pytest.mark.parametrize("configured_seed, invalid_seed", [
+    (7, 7.9), (19, 19.9), (7, 7.0), (7, "7"), (1, True), (0, False), (7, None),
+])
+def test_protocol_two_reanalysis_rejects_noninteger_receipt_seed(tmp_path, configured_seed, invalid_seed):
+    frame = _predictions()
+    if configured_seed not in (7, 19):
+        frame.loc[frame.seed == 7, "seed"] = configured_seed
+    path = _run(tmp_path, frame)
+    config_path = path.parent / "config.json"
+    manifest_path = path.parent / "training.json"
+    config = json.loads(config_path.read_text())
+    manifest = json.loads(manifest_path.read_text())
+    if configured_seed not in (7, 19):
+        config["seeds"][0] = configured_seed
+        manifest[0]["seed"] = configured_seed
+        config_path.write_text(json.dumps(config))
+    # The properly configured holdout and predictions are unchanged; only the
+    # training receipt ceases to identify that exact integer replicate.
+    next(row for row in manifest if row["seed"] == configured_seed)["seed"] = invalid_seed
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="exact integer seed") as error:
+        analyze(path, tmp_path / "out")
+    assert f"adult/{invalid_seed!r}" in str(error.value)
+    assert f"missing=[('adult', {configured_seed})]" in str(error.value)
+    assert not (tmp_path / "out" / "metrics.json").exists()
+
+
+def test_protocol_two_reanalysis_rejects_noninteger_extra_receipt(tmp_path):
+    path = _run(tmp_path, _predictions())
+    manifest_path = path.parent / "training.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.append({**manifest[0], "seed": 7.9})
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="exact integer seed") as error:
+        analyze(path, tmp_path / "out")
+    assert "adult/7.9" in str(error.value)
+    assert "missing=[]" in str(error.value)
+    assert not (tmp_path / "out" / "metrics.json").exists()
+
+
 def test_protocol_two_reanalysis_rejects_missing_training_receipt(tmp_path):
     path = _run(tmp_path, _predictions())
     manifest_path = path.parent / "training.json"

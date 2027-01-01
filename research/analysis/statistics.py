@@ -110,8 +110,13 @@ def analyze(predictions_path, output_dir, config=None):
     manifest_path = source_directory / "training.json"
     training_manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else []
     manifest_runs = {}
+    invalid_receipt_seeds = []
     for row in training_manifest:
-        key = (row["dataset"], int(row["seed"]))
+        seed = row.get("seed")
+        if protocol_two and type(seed) is not int:
+            invalid_receipt_seeds.append(f"{row['dataset']}/{seed!r}")
+            continue
+        key = (row["dataset"], seed if protocol_two else int(row["seed"]))
         if protocol_two and key in manifest_runs:
             raise ValueError(f"Duplicate training manifest receipt for {key[0]}/{key[1]}")
         manifest_runs[key] = row
@@ -119,6 +124,9 @@ def analyze(predictions_path, output_dir, config=None):
     observed_grid = set(frame[["dataset", "seed"]].itertuples(index=False, name=None))
     expected_grid = {(dataset, seed) for dataset in expected_datasets for seed in expected_seeds}
     if protocol_two:
+        if invalid_receipt_seeds:
+            raise ValueError(f"Protocol 2 training manifest requires an exact integer seed identity: "
+                             f"unexpected={sorted(invalid_receipt_seeds)}, missing={sorted(expected_grid - set(manifest_runs))}")
         if not expected_grid <= set(manifest_runs):
             raise ValueError("Protocol 2 analysis requires a complete training manifest for every configured dataset/seed")
         if set(manifest_runs) - expected_grid:
