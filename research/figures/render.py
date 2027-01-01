@@ -113,7 +113,8 @@ def render_figure(output_dir, data, style=None, kind="bar"):
     if kind == "bar":
         if not {metric, 'method', 'dataset'} <= set(frame):
             plt.close(fig); raise ValueError(f"Bar charts require dataset, method and {metric} columns")
-        if not np.isfinite(pd.to_numeric(frame[metric], errors='coerce')).all():
+        frame[metric] = pd.to_numeric(frame[metric], errors='coerce')
+        if not np.isfinite(frame[metric]).all():
             plt.close(fig); raise ValueError('Figure measurements must be finite numeric values')
         if frame.duplicated(['dataset', 'method']).any():
             aggregation = style.get('aggregation')
@@ -186,7 +187,8 @@ def render_figure(output_dir, data, style=None, kind="bar"):
         group = "method" if "method" in frame else None
         if frame.duplicated(([group] if group else []) + [xkey]).any():
             plt.close(fig); raise ValueError('Line charts require one value per method and x position; explicitly aggregate statistical units before rendering')
-        if not np.isfinite(pd.to_numeric(frame[metric], errors='coerce')).all():
+        frame[metric] = pd.to_numeric(frame[metric], errors='coerce')
+        if not np.isfinite(frame[metric]).all():
             plt.close(fig); raise ValueError('Line chart measurements must be finite numeric values')
         for i, (label, rows) in enumerate(frame.groupby(group) if group else [("observed", frame)]):
             rows = rows.sort_values(xkey)
