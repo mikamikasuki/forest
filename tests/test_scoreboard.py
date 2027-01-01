@@ -2,6 +2,7 @@
 import unittest
 
 from research.planning.scoreboard import compare_trials, metric_value
+from research.validation.comparability import assess_comparability
 
 
 class ScoreboardPrecisionTests(unittest.TestCase):
@@ -48,6 +49,58 @@ class ScoreboardPrecisionTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 metric_value({'error': value}, 'error')
         self.assertEqual(metric_value({'error': -0.25}, 'error'), -0.25)
+
+    def test_command_requires_explicit_receipt_or_scientific_elapsed_scope(self):
+        shared = {'kind': 'command', 'status': 'completed', 'config': {}}
+        historical = {**shared, 'id': 'old', 'metrics': {'elapsed': 999}}
+        scoped = {**shared, 'id': 'new', 'metrics': {
+            'elapsed': 0.5,
+            'command_exit_code': 0,
+            'execution_metrics': {'elapsed': 0.5, 'command_exit_code': 0},
+            'observed_metrics': {'elapsed': 999, 'execution_metrics': {'fake': 7}},
+        }}
+        for metric, values in (
+            ('elapsed', [None, None]),
+            ('command_exit_code', [None, None]),
+            ('observed_metrics.elapsed', [None, 999]),
+            ('execution_metrics/elapsed', [None, 0.5]),
+            ('execution_metrics/fake', [None, None]),
+            ('observed_metrics/execution_metrics/fake', [None, 7]),
+        ):
+            with self.subTest(metric=metric):
+                rows = compare_trials([historical, scoped], {'metric': metric})
+                self.assertEqual([row['value'] for row in rows], values)
+
+        signature = {'dataset': 'D', 'dataset_version': 'v1', 'split': 'test',
+                     'evaluation_protocol': 'fixed', 'statistical_unit': 'object',
+                     'budget': {'evaluations': 20}}
+        ranked = [
+            {**scoped, 'config': {'comparison_signature': signature}},
+            {**scoped, 'id': 'second', 'config': {'comparison_signature': signature},
+             'metrics': {'elapsed': 0.2, 'execution_metrics': {'elapsed': 0.2},
+                         'observed_metrics': {'elapsed': 1000}}},
+        ]
+        ambiguous = assess_comparability(ranked, {'metric': 'elapsed'})
+        self.assertFalse(ambiguous['directly_comparable'])
+        self.assertTrue(all('metric_scope' in row['missing_fields']
+                            for row in ambiguous['declarations']))
+        for metric, expected in (
+            ('execution_metrics/elapsed', 'improved'),
+            ('observed_metrics/elapsed', 'no_improvement'),
+        ):
+            rows = compare_trials(ranked, {'metric': metric, 'direction': 'min'})
+            self.assertEqual([row['disposition'] for row in rows], ['baseline', expected])
+            self.assertTrue(all(row['comparison_eligible'] for row in rows))
+            self.assertTrue(assess_comparability(ranked, {'metric': metric})['directly_comparable'])
+
+        # Experiments and remote command backends keep their existing semantics.
+        for unrelated in (
+            {**historical, 'kind': 'experiment'},
+            {**historical, 'config': {'execution_backend': 'container'}},
+            {**historical, 'config': {'remote': {'hostname': 'example.invalid'}}},
+        ):
+            (row,) = compare_trials([unrelated], {'metric': 'elapsed'})
+            self.assertEqual(row['value'], 999)
 
     def test_modified_run_cannot_confirm_or_create_an_exploratory_group(self):
         config = {'comparison_signature': {

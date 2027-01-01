@@ -673,6 +673,76 @@ def test_command_metrics_reject_duplicate_keys_before_current_result_promotion(
         assert after['results_current'] is True
 
 
+@pytest.mark.parametrize('measurements', [
+    {'command_exit_code': 7, 'elapsed': 999, 'score': 42,
+     'observed_metrics': {'custom': 8}, 'execution_metrics': {'custom': 9},
+     'repository_source': {'custom': 10}},
+    {'score': 42, 'nested': [{'a': 1}]},
+])
+def test_command_metrics_preserve_scientific_and_execution_scopes(actual_worker, measurements):
+    h = actual_worker
+    project, node = h.project_node(seconds=.1)
+    payload = json.dumps(measurements)
+    script = f"from pathlib import Path; Path('metrics.json').write_text({payload!r})"
+    h.request('PATCH', f"/api/nodes/{node['id']}", json={
+        'config': {'kind': 'command', 'command': [sys.executable, '-c', script],
+                   'metrics_file': 'metrics.json',
+                   'comparison_signature': {'dataset': 'D', 'dataset_version': 'v1',
+                       'split': 'test', 'evaluation_protocol': 'fixed',
+                       'statistical_unit': 'object', 'budget': {'evaluations': 20}}}})
+    current = h.request('GET', f"/api/nodes/{node['id']}")
+    run = h.launch(current)
+    completed = h.terminal(run, timeout=60)
+    receipt = json.loads((h.output(run) / 'execution.json').read_text())
+    assert completed['status'] == receipt['status'] == 'completed', completed
+    assert completed['exit_code'] == receipt['exit_code'] == 0
+    assert (h.output(run) / 'workspace' / 'metrics.json').read_text() == payload
+
+    metrics = completed['metrics']
+    assert metrics['command_exit_code'] == 0
+    assert 0 <= metrics['elapsed'] < 999
+    assert metrics['execution_metrics'] == {
+        'command_exit_code': receipt['exit_code'], 'elapsed': metrics['elapsed']}
+    assert metrics['observed_metrics'] == measurements
+    assert metrics['score'] == 42
+    assert 'repository_source' not in metrics
+    if 'nested' in measurements:
+        assert metrics['nested'] == measurements['nested']
+    after = h.request('GET', f"/api/nodes/{node['id']}")
+    assert after['results_current'] is True
+
+    if 'elapsed' in measurements:
+        second = h.terminal(h.launch(after), timeout=60)
+        assert second['status'] == 'completed', second
+
+        def compatibility(metric):
+            return h.request('POST', '/api/experiments/compare', json={
+                'run_ids': [run['id'], second['id']], 'objective': {'metric': metric}})
+
+        ambiguous = compatibility('elapsed')
+        assert not ambiguous['directly_comparable']
+        assert all('metric_scope' in row['missing_fields'] for row in ambiguous['declarations'])
+        assert compatibility('observed_metrics/elapsed')['directly_comparable']
+        assert compatibility('execution_metrics/elapsed')['directly_comparable']
+
+    def compared(metric):
+        h.request('PATCH', f"/api/projects/{project['id']}/objective", json={
+            'metric': metric, 'comparison_fields': []})
+        state = h.request('GET', f"/api/projects/{project['id']}/research")
+        return next(row['value'] for row in state['trials'] if row['run_id'] == run['id'])
+
+    assert compared('score') == 42
+    assert compared('execution_metrics/command_exit_code') == 0
+    assert compared('execution_metrics/elapsed') == metrics['elapsed']
+    assert compared('observed_metrics/elapsed') == measurements.get('elapsed')
+    assert compared('observed_metrics/command_exit_code') == measurements.get('command_exit_code')
+    assert compared('execution_metrics/custom') is None
+    assert compared('observed_metrics/execution_metrics/custom') == (
+        9 if 'execution_metrics' in measurements else None)
+    assert compared('elapsed') is None
+    assert compared('command_exit_code') is None
+
+
 def test_reevaluation_requires_completed_training_source(actual_worker, monkeypatch):
     import numpy as np
     import pandas as pd

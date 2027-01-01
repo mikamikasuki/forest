@@ -432,7 +432,7 @@ def compare_experiments(body:dict=Body(...)):
         runs=[get(s,TaskRun,rid) for rid in run_ids]
         if len({r.project_id for r in runs})>1: error('CROSS_PROJECT','Runs belong to different projects')
         rows=[{'id':r.id,'status':r.status,'metrics':r.metrics,'resource':r.resource,'config':{k:v for k,v in r.config.items() if k!='provider_snapshot'}} for r in runs]
-        try:comparison=assess_comparability(rows,body.get('objective'))
+        try:comparison=assess_comparability([{**row,'kind':run.kind} for row,run in zip(rows,runs)],body.get('objective'))
         except (TypeError,ValueError) as exc:error('INVALID_COMPARISON',str(exc),422)
         return {'runs':rows,**comparison}
 @router.post('/api/analysis/run')

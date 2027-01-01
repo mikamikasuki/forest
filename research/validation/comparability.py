@@ -92,6 +92,18 @@ def execution_scope_changed(run):
     return bool((run.get('resource') or {}).get('configuration_changed_after_execution'))
 
 
+def local_command_run(run):
+    config = run.get('config') or {}
+    return ((run.get('kind') or config.get('kind')) == 'command'
+            and not config.get('remote') and config.get('execution_backend') != 'container')
+
+
+def unscoped_command_receipt_metric(run, metric):
+    """Local command receipt aliases are not unambiguous scientific selectors."""
+    return (local_command_run(run) and isinstance(metric, str)
+            and metric.strip('/').replace('/', '.').split('.')[0] in ('elapsed', 'command_exit_code'))
+
+
 def comparison_declaration(run, objective=None):
     """Resolve complete declarations and preserve extra objective constraints."""
     objective = {} if objective is None else objective
@@ -150,6 +162,8 @@ def comparison_declaration(run, objective=None):
                    if isinstance(value,dict) else value for value in values]
             if objective.get('metric'):names.append(objective['metric'])
             names=[name for name in names if _present(name)]
+            if any(unscoped_command_receipt_metric(run,name) for name in names):
+                missing.append('metric_scope')
             if len(_unique(names))>1:conflicting.append(field)
             definition={}
             for value in values:
