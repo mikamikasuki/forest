@@ -121,6 +121,21 @@ def split_indices(y, seed, config):
     return {"train": train, "calibration": calibration, "test": test, "tuning_train": tuning_train, "tuning_validation": tuning_validation}
 
 
+def _verify_split(output, name, seed, y, config):
+    """Require the stored split arrays to equal the protocol-derived split exactly.
+
+    Equality with the deterministic split implies valid, distinct, disjoint
+    train/calibration/test indices and tuning splits restricted to training.
+    """
+    path = output / f"split_{name}_{seed}.npz"
+    if not path.is_file():
+        raise ValueError(f"Prepared split for {name} seed {seed} is missing. Run prepare before training.")
+    expected = split_indices(y, seed, config)
+    with np.load(path) as stored:
+        if set(stored.files) != set(expected) or any(not np.array_equal(stored[key], expected[key]) for key in expected):
+            raise ValueError(f"Prepared split for {name} seed {seed} changed. Run prepare to regenerate its metadata and splits.")
+
+
 def _download_dataset(name, cache_dir):
     cache_dir.mkdir(parents=True, exist_ok=True)
     archive = cache_dir / f"{name}.zip"
@@ -213,6 +228,11 @@ def _train(output, config):
             raise ValueError(f"Prepared dataset {name} changed. Run prepare to regenerate its metadata and splits.")
         # Parse the same byte snapshot that was checked.
         frames.append((name, pd.read_csv(io.BytesIO(contents))))
+    # Verify every stored split before fitting anything or writing run state.
+    for name, frame in frames:
+        target = frame["target"].to_numpy(int)
+        for seed in config["seeds"]:
+            _verify_split(output, name, seed, target, config)
     _write(output / "config.json", config)
     records = []
     # Record the pending attempt before fitting, under the output lock held

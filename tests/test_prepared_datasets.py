@@ -38,6 +38,31 @@ def test_train_rejects_edited_prepared_csv(tmp_path, monkeypatch, changed_column
     assert case.train(tmp_path)[0]['dataset'] == 'adult'
 
 
+def test_train_rejects_modified_split_indices(tmp_path, monkeypatch):
+    rows = 400
+    frame = pd.DataFrame({'feature': np.arange(rows) / rows, 'target': np.arange(rows) % 2})
+    monkeypatch.setattr(case, '_download_dataset', lambda _name, _cache: (frame, rows))
+    options = {
+        'datasets': ['adult'], 'seeds': [7], 'c_grid': [0.1], 'hgb_iterations': 3,
+        'calibration_budgets': [], 'n_threads': 1,
+    }
+    case.prepare(tmp_path, options)
+    config = tmp_path / 'config.json'
+    prepared_config = config.read_bytes()
+    split_path = tmp_path / 'split_adult_7.npz'
+    with np.load(split_path) as prepared:
+        arrays = {key: prepared[key] for key in prepared.files}
+    # Overlap the test set with the training split while leaving the CSV and checksum intact.
+    arrays['test'] = arrays['train'][:80]
+    np.savez_compressed(split_path, **arrays)
+
+    with pytest.raises(ValueError, match='Prepared split for adult seed 7 changed.*prepare'):
+        case.train(tmp_path)
+
+    assert not (tmp_path / 'training.json').exists()
+    assert config.read_bytes() == prepared_config
+
+
 def test_train_requires_a_new_preparation_for_legacy_unverified_data(tmp_path, monkeypatch):
     rows = 400
     frame = pd.DataFrame({'feature': np.arange(rows) / rows, 'target': np.arange(rows) % 2})
