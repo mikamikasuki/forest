@@ -331,10 +331,23 @@ def _project_body(args):
     return body
 
 
-def _run_ids(value):
-    if isinstance(value, dict) and value.get("id"): return [value["id"]]
-    if isinstance(value, dict) and value.get("run_ids"): return value["run_ids"]
-    if isinstance(value, dict) and isinstance(value.get("runs"), list): return [r["id"] for r in value["runs"]]
+def _checked_run_ids(ids) -> list[str]:
+    if not isinstance(ids, list) or any(
+        not isinstance(rid, str) or not rid.strip() or rid in {".", ".."} for rid in ids
+    ):
+        raise CliError("The service returned invalid run IDs.", code="INVALID_RESPONSE")
+    return ids
+
+
+def _run_ids(value) -> list[str]:
+    if isinstance(value, dict):
+        ids = _checked_run_ids(value.get("run_ids", []))
+        if "id" in value:
+            return _checked_run_ids([value["id"]])
+        if not ids and isinstance(value.get("runs"), list):
+            return _checked_run_ids([run.get("id") if isinstance(run, dict) else None for run in value["runs"]])
+        if "run_ids" in value:
+            return ids
     raise CliError("The service did not return a run ID.", code="INVALID_RESPONSE")
 
 
