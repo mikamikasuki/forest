@@ -37,6 +37,35 @@ def paired_unit_statistics(groups, direction):
     return scores, differences
 
 
+def _finite_row_means(values):
+    """Keep NumPy's ordinary path, but sum extreme finite rows exactly."""
+    rows = np.atleast_2d(values)
+    with np.errstate(over='ignore', invalid='ignore'):
+        means = rows.mean(axis=1)
+    # Even successful floating sums can lose cancellation if the absolute
+    # sum can overflow; exact arithmetic is reserved for that rare regime.
+    risky = np.max(np.abs(rows), axis=1) >= np.finfo(float).max / rows.shape[1]
+    for index in np.flatnonzero(risky | ~np.isfinite(means)):
+        means[index] = float(sum(Fraction(float(value)) for value in rows[index]) / rows.shape[1])
+    return means
+
+
+def _finite_quantiles(values, quantiles):
+    """Avoid overflow in linear interpolation across extreme endpoints."""
+    with np.errstate(over='ignore', invalid='ignore'):
+        result = np.quantile(values, quantiles)
+    if not np.isfinite(result).all():
+        ordered = np.sort(values)
+        for index in np.flatnonzero(~np.isfinite(result)):
+            rank = (len(ordered) - 1) * quantiles[index]
+            lower = int(rank)
+            upper = min(lower + 1, len(ordered) - 1)
+            weight = Fraction(rank - lower)
+            result[index] = float((1 - weight) * Fraction(float(ordered[lower]))
+                                  + weight * Fraction(float(ordered[upper])))
+    return result
+
+
 def paired_csv(path, *, unit_column, baseline_column, candidate_column,
                direction='lower', confidence=0.95, bootstrap_samples=5000, seed=0,
                meaningful_effect=0.0, output=None, input_stream=None):
@@ -76,7 +105,12 @@ def paired_csv(path, *, unit_column, baseline_column, candidate_column,
             raise ValueError(f'Malformed paired CSV: {exc}') from exc
     if len(groups) < 2:
         raise ValueError('Paired cluster inference requires at least two distinct units')
-    scores, differences = paired_unit_statistics(groups, direction)
+    try:
+        scores, differences = paired_unit_statistics(groups, direction)
+    except OverflowError as exc:
+        raise ValueError('Paired effect exceeds the supported floating-point range') from exc
+    if not np.isfinite(scores).all() or not np.isfinite(differences).all():
+        raise ValueError('Paired effect exceeds the supported floating-point range')
     rng = np.random.default_rng(seed)
     bootstrap = np.empty(bootstrap_samples)
     # Bounded batches keep resampling usable for large observed datasets.
@@ -84,15 +118,20 @@ def paired_csv(path, *, unit_column, baseline_column, candidate_column,
     for start in range(0, bootstrap_samples, batch_size):
         count = min(batch_size, bootstrap_samples - start)
         indices = rng.integers(0, len(scores), size=(count, len(scores)))
-        bootstrap[start:start + count] = differences[indices].mean(axis=1)
+        bootstrap[start:start + count] = _finite_row_means(differences[indices])
     alpha = (1 - confidence) / 2
-    low, high = np.quantile(bootstrap, [alpha, 1 - alpha])
+    low, high = _finite_quantiles(bootstrap, [alpha, 1 - alpha])
+    baseline_mean = _finite_row_means(scores[:, 0])[0]
+    candidate_mean = _finite_row_means(scores[:, 1])[0]
+    improvement = _finite_row_means(differences)[0]
+    if not all(math.isfinite(value) for value in (baseline_mean, candidate_mean, improvement, low, high)):
+        raise ValueError('Paired statistics exceed the supported floating-point range')
     result = {'status': 'ANALYZED', 'evidence_label': 'MEASURED', 'method': 'paired_unit_cluster_percentile_bootstrap',
               'source_file': str(Path(path).resolve()), 'unit_column': unit_column,
               'unit_count': len(groups), 'observation_count': sum(len(v) for v in groups.values()),
               'baseline_column': baseline_column, 'candidate_column': candidate_column,
-              'baseline_mean': float(scores[:, 0].mean()), 'candidate_mean': float(scores[:, 1].mean()),
-              'improvement': float(differences.mean()), 'ci_low': float(low), 'ci_high': float(high),
+              'baseline_mean': float(baseline_mean), 'candidate_mean': float(candidate_mean),
+              'improvement': float(improvement), 'ci_low': float(low), 'ci_high': float(high),
               'confidence': confidence, 'bootstrap_samples': bootstrap_samples, 'seed': seed,
               'meaningful_effect': meaningful_effect,
               'ci_excludes_no_improvement': bool(low > 0),
@@ -105,7 +144,7 @@ def paired_csv(path, *, unit_column, baseline_column, candidate_column,
     if output:
         destination = Path(output)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(json.dumps(result, indent=2))
+        destination.write_text(json.dumps(result, indent=2, allow_nan=False))
     return result
 
 
