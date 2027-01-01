@@ -576,7 +576,7 @@ operation("get", "/api/system", "System", "Read runtime and provider availabilit
 operation("get", "/api/settings", "Configuration", "Read application preferences",
     "Return the saved extensible preference object, or language=en, theme=light, retention_days=30 and default_mode=assisted when no settings row exists.", J)
 operation("patch", "/api/settings", "Configuration", "Merge application preferences",
-    "Shallow-merge arbitrary preference keys. No revision guard; nested values replace their previous values.", J, body="JsonObject")
+    "Shallow-merge extensible preference keys. Built-in values must be valid: language en/zh, theme light/dark/system, default_mode auto/assisted/manual, retention_days a non-negative integer. Invalid built-in values reject the entire patch. Unknown extension keys remain supported. No revision guard; nested values replace their previous values.", J, body="JsonObject", errors={422: "INVALID_SETTING"})
 operation("post", "/api/settings/cleanup", "Configuration", "Remove retained terminal-run artifacts",
     "Delete terminal runs whose finished_at is older than the days cutoff and their output directories; mark dependent material stale. project_id optionally restricts run deletion. clear_edit_history applies to every project's graph history even when project_id is supplied.", ref("CleanupResult"), body="CleanupRequest")
 for collection, name, response, create_body, patch_body in (

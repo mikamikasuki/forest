@@ -28178,7 +28178,7 @@
         }
       },
       "patch": {
-        "description": "Shallow-merge arbitrary preference keys. No revision guard; nested values replace their previous values.",
+        "description": "Shallow-merge extensible preference keys. Built-in values must be valid: language en/zh, theme light/dark/system, default_mode auto/assisted/manual, retention_days a non-negative integer. Invalid built-in values reject the entire patch. Unknown extension keys remain supported. No revision guard; nested values replace their previous values.",
         "operationId": "update_settings_api_settings_patch",
         "requestBody": {
           "content": {
@@ -28229,7 +28229,7 @@
                 }
               }
             },
-            "description": "Request validation or documented domain field validation failed."
+            "description": "INVALID_SETTING"
           },
           "500": {
             "content": {
