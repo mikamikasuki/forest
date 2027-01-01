@@ -494,6 +494,16 @@ def _reported_results(protocols, definitions):
                 if (collection == 'comparisons' and (row['n_pairs'] == 1 or row['n_units'] == 1)
                         and any(row.get(field) is not None for field in ('test', 'p_value', 'adjusted_p'))):
                     raise ValueError('A paired hypothesis test requires at least two independent pairs')
+                if (collection == 'comparisons' and row.get('origin') == 'recomputed_paired_units'
+                        and row.get('test') == 'permutation' and row['n_pairs'] is not None
+                        and 2 <= row['n_pairs'] <= 16 and row['p_value'] is not None):
+                    # Native two-sided enumeration counts sign assignments in
+                    # opposite-sign pairs, including the observed signs.
+                    # The resulting positive dyadic probabilities are exactly
+                    # representable, so a rounding tolerance is unnecessary.
+                    count = math.ldexp(row['p_value'], row['n_pairs'] - 1)
+                    if count < 1 or not count.is_integer():
+                        raise ValueError('Computed exact sign-permutation p-value is infeasible for its pair count')
                 row['sampling_unit'] = row.get('sampling_unit', uncertainty['unit'])
                 _validate_reported_sampling(row)
                 # Preserve historical provenance without treating it as a current
