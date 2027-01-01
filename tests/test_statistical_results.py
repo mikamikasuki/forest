@@ -37,6 +37,41 @@ def bundle(runs):
     return result
 
 
+@pytest.mark.parametrize('base', [2**53 - 16, 2**53, -(2**53 + 16)])
+@pytest.mark.parametrize('direction', ['higher', 'lower'])
+@pytest.mark.parametrize('kind', ['seed', 'object', 'mixed', 'float'])
+def test_paired_integer_counter_differences_before_display_rounding(base, direction, kind):
+    if kind == 'seed':
+        a, b = observations([base, base]), observations([base + 1, base + 1], method='B')
+        expected = 1
+    elif kind == 'float':
+        a, b = observations([float(base)] * 2), observations([float(base + 4)] * 2, method='B')
+        expected = 4
+    else:
+        a, b = [], []
+        for unit in ('p1', 'p2'):
+            a.extend(observations([base, base], unit_id=unit))
+            b.extend(observations([base + 1, base + 2] if kind == 'object' else [base + 1, float(base + 4)],
+                                  method='B', unit_id=unit))
+        expected = 1.5 if kind == 'object' else 2.5
+    result = build_statistical_results([explicit(a + b,
+        metrics={'score': {'direction': direction, 'unit': 'count', 'precision': 2}},
+        uncertainty={'type': 'sd', 'unit': 'unit_id' if kind in ('object', 'mixed') else 'seed'},
+        comparisons=[{'candidate': 'B', 'baseline': 'A'}])])
+    pair = result['comparisons'][0]
+    assert pair['n_pairs'] == 2
+    assert pair['improvement'] == expected * (1 if direction == 'higher' else -1)
+    assert pair['sd'] == 0
+    assert all(isinstance(record['estimate'], float) for record in result['records'])
+
+
+def test_large_integer_observation_identity_is_not_rounded_before_deduplication():
+    runs = [explicit(observations([2**53]), duplicate_policy='merge_identical'),
+            explicit(observations([2**53 + 1]), run_id='other', duplicate_policy='merge_identical')]
+    with pytest.raises(ValueError, match='Conflicting observation identity'):
+        build_statistical_results(runs)
+
+
 def test_merge_all_runs_retains_actual_repetitions():
     runs = [explicit(observations([10, 14]), run_id='first'),
             explicit([{**observations([18])[0], 'seed': 2}], run_id='second')]

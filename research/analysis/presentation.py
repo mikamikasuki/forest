@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from copy import deepcopy
+from fractions import Fraction
 from itertools import product
 import json
 import math
@@ -367,7 +368,8 @@ def _observations(protocols, definitions, conditions):
                 observation = {**_identity(row), 'condition': _row_condition(row, conditions[run_id]),
                                'dataset': _label(row.get('dataset'), 'dataset'),
                                'method': _label(row.get('method'), 'method'), 'metric': metric,
-                               'value': value, 'seed': row.get('seed'), 'unit_id': row.get('unit_id'),
+                               'value': value, 'paired_value': row['value'],
+                               'seed': row.get('seed'), 'unit_id': row.get('unit_id'),
                                'config': protocol.get('uncertainty', {}), 'policy': policy,
                                'source_locations': [{'run_id': run_id, 'pointer': _pointer(*prefix, 'observations', index, 'value')}]}
                 observations.append(observation)
@@ -385,7 +387,8 @@ def _observations(protocols, definitions, conditions):
                     observations.append({**_identity(row), 'condition': _row_condition(row, conditions[run_id]),
                                          'dataset': _label(row.get('dataset'), 'dataset'),
                                          'method': _label(row.get('method'), 'method'), 'metric': metric,
-                                         'value': _number(row[metric], metric), 'seed': row['seed'], 'unit_id': None,
+                                         'value': _number(row[metric], metric), 'paired_value': row[metric],
+                                         'seed': row['seed'], 'unit_id': None,
                                          'config': protocol.get('uncertainty', {'type': 'sd', 'unit': 'seed'}),
                                          'policy': policy, 'source_locations': [{'run_id': run_id, 'pointer': _pointer('per_seed', index, metric)}]})
             for index, row in enumerate(protocol['summary']):
@@ -623,7 +626,7 @@ def _deduplicate(observations):
             indexed[identity] = deepcopy(row)
             continue
         previous = indexed[identity]
-        if previous['value'] != row['value']:
+        if previous['paired_value'] != row['paired_value']:
             raise ValueError(f'Conflicting observation identity: {_identity(row)}, seed={row["seed"]}, unit_id={row["unit_id"]}')
         if previous['policy'] != 'merge_identical' or row['policy'] != 'merge_identical':
             raise ValueError('Duplicate observation identity requires duplicate_policy:merge_identical on every source')
@@ -665,8 +668,13 @@ def _record_rows(observations, definitions):
                   'source_locations': _locations([location for item in rows for location in item['source_locations']]),
                   'source_refs': [], 'origin': 'recomputed_observations'}
         records.append(record)
+        # Retain exact measurements separately from binary64 display summaries.
+        unit_values = defaultdict(list)
+        for item in rows:
+            unit_values[_canonical(item[axis])].append(item['paired_value'])
         units_by_record[identity] = {'means': means, 'config': uncertainty, 'record': record,
-                                     'seeds': {key: frozenset(seeds[key]) for key in means}}
+                                     'seeds': {key: frozenset(seeds[key]) for key in means},
+                                     'unit_values': unit_values}
     return records, units_by_record
 
 
@@ -787,6 +795,15 @@ def _coverage(protocols, observations, records):
             'scope': 'Declared Cartesian design' if declared else 'Inferred record matrix; repetition grid is not established'}
 
 
+def _paired_difference(left, right, key):
+    a, b = left['unit_values'][key], right['unit_values'][key]
+    if any(isinstance(value, int) for values in (a, b) for value in values):
+        # Fraction preserves integer counts and the exact represented value of any
+        # float measured alongside them, including fractional within-unit means.
+        return float(sum(map(Fraction, a)) / len(a) - sum(map(Fraction, b)) / len(b))
+    return left['means'][key] - right['means'][key]
+
+
 def _paired(request, left, right, base_config):
     a, b = left['means'], right['means']
     if set(a) != set(b):
@@ -803,7 +820,7 @@ def _paired(request, left, right, base_config):
     if config['unit'] != left['config']['unit']:
         raise ValueError('Comparison uncertainty must use the record statistical unit')
     sign = 1 if left['record']['direction'] == 'higher' else -1
-    delta = np.array([sign * (a[key] - b[key]) for key in sorted(a)], dtype=float)
+    delta = np.array([sign * _paired_difference(left, right, key) for key in sorted(a)], dtype=float)
     descriptive = _describe(delta, config)
     output = {**_identity(left['record']), 'baseline': right['record']['method'],
               'candidate': left['record']['method'], 'direction': left['record']['direction'],
