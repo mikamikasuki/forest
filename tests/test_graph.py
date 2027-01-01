@@ -652,8 +652,50 @@ def test_delete_subtree_and_visual_group_are_distinct(tmp_path):
     grouped = apply(g, tmp_path, "group_nodes", ["a", "b"], title="Workflow")["graph"]
     ungrouped = apply(grouped, tmp_path, "delete_node", ["a"], strategy="visual_only")["graph"]
     assert len(ungrouped["nodes"]) == len(g["nodes"])
-    deleted = apply(g, tmp_path, "delete_node", ["a"], strategy="subtree")["graph"]
+    assert "group_id" not in get(ungrouped, "a")
+    assert ungrouped["groups"] == [{**grouped["groups"][0], "node_ids": ["b"]}]
+    deleted = apply(grouped, tmp_path, "delete_node", ["a"], strategy="subtree")["graph"]
     assert {n["id"] for n in deleted["nodes"]} == {"other", "d"}
+    assert deleted["groups"] == []
+
+
+def test_regrouping_preserves_group_metadata_order_and_layout_history(tmp_path):
+    g = apply(graph(), tmp_path, "group_nodes", ["c", "a", "b"], group_id="first",
+              title="Workflow", collapsed=True)["graph"]
+    grouped = apply(g, tmp_path, "group_nodes", ["a", "d", "a"], group_id="second")
+    assert not grouped["impact"]["rerun_nodes"] and not grouped["impact"]["affected_nodes"]
+    first, second = grouped["graph"]["groups"]
+    assert first == {"id": "first", "title": "Workflow", "collapsed": True, "node_ids": ["c", "b"]}
+    assert second["node_ids"] == ["a", "d"]
+    assert get(grouped["graph"], "a")["group_id"] == "second"
+    assert get(grouped["graph"], "a")["revision"] == get(g, "a")["revision"]
+    restored = apply(grouped["graph"], tmp_path, "undo")["graph"]
+    assert restored["groups"] == g["groups"]
+    assert get(restored, "a")["group_id"] == "first"
+    assert apply(restored, tmp_path, "redo")["graph"]["groups"] == [first, second]
+
+
+def test_reusing_group_id_and_editing_membership(tmp_path):
+    g = apply(graph(), tmp_path, "group_nodes", ["b"], group_id="x", title="Workflow")["graph"]
+    g = apply(g, tmp_path, "group_nodes", ["c"], group_id="x", collapsed=True)["graph"]
+    assert g["groups"] == [{"id": "x", "title": "Workflow", "collapsed": True, "node_ids": ["b", "c"]}]
+    g = apply(g, tmp_path, "edit_node", ["c"], group_id=None)["graph"]
+    assert g["groups"][0]["node_ids"] == ["b"]
+    g = apply(g, tmp_path, "delete_node", ["b"], strategy="reconnect")["graph"]
+    assert g["groups"] == []
+
+
+def test_regrouping_repairs_old_duplicate_display_records(tmp_path):
+    g = graph()
+    get(g, "b")["group_id"] = 7
+    g["groups"] = [
+        {"id": 7, "title": "Earlier", "node_ids": ["gone", "a"], "color": "blue"},
+        {"id": 7, "title": "Later", "node_ids": ["b"], "collapsed": True},
+    ]
+    updated = apply(g, tmp_path, "group_nodes", ["c"], group_id=7, title="Current")["graph"]
+    assert updated["groups"] == [
+        {"id": 7, "title": "Current", "node_ids": ["b", "c"], "color": "blue", "collapsed": True}
+    ]
 
 
 def test_split_preserves_original_results_and_reconnects(tmp_path):

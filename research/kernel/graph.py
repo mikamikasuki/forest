@@ -58,6 +58,31 @@ def _index(graph):
     return {n["id"]: n for n in graph.get("nodes", [])}
 
 
+def _sync_display_groups(graph):
+    """Rebuild display lists from node assignments without reordering existing members."""
+    members = {}
+    for node in graph["nodes"]:
+        group_id = node.get("group_id")
+        if group_id not in (None, ""):
+            if isinstance(group_id, (dict, list)):
+                raise GraphError("invalid_group_id", "A group ID must be a scalar.")
+            members.setdefault(group_id, {})[node["id"]] = None
+    if not members and not graph.get("groups"):
+        return
+
+    groups = {}
+    for group in graph.get("groups", []):
+        group_id = group["id"]
+        if not isinstance(group_id, (dict, list)) and group_id in members:
+            groups.setdefault(group_id, {}).update(group)
+    for group_id, ids in members.items():
+        group = groups.setdefault(group_id, {"id": group_id, "title": "Subworkflow", "collapsed": False})
+        ordered = dict.fromkeys(nid for nid in group.get("node_ids", []) if nid in ids)
+        ordered.update(ids)
+        group["node_ids"] = list(ordered)
+    graph["groups"] = list(groups.values())
+
+
 def execution_edges(graph):
     """Include file and verification bindings in the editable execution DAG."""
     nodes = _index(graph)
@@ -717,11 +742,17 @@ class GraphCommandService:
             if not targets:
                 raise GraphError("empty_selection", "Select at least one node to group.")
             group_id = params.get("group_id") or identifier()
-            for nid in targets:
+            groups = graph.setdefault("groups", [])
+            group = next((g for g in reversed(groups) if g["id"] == group_id), None)
+            if group is None:
+                group = {"id": group_id, "title": "Subworkflow", "node_ids": [], "collapsed": False}
+                groups.append(group)
+            group.update({key: params[key] for key in ("title", "collapsed") if key in params})
+            group["node_ids"].extend(targets)
+            for nid in dict.fromkeys(targets):
                 node = require(nid)
                 node["group_id"] = group_id
                 changed(node, "layout")
-            graph.setdefault("groups", []).append({"id": group_id, "title": params.get("title", "Subworkflow"), "node_ids": list(targets), "collapsed": params.get("collapsed", False)})
         elif operation == "revise_goal":
             objective=params.get('objective',graph.get('goal',''))
             contract=params.get('contract',graph.get('goal_contract',{}))
@@ -818,6 +849,7 @@ class GraphCommandService:
             restored_edges = {(e["source"], e["target"], e.get("relation", "depends_on")) for e in graph["edges"]}
             for source, target, relation in previous_edges ^ restored_edges:
                 changes.append({"id": target, "category": "semantic" if relation in PROPAGATION else "layout", "reason": "Restored edge relationship"})
+        _sync_display_groups(graph)
         validate_graph(graph)
         impact = ImpactAnalyzer(graph).resolve(changes)
         impact.update(files=files, conflicts=conflicts, input_bindings_required=missing, actions=[a for a in actions if a["action"] not in {"fork", "merge"}],
