@@ -10,7 +10,7 @@ import re
 import shutil
 
 from research.literature.sources import bibtex
-from research.validation.metrics import load_metrics_json, pointer_array_index
+from research.validation.metrics import load_artifact_json, load_metrics_json, pointer_array_index
 from research.validation.protocol import validate_claims
 from research.paper.writing import review_defensive_writing
 
@@ -185,7 +185,7 @@ def collect_evidence(runs, sources=None, claims=None, *, required_run_ids=None, 
             if method_file.is_file() and method_file.stat().st_size <= 1_000_000:
                 if not method_file.resolve().is_relative_to(directory):
                     raise ValueError('Method artifacts must remain inside their evidence run')
-                record = json.loads(method_file.read_text())
+                record = load_artifact_json(method_file, description=f'method artifact {name} for run {run_id}')
                 if isinstance(record, dict):
                     context[name] = _method_context(record) if Path(name).name != 'environment.json' else {
                         key: value for key, value in record.items()

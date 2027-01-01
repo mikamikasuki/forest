@@ -234,6 +234,30 @@ def test_confirmation_does_not_relabel_selection_data():
     assert validate_experiment(plan)['editing_policy'].startswith('Editable')
 
 
+@pytest.mark.parametrize('parent', ['', 'workspace'], ids=['run', 'workspace'])
+@pytest.mark.parametrize(('name', 'text', 'key'), [
+    ('config.json', '{"dataset_version":"v1","dataset_version":"v2"}', 'dataset_version'),
+    ('design.json', r'{"trials":[{"seed":1,"\u0073eed":2}]}', 'seed'),
+    ('environment.json', '{"versions":{"python":"3.11","python":"3.12"}}', 'python'),
+], ids=['config', 'nested-design', 'nested-environment'])
+def test_duplicate_method_artifact_keys_are_not_evidence(tmp_path, parent, name, text, key):
+    (tmp_path / 'metrics.json').write_text('{"score":0.9}')
+    artifact = tmp_path / parent / name
+    artifact.parent.mkdir(exist_ok=True)
+    artifact.write_text(text)
+    with pytest.raises(ValueError, match=f"Duplicate JSON key '{key}'") as error:
+        collect_evidence([{'id': 'run', 'status': 'completed', 'directory': str(tmp_path)}])
+    assert artifact.relative_to(tmp_path).as_posix() in str(error.value)
+
+
+def test_method_artifact_keys_can_recur_in_separate_objects(tmp_path):
+    (tmp_path / 'metrics.json').write_text('{"score":0.9}')
+    design = {'trials': [{'seed': 1}, {'seed': 2}]}
+    (tmp_path / 'design.json').write_text(json.dumps(design))
+    evidence = collect_evidence([{'id': 'run', 'status': 'completed', 'directory': str(tmp_path)}])
+    assert evidence['runs'][0]['method_context']['design.json'] == design
+
+
 def test_method_context_excludes_credentials_but_retains_actual_parameters(tmp_path):
     evidence = computed_evidence(tmp_path)
     run = evidence['runs'][0]
