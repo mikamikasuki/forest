@@ -718,6 +718,128 @@ def case_library_title_fallback_requires_unidentified_records(client, app):
     assert len(ok(client.get("/api/library", params={"project_id": other_project["id"]}))) == 2
 
 
+def case_agent_import_replay_after_update(client, app):
+    from sqlalchemy import select
+    from research.literature import agent_tools
+    from services.api.common import project_dir
+    from services.api.db import Event, Session
+
+    pid = create(client)["id"]
+    calls = []
+
+    def fetch(identifier, folder):
+        calls.append(identifier)
+        return {"title": "Fixture", "doi": "10.9999/fixture",
+                "passages": [{"id": identifier, "text": identifier}]}
+
+    def deliver(action, version, project=pid):
+        return agent_tools.import_source(project, project_dir(project), {"identifier": version}, action)
+
+    def events():
+        with Session() as session:
+            return set(session.scalars(select(Event.id).where(
+                Event.project_id == pid, Event.type == "artifact_available")))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(agent_tools, "import_identifier", fetch)
+        first = deliver("a", "one")["source"]
+        second = deliver("b", "two")["source"]
+        assert first["id"] == second["id"]
+        url = "/api/library/" + first["id"]
+        before = ok(client.get(url))
+        passages = ok(client.get(url + "/passages"))
+        emitted = events()
+        assert len(emitted) == len(passages) == 2
+
+        for action in ("a", "a", "b"):
+            replay = deliver(action, "one" if action == "a" else "two")
+            assert replay["replayed"] and replay["source"]["revision"] == second["revision"]
+            assert replay["source"]["data"]["passages"][0]["text"] == "two"
+        assert ok(client.get(url)) == before
+        assert ok(client.get(url + "/passages")) == passages
+        assert events() == emitted
+        assert calls == ["one", "two"]
+        assert deliver("a", "one", create(client)["id"])["source"]["id"] != first["id"]
+
+        ok(client.delete(url))
+        with pytest.raises(ValueError, match="no longer exists"):
+            deliver("a", "one")
+        for invalid in (None, "", " ", "bad/id", "x" * 161):
+            with pytest.raises(ValueError, match="action ID"):
+                deliver(invalid, "one")
+        assert calls == ["one", "two", "one"]
+        assert deliver("c", "three")["source"]["id"] != first["id"]
+
+
+def case_agent_import_concurrent_retry(client, app):
+    from threading import Barrier
+    from sqlalchemy import select
+    from research.literature import agent_tools
+    from services.api.common import project_dir
+    from services.api.db import Event, Session
+
+    pid = create(client)["id"]
+    barrier = Barrier(2)
+    folders = []
+
+    def fetch(identifier, folder):
+        if identifier == "concurrent":
+            folders.append(folder)
+            barrier.wait(timeout=10)
+        return {"title": "Fixture", "doi": "10.9999/fixture", "passages": [{"text": identifier}]}
+
+    def deliver(identifier):
+        return agent_tools.import_source(pid, project_dir(pid), {"identifier": identifier}, identifier)
+
+    def abort(*args):
+        raise RuntimeError("injected failure")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(agent_tools, "import_identifier", fetch)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(deliver, ["concurrent"] * 2))
+        assert len(set(folders)) == 2
+        assert sum(bool(row.get("replayed")) for row in results) == 1
+        assert results[0]["source"]["id"] == results[1]["source"]["id"]
+        url = "/api/library/" + results[0]["source"]["id"]
+        with patch.context() as fault:
+            fault.setattr(agent_tools, "emit", abort)
+            with pytest.raises(RuntimeError, match="injected failure"):
+                deliver("retry")
+        assert ok(client.get(url))["revision"] == 0
+        assert len(ok(client.get(url + "/passages"))) == 1
+        with Session() as session:
+            assert len(list(session.scalars(select(Event.id).where(
+                Event.project_id == pid, Event.type == "artifact_available")))) == 1
+        assert deliver("retry")["source"]["revision"] == 1
+        assert len(ok(client.get(url + "/passages"))) == 2
+
+
+def case_agent_import_legacy_receipt(client, app):
+    from research.literature import agent_tools
+    from services.api.common import project_dir
+    from services.api.db import LiteratureImportReceipt, Migration, Session, SourcePaper, migrate
+
+    pid = create(client)["id"]
+    with Session.begin() as session:
+        session.delete(session.get(Migration, 7))
+        paper = SourcePaper(project_id=pid, title="Legacy", data={
+            "doi": "10.9999/fixture", "origin_action_id": "old"})
+        session.add(paper)
+    migrate()
+    migrate()
+    with Session() as session:
+        assert session.get(LiteratureImportReceipt, (pid, "old")).source_id == paper.id
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(agent_tools, "import_identifier", lambda *args: {
+            "title": "Legacy", "doi": "10.9999/fixture", "passages": [{"text": "updated"}]})
+        args = {"identifier": "fixture"}
+        updated = agent_tools.import_source(pid, project_dir(pid), args, "new")
+        replay = agent_tools.import_source(pid, project_dir(pid), args, "old")
+        assert replay["replayed"] and replay["source"]["id"] == paper.id
+        assert replay["source"]["revision"] == updated["source"]["revision"] == 1
+
+
 def case_agent_import_stable_identifiers_preserve_sources(client, app):
     from copy import deepcopy
 
