@@ -458,9 +458,26 @@ def test_project_config_rejects_values_the_api_cannot_encode(tmp_path, name, con
     assert scenario.calls == []
 
 
+@pytest.mark.parametrize("contents", [
+    '{"experiment": {"threshold": 1, "threshold": 2}}',
+    r'{"experiment": {"threshold": 1, "thres\u0068old": 2}}',
+    '{"experiment": {}, "experiment": {}}',
+])
+def test_project_config_rejects_duplicate_json_keys_before_request(tmp_path, contents):
+    configuration = tmp_path / "project.json"
+    configuration.write_text(contents, encoding="utf-8")
+    scenario = HTTPScenario(lambda call: {"id": "created"})
+    with pytest.raises(CliError) as failure:
+        scenario.execute(["project", "create", "--name", "Measurements", "--config-file", str(configuration)])
+    assert failure.value.code == "INVALID_INPUT"
+    assert failure.value.exit_code == 2
+    assert "duplicate" in failure.value.message.lower()
+    assert scenario.calls == []
+
+
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
 def test_json_project_config_preserves_text_with_or_without_bom(tmp_path, encoding):
-    config = {"experiment": {"label": "A\ufeff测量"}}
+    config = {"experiment": {"label": "A\ufeff测量"}, "control": {"label": "B"}}
     configuration = tmp_path / "project.json"
     configuration.write_text(json.dumps(config, ensure_ascii=False), encoding=encoding)
     scenario = HTTPScenario(lambda call: {"id": "created", **call["body"]})

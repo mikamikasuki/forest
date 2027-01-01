@@ -256,12 +256,20 @@ def read_text(path) -> str:
 
 
 def read_object(path) -> dict:
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise CliError(f"Duplicate JSON object key in {path}", code="INVALID_INPUT", exit_code=2)
+            result[key] = value
+        return result
+
     try:
         text = read_text(path)
         if Path(path).suffix.lower() == ".toml":
             result = tomllib.loads(text)
         else:
-            result = json.loads(text.removeprefix("\ufeff"))
+            result = json.loads(text.removeprefix("\ufeff"), object_pairs_hook=unique_object)
     except (ValueError, tomllib.TOMLDecodeError) as exc:
         raise CliError(f"Invalid JSON/TOML object file: {path}", code="INVALID_INPUT", exit_code=2) from exc
     if not isinstance(result, dict):
