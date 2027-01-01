@@ -10,6 +10,13 @@ from research.analysis.presentation import attach_statistical_evidence, build_st
 from research.paper.evidence import _numbers, resolve_pointer
 
 
+@pytest.mark.parametrize('token', ['-1', '-0', '+1', '01', ' 1', '1 ', '１', '0_1'])
+def test_metric_pointer_requires_canonical_array_indices(token):
+    with pytest.raises(ValueError):
+        resolve_pointer({'values': [10, 20]}, f'/values/{token}')
+    assert resolve_pointer({token: [10, 20]}, f'/{token}/1') == 20
+
+
 def explicit(rows, *, run_id='r', **options):
     return {'id': run_id, 'metrics': {'statistics': {
         'observations': rows, 'metrics': {'score': {'direction': 'higher', 'unit': '%', 'precision': 2}},
