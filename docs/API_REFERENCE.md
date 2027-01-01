@@ -2883,7 +2883,7 @@ Additional properties: extensible JSON.
 
 | Field | Type | Required | Details |
 | --- | --- | --- | --- |
-| `days` | integer | no | Terminal runs older than this many days; int conversion, clamped at zero; default 30. |
+| `days` | integer | no | Terminal runs older than this many days; non-negative integer within the supported datetime range; default 30. Default: `30`. minimum=0. |
 | `project_id` | string | no | Optional restriction for run cleanup. |
 | `clear_edit_history` | boolean | no | Clears graph edit history for ALL projects, independently of project_id. |
 

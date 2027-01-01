@@ -587,7 +587,14 @@ def _invalidate_cleaned_run_results(s, project, removed_paths):
 
 @app.post('/api/settings/cleanup')
 def cleanup(body:dict=Body(...)):
-    cutoff=(dt.datetime.now(dt.timezone.utc)-dt.timedelta(days=max(0,int(body.get('days',30))))).isoformat(); removed=0
+    days = body.get('days', 30)
+    if type(days) is not int or days < 0:
+        error('INVALID_CLEANUP_DAYS', 'days must be a non-negative integer', 422)
+    try:
+        cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
+    except OverflowError:
+        error('INVALID_CLEANUP_DAYS', 'days exceeds the supported retention range', 422)
+    removed = 0
     project_scope=body.get('project_id')
     with Session() as reader:
         projects=list(reader.scalars(select(Project.id).where(Project.id==project_scope) if project_scope and not body.get('clear_edit_history') else select(Project.id)))

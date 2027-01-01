@@ -672,7 +672,9 @@
             "type": "boolean"
           },
           "days": {
-            "description": "Terminal runs older than this many days; int conversion, clamped at zero; default 30.",
+            "default": 30,
+            "description": "Terminal runs older than this many days; non-negative integer within the supported datetime range; default 30.",
+            "minimum": 0,
             "type": "integer"
           },
           "project_id": {

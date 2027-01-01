@@ -3718,6 +3718,25 @@ def cleanup_observed_run(client):
     return project, run_id, output, scope_ids
 
 
+def case_cleanup_rejects_invalid_days_without_deleting_runs(client, app):
+    from services.api.db import Session, TaskRun
+
+    project, run_id, output, _ = cleanup_observed_run(client)
+    for days in ("abc", None, 2.5, "0", True, -1, [], {}, 10**100):
+        response = client.post('/api/settings/cleanup', json={'days': days, 'project_id': project['id']})
+        detail = ok(response, 422)['detail']
+        assert detail['code'] == 'INVALID_CLEANUP_DAYS'
+        assert 'days' in detail['message']
+        assert detail['retryable'] is False
+        assert (output / 'sentinel.txt').read_text() == 'private output bytes'
+        with Session() as session:
+            assert session.get(TaskRun, run_id) is not None
+
+    # The omitted value still defaults to 30; a non-negative zero is valid.
+    assert ok(client.post('/api/settings/cleanup', json={'project_id': project['id']})) == {'deleted_runs': 1}
+    assert ok(client.post('/api/settings/cleanup', json={'days': 0, 'project_id': project['id']})) == {'deleted_runs': 0}
+
+
 def case_cleanup_removes_observation_bytes(client, app):
     from sqlalchemy import select
     from services.api.db import Session, TaskRun
