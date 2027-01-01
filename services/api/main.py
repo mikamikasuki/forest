@@ -727,12 +727,42 @@ def provider_restore(ident:str):
         if p.status=='retired': p.status='untested'
         return asdict(p)
 
+def _validate_provider_fields(body: dict, existing=None) -> None:
+    if existing is None:
+        for field in ('name', 'base_url', 'model'):
+            if field not in body:
+                error('INVALID_PROVIDER_FIELD', f'{field} is required and must be a string.', 422)
+    for field in ('name', 'model', 'base_url'):
+        if field in body and not isinstance(body[field], str):
+            error('INVALID_PROVIDER_FIELD', f'{field} must be a string.', 422)
+    if 'allow_paid' in body and type(body['allow_paid']) is not bool:
+        error('INVALID_PROVIDER_FIELD', 'allow_paid must be a boolean.', 422)
+    if 'config' in body and not isinstance(body['config'], dict):
+        error('INVALID_PROVIDER_FIELD', 'config must be an object.', 422)
+    if 'api_key' in body and body['api_key'] is not None and not isinstance(body['api_key'], str):
+        error('INVALID_PROVIDER_FIELD', 'api_key must be a string or null.', 422)
+
+    # Check the effective pair before mutation: changing only kind or URL
+    # can make a previously valid Codex CLI configuration invalid.
+    kind = body.get('kind', existing.kind if existing is not None else 'openai')
+    if kind not in ('ollama', 'openai', 'codex_cli'):
+        error('INVALID_PROVIDER_FIELD', 'kind must be ollama, openai or codex_cli.', 422)
+    endpoint = body.get('base_url', existing.base_url if existing is not None else '')
+    try:
+        parsed = urlparse(endpoint)
+        valid_endpoint = parsed.scheme in ('http', 'https') and bool(parsed.hostname)
+        parsed.port  # Also validate malformed or out-of-range explicit ports.
+    except (TypeError, ValueError, AttributeError):
+        valid_endpoint = False
+    if not valid_endpoint:
+        error('INVALID_PROVIDER_FIELD', 'base_url must be an HTTP(S) URL with a host.', 422)
+    if kind == 'codex_cli' and parsed.hostname not in TRUSTED_HOSTS:
+        error('INVALID_PROVIDER_FIELD', 'base_url must use a local host for Codex CLI.', 422)
+
+
 @app.post('/api/providers')
 def provider_create(body:dict=Body(...)):
-    if body.get('kind','openai') not in ('ollama','openai','codex_cli'): error('INVALID_PROVIDER','Use ollama, openai-compatible or codex_cli')
-    if urlparse(body.get('base_url','')).scheme not in ('http','https'): error('INVALID_URL','An HTTP(S) base URL is required')
-    if body.get('kind')=='codex_cli' and urlparse(body.get('base_url','')).hostname not in TRUSTED_HOSTS:
-        error('INVALID_URL','Codex CLI uses the local login; configure a localhost placeholder URL')
+    _validate_provider_fields(body)
     with Session.begin() as s:
         key=body.pop('api_key',None); p=Provider(**{k:body[k] for k in ('name','kind','base_url','model','allow_paid','config') if k in body}); s.add(p)
         if key: p.credential_ref=put_secret(key)
@@ -742,6 +772,7 @@ def provider_edit(ident:str,body:dict=Body(...)):
     with Session.begin() as s:
         begin_sqlite_write(s)
         p=get(s,Provider,ident,for_update=True)
+        _validate_provider_fields(body, existing=p)
         for k in ('name','kind','base_url','model','allow_paid','config'):
             if k in body: setattr(p,k,body[k])
         if body.get('api_key'): p.credential_ref=put_secret(body['api_key'],p.credential_ref)
@@ -776,15 +807,33 @@ def provider_models(ident:str):
 @app.get('/api/hosts')
 def hosts():
     with Session() as s: return [asdict(p) for p in s.scalars(select(Host))]
+def _host_write_fields(body: dict, *, create: bool = False) -> dict:
+    if create and 'name' not in body:
+        error('INVALID_HOST_FIELD', 'name is required and must be a string.', 422)
+    fields = {}
+    for name, expected, description in (
+        ('name', str, 'a string'), ('kind', str, 'a string'), ('config', dict, 'an object'),
+    ):
+        if name not in body:
+            continue
+        value = body[name]
+        if not isinstance(value, expected):
+            error('INVALID_HOST_FIELD', f'{name} must be {description}.', 422)
+        fields[name] = value
+    return fields
+
+
 @app.post('/api/hosts')
 def host_create(body:dict=Body(...)):
-    with Session.begin() as s: h=Host(**{k:body[k] for k in ('name','kind','config') if k in body}); s.add(h); s.flush(); return asdict(h)
+    fields = _host_write_fields(body, create=True)
+    with Session.begin() as s: h=Host(**fields); s.add(h); s.flush(); return asdict(h)
 @app.patch('/api/hosts/{ident}')
 def host_edit(ident:str,body:dict=Body(...)):
+    fields = _host_write_fields(body)
     with Session.begin() as s:
         h=get(s,Host,ident)
-        for k in ('name','kind','config'):
-            if k in body: setattr(h,k,body[k])
+        for k, value in fields.items():
+            setattr(h,k,value)
         h.status='untested'; return asdict(h)
 @app.post('/api/hosts/{ident}/test')
 def host_test(ident:str):
@@ -802,8 +851,23 @@ def host_test(ident:str):
 @app.get('/api/agents')
 def agents():
     with Session() as s: return [asdict(a) for a in s.scalars(select(Agent))]
+def _validate_agent_fields(body: dict, *, create: bool = False) -> None:
+    if create:
+        for field in ('name', 'role'):
+            if field not in body:
+                error('INVALID_AGENT_FIELD', f'{field} is required and must be a string.', 422)
+    for field in ('name', 'role', 'instructions'):
+        if field in body and not isinstance(body[field], str):
+            error('INVALID_AGENT_FIELD', f'{field} must be a string.', 422)
+    if 'enabled' in body and type(body['enabled']) is not bool:
+        error('INVALID_AGENT_FIELD', 'enabled must be a boolean.', 422)
+    if 'provider_id' in body and body['provider_id'] is not None and not isinstance(body['provider_id'], str):
+        error('INVALID_AGENT_FIELD', 'provider_id must be a string or null.', 422)
+
+
 @app.post('/api/agents')
 def agent_create(body:dict=Body(...)):
+    _validate_agent_fields(body, create=True)
     from research.agents.tool_policy import validate_permissions
     try:
         validate_permissions({key: body[key] for key in ('tools',) if key in body})
@@ -816,6 +880,7 @@ def agent_create(body:dict=Body(...)):
         a=Agent(**values); s.add(a); s.flush(); return asdict(a)
 @app.patch('/api/agents/{ident}')
 def agent_edit(ident:str,body:dict=Body(...)):
+    _validate_agent_fields(body)
     from research.agents.tool_policy import validate_permissions
     try:
         validate_permissions({key: body[key] for key in ('tools',) if key in body})
