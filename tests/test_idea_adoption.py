@@ -1,6 +1,7 @@
 """Real isolated API transactions for adopted executable research plans."""
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import os
 from pathlib import Path
 import subprocess
@@ -158,6 +159,73 @@ def case_completed_producer_file_reused_but_stale_rejected(client):
         n.extra={**n.extra,'results_current':True}
     missing=client.post(f"/api/nodes/{e['id']}/run",json={'request_id':'no-borrow'})
     assert missing.status_code==409 and missing.json()['detail']['code']=='INPUT_UNAVAILABLE'
+
+
+def case_adoption_replay_rejects_changed_intent(client):
+    p = create(client)
+    i = idea(client, p, experiment_config={'command': ['echo', 'default']})
+    branch_id = graph(client, p)['branches'][0]['id']
+    request = {
+        'request_id': 'replay-intent', 'expected_revision': 0,
+        'branch_id': branch_id, 'title': 'First title', 'instructions': 'First instructions',
+        'config': {'kind': 'command', 'command': ['echo', 'first'],
+                   'parameters': {'flag': True, 'seed': 7}},
+        'inputs': ['first.csv'],
+    }
+    original = ok(adopted(client, i, **request))
+    assert any(n['config'].get('command') == ['echo', 'first'] for n in original['nodes'])
+
+    changed_requests = [
+        {**request, 'config': {**request['config'], 'command': ['echo', 'second']}},
+        {**request, 'config': {**request['config'], 'parameters': {'flag': 1, 'seed': 7}}},
+        {**request, 'branch_id': 'another-branch'},
+        {**request, 'title': 'Second title'},
+        {**request, 'instructions': 'Second instructions'},
+        {**request, 'inputs': ['second.csv']},
+        {key: value for key, value in request.items() if key != 'config'},
+    ]
+    for changed in changed_requests:
+        response = adopted(client, i, **changed)
+        assert response.status_code == 409, response.text
+        assert response.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+        assert graph(client, p) == original
+
+    equivalent = deepcopy(request)
+    equivalent['expected_revision'] = original['revision']
+    equivalent['config']['parameters'] = {'seed': 7.0, 'flag': True}
+    assert ok(adopted(client, i, **equivalent)) == original
+
+    # A replay still returns the current graph, not a stale adoption snapshot.
+    ok(command(client, p, 'add_node', [], type='goal', title='Other work'))
+    current = graph(client, p)
+    assert current['revision'] == original['revision'] + 1
+    assert ok(adopted(client, i, **request)) == current
+    other = idea(client, p)
+    conflict = adopted(client, other, **request)
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+    assert graph(client, p) == current
+    assert ok(client.get(f"/api/projects/{p['id']}/runs")) == []
+
+
+def case_adoption_replay_of_legacy_receipt_is_unverified(client):
+    from sqlalchemy import select
+    from services.api.db import CommandReceipt, Session
+
+    p = create(client)
+    i = idea(client, p)
+    request = {'request_id': 'legacy-adoption', 'config': {'command': ['echo', 'first']}}
+    original = ok(adopted(client, i, **request))
+    # Emulate a stored receipt that predates explicit adoption-intent capture.
+    with Session.begin() as session:
+        receipt = session.scalar(select(CommandReceipt).where(
+            CommandReceipt.project_id == p['id'], CommandReceipt.request_id == 'adopt:legacy-adoption'))
+        receipt.response = {key: value for key, value in receipt.response.items() if key != 'adoption_intent'}
+
+    response = adopted(client, i, **request)
+    assert response.status_code == 409, response.text
+    assert response.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
+    assert graph(client, p) == original
 
 
 CASES=[name.removeprefix('case_') for name in list(globals()) if name.startswith('case_')]
