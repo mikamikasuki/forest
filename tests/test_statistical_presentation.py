@@ -237,3 +237,39 @@ def test_many_facets_are_paginated_without_losing_measurements(tmp_path):
         reports = [figure['render_metadata'] for figure in figures if figure['render_metadata']['metric'] == metric]
         assert sum(report['displayed_points'] for report in reports) == 10 * 3 * 3
         assert all(report['panels'] <= 4 and report['height_in'] <= 8 and report['minimum_font_pt'] >= 8 for report in reports)
+
+
+@pytest.mark.parametrize('checkpoints', [(16,), (16, 64, 256)])
+@pytest.mark.parametrize('width', [3.125, 6.5])
+def test_forest_plot_distinguishes_measured_checkpoints(tmp_path, checkpoints, width):
+    evidence = measured_evidence(tmp_path, checkpoints, paired=True)
+    paths = render_figure(tmp_path / 'forest', plot_data(evidence),
+                          {'metric': 'absolute_error', 'width': width}, 'forest')
+    report = json.loads(Path(paths['report']).read_text())
+    comparisons = [row for row in evidence['statistics']['comparisons']
+                   if row['metric'] == 'absolute_error']
+    assert report['displayed_measurements'] == comparisons
+    assert report['selected_record_ids'] == [row['id'] for row in comparisons]
+    assert report['panels'] == 2
+    assert report['height_in'] <= 8
+    headings = [' '.join(item['text'].split()) for item in report['typography']]
+    svg = Path(paths['svg']).read_text()
+    if len(checkpoints) > 1:
+        for dataset in ('sine', 'exponential'):
+            assert any(dataset in title and 'Function evaluations (count)' in title
+                       for title in headings)
+        for checkpoint in checkpoints:
+            assert headings.count(f'Stratified vs Monte Carlo {checkpoint}') == 2
+        from xml.etree import ElementTree
+        svg_root = ElementTree.fromstring(svg)
+        ns = {'svg': 'http://www.w3.org/2000/svg'}
+        svg_labels = [' '.join(text.text or '' for text in group.findall('svg:text', ns))
+                      for group in svg_root.findall('.//svg:g', ns)]
+        for dataset in ('sine', 'exponential'):
+            assert any(dataset in label and 'Function evaluations (count)' in label
+                       for label in svg_labels)
+        for checkpoint in checkpoints:
+            assert svg_labels.count(f'Stratified vs Monte Carlo {checkpoint}') == 2
+    else:
+        assert 'Function evaluations' not in svg
+    assert not report['quality_issues']
