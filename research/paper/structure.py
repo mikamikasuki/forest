@@ -51,15 +51,24 @@ def _authored_blocks(section):
             for index, paragraph in enumerate(paragraphs)] + blocks
 
 
+def _plain_label_pattern(prefixes):
+    # Reference syntax folds ASCII case only; the actual label remains exact.
+    return r'(?ai:' + prefixes + r'):[A-Za-z0-9_][A-Za-z0-9:_.-]*'
+
+
+def _plain_label_sequence(pattern):
+    return pattern + r'(?:(?:\s*,\s*(?:(?i:and)\s+)?|\s+(?i:and|or)\s+)' + pattern + r')*'
+
+
 def _mentions_visual(text, label):
     if not isinstance(text, str) or not isinstance(label, str):
         return False
     if f'[[ref:{label}]]' in text:
         return True
-    pattern = r'(?:tab|fig):[A-Za-z0-9_][A-Za-z0-9:_.-]*'
-    sequence = pattern + r'(?:(?:\s*,\s*(?:and\s+)?|\s+(?:and|or)\s+)' + pattern + r')*'
+    pattern = _plain_label_pattern('tab|fig')
+    sequence = _plain_label_sequence(pattern)
     return any(label in {item.rstrip('.:;-') for item in re.findall(pattern, match.group(1))}
-               for match in re.finditer(r'\b(?:Figures?|Tables?)\s+(' + sequence + r')', text, re.I))
+               for match in re.finditer(r'\b(?ai:Figures?|Tables?)\s+(' + sequence + r')', text))
 
 
 def section_blocks(section):
@@ -146,10 +155,10 @@ def block_labels(draft):
 
 def normalize_crossreferences(text, labels):
     """Support recorded plain label references without inventing any numbering."""
-    label_pattern = r'(?:eq|tab|fig):[A-Za-z0-9_][A-Za-z0-9:_.-]*'
+    label_pattern = _plain_label_pattern('eq|tab|fig')
     def replace(match):
         name, value = match.groups()
-        kind = name.rstrip('s').lower()
+        kind = name.lower().removesuffix('s')
         def reference(item):
             value = item.group()
             label = value.rstrip('.:;-')
@@ -158,8 +167,8 @@ def normalize_crossreferences(text, labels):
                 raise ValueError('Manuscript cross-reference has no matching ' + kind + ' label: ' + label)
             return '[[ref:' + label + ']]' + punctuation
         return name + ' ' + re.sub(label_pattern, reference, value)
-    sequence = label_pattern + r'(?:(?:\s*,\s*(?:and\s+)?|\s+(?:and|or)\s+)' + label_pattern + r')*'
-    return re.sub(r'\b(Equations?|Tables?|Figures?)\s+(' + sequence + r')', replace, text)
+    sequence = _plain_label_sequence(label_pattern)
+    return re.sub(r'\b((?ai:Equations?|Tables?|Figures?))\s+(' + sequence + r')', replace, text)
 
 
 def validate_structure(draft, evidence):
