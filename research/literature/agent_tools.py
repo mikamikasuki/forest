@@ -4,7 +4,7 @@ import re
 import unicodedata
 from sqlalchemy import select
 
-from services.api.db import Session,SourcePaper,SourcePassage,asdict
+from services.api.db import Session,SourcePaper,SourcePassage,LiteratureImportReceipt,asdict,uid
 from services.api.common import project_dir,emit
 from research.publication.quality import _official
 from .sources import import_identifier,download_pdf,extract_pdf,matches_publication
@@ -18,14 +18,27 @@ def title_in_text(title,text):
     return bool(normalized and normalized in compact(text))
 
 
+def _replay_import(session,project_id,action_id):
+    receipt=session.get(LiteratureImportReceipt,(project_id,action_id))
+    if receipt is None:
+        return None
+    source=session.get(SourcePaper,receipt.source_id)
+    if source is None or source.project_id!=project_id:
+        raise ValueError('Imported source no longer exists. Use a new action to import it again.')
+    return {'source':asdict(source),'replayed':True,'exit_code':0}
+
+
 def import_source(project_id,workspace,arguments,action_id):
     """Retain observed PDF/pages and final-proceedings provenance, not a claim."""
+    if not isinstance(action_id,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,160}',action_id):
+        raise ValueError('Invalid literature import action ID')
     root=project_dir(project_id)
     with Session() as session:
-        for record in session.scalars(select(SourcePaper).where(SourcePaper.project_id==project_id)):
-            if record.data.get('origin_action_id')==action_id:
-                return {'source':asdict(record),'replayed':True,'exit_code':0}
-    folder=root/'library'/('agent-'+action_id)
+        replay=_replay_import(session,project_id,action_id)
+        if replay:
+            return replay
+    # In-flight deliveries must not overwrite the winning attempt's files.
+    folder=root/'library'/('agent-'+uid())
     folder.mkdir(parents=True,exist_ok=True)
     identifier=arguments['identifier']
     if not identifier.startswith(('http://','https://','10.')) and identifier.lower().endswith('.pdf'):
@@ -87,6 +100,10 @@ def import_source(project_id,workspace,arguments,action_id):
     with Session.begin() as session:
         from services.worker.scheduler import _lock_project
         _lock_project(session, project_id)
+        # Another delivery may have committed while we fetched the material.
+        replay=_replay_import(session,project_id,action_id)
+        if replay:
+            return replay
         source=next((candidate for candidate in session.scalars(
             select(SourcePaper).where(SourcePaper.project_id==project_id)
         ) if matches_publication(record,candidate.data,candidate.title)),None)
@@ -96,6 +113,7 @@ def import_source(project_id,workspace,arguments,action_id):
             source.data={**source.data,**record};source.revision+=1
         for passage in record.get('passages',[]):
             session.add(SourcePassage(project_id=project_id,title=source.title,data={'paper_id':source.id,**passage},status='available'))
+        session.add(LiteratureImportReceipt(project_id=project_id,action_id=action_id,source_id=source.id))
         emit(session,project_id,'artifact_available',{'kind':'library','id':source.id})
         result=asdict(source)
     return {'source':result,'read_scope':record.get('read_scope'),'passage_count':len(record.get('passages',[])),
