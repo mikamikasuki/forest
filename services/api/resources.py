@@ -83,6 +83,18 @@ def _library_citation_keys(records):
     return keys, used
 
 
+def _library_extraction_scope(data, passages):
+    """Keep both library scope aliases aligned with actual extracted text."""
+    if passages:
+        data['reading_scope'] = 'fulltext'
+        data['read_scope'] = 'full_text'
+    else:
+        data['reading_scope'] = 'metadata/abstract'
+        if data.get('read_scope') in (None, '', 'full_text', 'fulltext'):
+            data['read_scope'] = 'abstract' if data.get('abstract') else 'metadata'
+    return data
+
+
 def _library_data(data, title, key):
     citation = {**data, 'title': title, 'citation_key': key}
     return {**data, 'citation_key': key, 'bibtex': bibtex([citation])}
@@ -221,7 +233,7 @@ def reindex(ident:str):
             s.add(SourcePassage(project_id=r.project_id,title=r.title,
                                 data={'paper_id':r.id,**passage},status='available'))
         keys, _ = _library_citation_keys(_library_key_inputs(s, pid))
-        data = {**r.data, 'passages': passages, 'reading_scope': 'fulltext'}
+        data = _library_extraction_scope({**r.data, 'passages': passages}, passages)
         r.data = _library_data(data, r.title, keys[r.id])
         r.revision+=1; touch_dependents(s,r.project_id,ident); return asdict(r)
 @router.post('/api/research/ideas')
@@ -745,10 +757,12 @@ def install_resource_routes(name,model):
                         if passage.data.get('paper_id')==ident:
                             s.delete(passage)
                     updated_library = {**r.data, 'passages': []}
-                    if updated_library.get('reading_scope') == 'fulltext':
+                    if (updated_library.get('reading_scope') == 'fulltext'
+                            or updated_library.get('read_scope') in ('full_text', 'fulltext')):
                         updated_library['reading_scope'] = 'metadata/abstract'
-                    if updated_library.get('read_scope') == 'full_text':
-                        updated_library['read_scope'] = 'metadata/abstract'
+                        updated_library['read_scope'] = (
+                            'abstract' if updated_library.get('abstract') else 'metadata'
+                        )
                     r.data = updated_library
                 key = keys[r.id]
                 requested = body.get('data', {}).get('citation_key')

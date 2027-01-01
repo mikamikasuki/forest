@@ -1134,7 +1134,7 @@ Known domain failures: `404` NOT_FOUND.
 
 #### `POST /api/library/{ident}/reindex`
 
-Require data.pdf_path or fulltext_path within the project. Replace data.passages, set reading_scope=fulltext, increment the source resource revision and mark consuming material stale.
+Require data.pdf_path or fulltext_path within the project. Replace data.passages, align reading_scope and read_scope with the actual extracted-text coverage (fulltext/full_text only when passages exist), increment the source resource revision and mark consuming material stale.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |

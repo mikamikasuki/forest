@@ -657,7 +657,7 @@ operation("get", "/api/library/{ident}/passages", "Literature", "Read saved sour
 operation("post", "/api/library/compare", "Literature", "Compare selected source metadata",
     "ids selects sources in one project. Return papers with title/abstract/authors/year/reading_scope/notes and REPORTED label. This compares records, not verified experimental effects.", ref("LibraryCompareResult"), body="IdListRequest", errors={400: "CROSS_PROJECT", 404: "NOT_FOUND", 422: "Request validation or INVALID_SOURCE_IDS"})
 operation("post", "/api/library/{ident}/reindex", "Literature", "Extract passages from a saved PDF",
-    "Require data.pdf_path or fulltext_path within the project. Replace data.passages, set reading_scope=fulltext, increment the source resource revision and mark consuming material stale.", ref("RecordItem"), errors={403: "PATH_ESCAPE", 404: "NOT_FOUND or MISSING_ARTIFACT", 409: "FULLTEXT_UNAVAILABLE"})
+    "Require data.pdf_path or fulltext_path within the project. Replace data.passages, align reading_scope and read_scope with the actual extracted-text coverage (fulltext/full_text only when passages exist), increment the source resource revision and mark consuming material stale.", ref("RecordItem"), errors={403: "PATH_ESCAPE", 404: "NOT_FOUND or MISSING_ARTIFACT", 409: "FULLTEXT_UNAVAILABLE"})
 operation("post", "/api/browser/read", "Literature", "Import a public web-page reading",
     "Require project_id and url; screenshot is optional (default false). Read the real page, save text/optional screenshot relative paths and a SourcePaper with a page passage. Return the saved RecordItem.", ref("RecordItem"), body="BrowserReadRequest", errors={404: "NOT_FOUND"})
 for path, kind, description in (
