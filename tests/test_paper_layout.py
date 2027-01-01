@@ -281,3 +281,48 @@ def test_reflow_leaves_custom_row_breaks_intact(tmp_path, environment, row_suffi
     if compiled['status'] == 'unavailable':
         pytest.skip('Actual TeX compiler required to check that the retained source compiles')
     assert compiled['status'] == 'completed', compiled['log']
+
+
+@pytest.mark.parametrize('key', ['dataset', 'method'])
+@pytest.mark.parametrize('missing', [None, float('nan'), '', ' \t'])
+def test_raw_bar_rejects_missing_group_identities(tmp_path, key, missing):
+    rows = [{'dataset': 'D', 'method': 'A', 'seed': seed, 'score': value}
+            for seed, value in [(1, .8), (2, .9)]]
+    rows += [{**row, key: missing, 'score': value}
+             for row, value in zip(rows[:], (.1, .2))]
+    style = {'metric': 'score', 'aggregation': {'method': 'mean', 'unit': 'seed', 'uncertainty': 'sd'}}
+    with pytest.raises(ValueError, match='nonblank dataset and method identities'):
+        render_figure(tmp_path, rows, style, 'bar')
+    assert not (tmp_path / 'figure.svg').exists()
+
+
+@pytest.mark.parametrize('key', ['dataset', 'method'])
+def test_raw_bar_rejects_missing_group_identity_without_aggregation(tmp_path, key):
+    rows = [{'dataset': 'D', 'method': 'A', 'score': .8},
+            {'dataset': 'D', 'method': 'A', 'score': .1, key: None}]
+    with pytest.raises(ValueError, match='nonblank dataset and method identities'):
+        render_figure(tmp_path, rows, {'metric': 'score'}, 'bar')
+
+
+@pytest.mark.parametrize('datasets, methods', [
+    ([0, 1], ['A', 'B']),
+    (['D', ' D '], ['A', ' B ']),
+])
+@pytest.mark.parametrize('aggregate', [False, True])
+def test_raw_bar_preserves_valid_group_identities(tmp_path, datasets, methods, aggregate):
+    rows = [{'dataset': dataset, 'method': method, 'seed': seed, 'score': (i * 2 + j + seed) / 10}
+            for i, dataset in enumerate(datasets)
+            for j, method in enumerate(methods)
+            for seed in ([1, 2] if aggregate else [1])]
+    style = {'metric': 'score'}
+    if aggregate:
+        style['aggregation'] = {'method': 'mean', 'unit': 'seed', 'uncertainty': 'sd'}
+    outputs = render_figure(tmp_path, rows, style, 'bar')
+    report = json.loads(Path(outputs['report']).read_text())
+    actual = {(r['dataset'], r['method']): r['score'] for r in report['displayed_measurements']}
+    expected = {(d, m): (i * 2 + j + (1.5 if aggregate else 1)) / 10
+                for i, d in enumerate(datasets) for j, m in enumerate(methods)}
+    assert actual == pytest.approx(expected)
+    assert report['input_rows'] == len(rows)
+    assert report['selected_methods'] == methods
+    assert Path(outputs['svg']).is_file()
