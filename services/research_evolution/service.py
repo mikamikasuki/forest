@@ -1,6 +1,8 @@
 """Scientific revisions preserve runs and never restart project accounting."""
 from copy import deepcopy
 from sqlalchemy import select
+from sqlalchemy.orm.attributes import flag_modified
+from research.validation.comparability import same_declaration
 from services.api.db import Branch, Node, TaskRun, asdict, uid
 from services.api.common import error, emit
 from .models import GoalContractVersion, EvaluationProtocolVersion
@@ -59,8 +61,14 @@ def record_goal_transition(session, project, *, reason, evidence_run_ids=None, a
     contract=contract_value(project)
     criteria=contract.get('success_criteria',contract.get('success_conditions',[]))
     if not isinstance(criteria,list): criteria=[criteria]
-    if previous.objective==project.goal and previous.success_criteria==criteria and previous.contract==contract:
+    contract_unchanged = same_declaration(previous.contract, contract)
+    if (previous.objective == project.goal
+            and same_declaration(previous.success_criteria, criteria) and contract_unchanged):
         return previous
+    # SQLAlchemy's JSON change detection also treats boolean and numeric values
+    # as equal; persist the changed configuration alongside its new version.
+    if not contract_unchanged:
+        flag_modified(project, 'config')
     evidence=evidence_run_ids or [];branches=affected_branch_ids or []
     _refs(session,project,evidence,branches)
     evidence=list(dict.fromkeys(evidence));branches=list(dict.fromkeys(branches))

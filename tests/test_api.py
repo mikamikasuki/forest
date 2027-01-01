@@ -193,6 +193,81 @@ def case_project_request_id_does_not_replay_other_intervention_kinds(client, app
     assert conflict.json()['detail']['code'] == 'REQUEST_ID_CONFLICT'
 
 
+def case_goal_contract_json_flag_and_number_create_distinct_versions(client, app):
+    project = create(client)
+    endpoint = f"/api/projects/{project['id']}"
+    history_endpoint = endpoint + "/goal-contract"
+    versions_endpoint = history_endpoint + "/versions"
+    initial = ok(client.get(history_endpoint))["current"]
+    old_contract = {"selection": True, "nested": {"criteria": [False, "fixed"]}, "success_criteria": [False]}
+    old = ok(client.post(versions_endpoint, json={
+        "contract": old_contract,
+        "reason": "Use a categorical selection mode",
+        "expected_goal_revision": initial["revision"],
+    }))["current"]
+    assert old["revision"] == initial["revision"] + 1
+    assert type(old["contract"]["selection"]) is bool
+    assert type(old["contract"]["nested"]["criteria"][0]) is bool
+
+    new_contract = {"selection": 1, "nested": {"criteria": [0, "fixed"]}, "success_criteria": [0]}
+    new = ok(client.post(versions_endpoint, json={
+        "contract": new_contract,
+        "reason": "Use a numeric count",
+        "expected_goal_revision": old["revision"],
+    }))["current"]
+    assert new["revision"] == old["revision"] + 1
+    assert new["parent_version_id"] == old["id"]
+    assert type(new["contract"]["selection"]) is int
+    assert type(new["contract"]["nested"]["criteria"][0]) is int
+    assert type(new["success_criteria"][0]) is int
+
+    # Verify the project config was actually persisted, not just the returned
+    # in-memory contract or the separately stored version.
+    saved = ok(client.get(endpoint))["config"]["goal_contract"]
+    assert type(saved["selection"]) is int
+    assert type(saved["nested"]["criteria"][0]) is int
+
+    # Repeating an equivalent edit must not create another scientific version.
+    retry = ok(client.post(versions_endpoint, json={
+        "contract": {"nested": {"criteria": [0.0, "fixed"]}, "selection": 1.0, "success_criteria": [0.0]},
+        "reason": "Retry the same numeric condition",
+        "expected_goal_revision": new["revision"],
+    }))["current"]
+    assert retry["id"] == new["id"]
+    history = ok(client.get(history_endpoint))["versions"]
+    assert len(history) == initial["revision"] + 2
+    assert type(history[-2]["contract"]["selection"]) is bool
+    assert type(history[-1]["contract"]["selection"]) is int
+
+    node = add_node(client, project, config={"kind": "command", "command": ["python", "-c", "print(1)"]})
+    launch = ok(client.post(f"/api/nodes/{node['id']}/run", json={"request_id": "int-contract-run"}))
+    run = launch.get("runs", [launch])[0]
+    assert run["config"]["goal_contract_version_id"] == new["id"]
+    assert type(run["config"]["goal_contract"]["contract"]["selection"]) is int
+
+    # Graph-command edits write to the same ledger. Reverse the JSON type
+    # conversion without changing the objective, and check the saved graph.
+    revised = ok(command(client, project, "revise_goal", contract=old_contract, reason="Use flags again"))
+    assert type(revised["graph"]["goal_contract"]["selection"]) is bool
+    assert type(graph(client, project)["goal_contract"]["selection"]) is bool
+    restored = ok(client.get(history_endpoint))["current"]
+    assert restored["revision"] == new["revision"] + 1
+    assert type(restored["success_criteria"][0]) is bool
+    assert type(restored["contract"]["selection"]) is bool
+
+    prior_run = ok(client.get(f"/api/runs/{run['id']}"))
+    assert prior_run["config"]["goal_contract_version_id"] == new["id"]
+    assert type(prior_run["config"]["goal_contract"]["contract"]["selection"]) is int
+
+    # The older project PATCH route shares the same transition logic.
+    config = ok(client.get(endpoint))["config"]
+    ok(client.patch(endpoint, json={"config": {**config, "goal_contract": new_contract}}))
+    latest = ok(client.get(history_endpoint))["current"]
+    assert latest["revision"] == restored["revision"] + 1
+    assert type(latest["contract"]["selection"]) is int
+    assert type(ok(client.get(endpoint))["config"]["goal_contract"]["selection"]) is int
+
+
 def case_project_metadata_edit_without_request_id_has_no_receipt(client, app):
     project = create(client)
     updated = ok(client.patch(f"/api/projects/{project['id']}", json={'name': 'No receipt'}))
