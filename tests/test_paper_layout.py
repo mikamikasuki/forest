@@ -128,6 +128,37 @@ def test_venue_and_numeric_policy_are_explicit(tmp_path):
         apply_layout(tmp_path,{'columns':'double'})
 
 
+@pytest.mark.parametrize('second, labels', [
+    ('B', {'A': 'B', 'B': 'A'}),
+    ('B', {'A': 'B'}),
+    ('B', {'A': 'B', 'B': 'Other'}),
+    ('B', {'A': 'Shared', 'B': 'Shared'}),
+    ('prior_corrected', {'A': 'Prior corrected'}),
+])
+def test_raw_bar_labels_preserve_method_identities(tmp_path, second, labels):
+    rows = [{'dataset': 'D', 'method': 'A', 'score': .9},
+            {'dataset': 'D', 'method': second, 'score': .1}]
+    with pytest.raises(ValueError, match='identit'):
+        render_figure(tmp_path, rows, {'metric': 'score', 'labels': labels}, 'bar')
+    assert not (tmp_path / 'figure.svg').exists()
+
+
+@pytest.mark.parametrize('labels, expected', [
+    ({'A': 'A', 'B': 'B'}, ['A', 'B']),
+    ({'A': 'Alpha', 'B': 'Beta'}, ['Alpha', 'Beta']),
+    ({'A': 'Alpha', 'unused': 'Other'}, ['Alpha', 'B']),
+])
+def test_raw_bar_aliases_keep_original_measurements(tmp_path, labels, expected):
+    rows = [{'dataset': 'D', 'method': 'A', 'score': .9},
+            {'dataset': 'D', 'method': 'B', 'score': .1}]
+    outputs = render_figure(tmp_path, rows, {'metric': 'score', 'labels': labels}, 'bar')
+    svg = Path(outputs['svg']).read_text()
+    assert svg.index(f'>{expected[0]}</text>') < svg.index(f'>{expected[1]}</text>')
+    report = json.loads(Path(outputs['report']).read_text())
+    assert report['selected_methods'] == ['A', 'B']
+    assert report['displayed_measurements'] == rows
+
+
 def test_figure_unknown_methods_units_and_uncertainty_are_preserved(tmp_path):
     rows=[{'dataset':'integer sums','method':name,'score':sum(range(n))} for name,n in [('method-A',4),('method-B',5)]]
     result=render_figure(tmp_path/'plain',rows,{'metric':'score','unit':'integer total','paper_layout':{'columns':'double'}})

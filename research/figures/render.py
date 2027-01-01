@@ -94,9 +94,18 @@ def render_figure(output_dir, data, style=None, kind="bar"):
     legend_columns = style.get('legend_columns', min(3, max(1, int(width/2))))
     if isinstance(legend_columns, bool) or not isinstance(legend_columns, int) or not 1 <= legend_columns <= 8:
         raise ValueError('legend_columns must be an integer between 1 and 8')
-    if kind == 'bar' and 'height' not in style and 'method' in frame:
-        count = len(style.get('methods', list(frame.method.unique())))
-        height += max(0, math.ceil(count/legend_columns)-1) * font/72 * 1.35
+    if kind == 'bar' and 'method' in frame:
+        from research.figures.statistical import validate_display_labels
+        observed = {str(method) for method in frame.method.unique()}
+        bar_labels = style.get('labels', {})
+        if isinstance(bar_labels, dict):
+            # Built-in legend names can collide with user aliases too.
+            defaults = {key: label for key, label in LABELS.items() if key in observed}
+            bar_labels = defaults | bar_labels
+        validate_display_labels({'labels': bar_labels}, observed, ())
+        if 'height' not in style:
+            count = len(style.get('methods', list(frame.method.unique())))
+            height += max(0, math.ceil(count/legend_columns)-1) * font/72 * 1.35
     report = {'kind': kind, 'input_rows': len(frame), 'metric': metric, 'unit': style.get('unit'),
               'width_in': width, 'height_in': height, 'minimum_font_pt': font, 'vector_formats': ['pdf', 'svg'],
               'transformation': 'none', 'uncertainty': {'type': 'none'}, 'warnings': []}
@@ -169,7 +178,7 @@ def render_figure(output_dir, data, style=None, kind="bar"):
                 if not np.isfinite(yerr).all() or (np.asarray(yerr) < 0).any():
                     plt.close(fig); raise ValueError('Error bars must be finite nonnegative distances around the plotted value')
             ax.bar(x + (i - (len(methods) - 1) / 2) * bar_width, values[metric], bar_width, yerr=yerr,
-                   label=style.get('labels', {}).get(method, LABELS.get(method, method)), color=style.get("color", palette[i % len(palette)]),
+                   label=bar_labels.get(method, method), color=style.get("color", palette[i % len(palette)]),
                    hatch=HATCHES[i % len(HATCHES)], capsize=2, edgecolor='#333333', linewidth=.35)
         rotation = style.get('rotation', 35 if len(datasets) > 5 else 0)
         if isinstance(rotation, bool) or not isinstance(rotation, (int, float)) or not math.isfinite(rotation) or not -90 <= rotation <= 90:
