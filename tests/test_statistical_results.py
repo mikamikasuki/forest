@@ -259,6 +259,34 @@ def test_paired_comparison_refuses_disjoint_within_object_seed_support():
         build_statistical_results([run])
 
 
+@pytest.mark.parametrize('mixed', [('A',), ('B',), ('A', 'B')])
+def test_paired_comparison_refuses_unseeded_rows_next_to_seeded_rows(mixed):
+    rows = _object_rows('A', 7, 0) + _object_rows('B', 7, 0)
+    for method in mixed:
+        rows += _object_rows(method, None, 10)
+    with pytest.raises(ValueError, match='mix seeded and unseeded'):
+        build_statistical_results([explicit(
+            rows, uncertainty={'type': 'sd', 'unit': 'unit_id'},
+            comparisons=[{'baseline': 'A', 'candidate': 'B'}])])
+
+
+def test_paired_comparison_refuses_seeded_rows_against_unseeded_rows():
+    with pytest.raises(ValueError, match='seed support'):
+        build_statistical_results([explicit(
+            _object_rows('A', 7, 0) + _object_rows('B', None, 10),
+            uncertainty={'type': 'sd', 'unit': 'unit_id'},
+            comparisons=[{'baseline': 'A', 'candidate': 'B'}])])
+
+
+def test_paired_comparison_of_object_only_rows_needs_no_seed():
+    result = build_statistical_results([explicit(
+        _object_rows('A', None, 1) + _object_rows('B', None, 3),
+        uncertainty={'type': 'sd', 'unit': 'unit_id'},
+        comparisons=[{'baseline': 'A', 'candidate': 'B'}])])
+    assert result['comparisons'][0]['improvement'] == 2
+    assert result['comparisons'][0]['n_seeds'] == 0
+
+
 def test_paired_comparison_with_matched_seed_object_grid_is_zero():
     rows = []
     for seed, value in ((0, 0), (1, 10)):
