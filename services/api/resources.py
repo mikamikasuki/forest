@@ -489,7 +489,35 @@ def data_rows(ident:str,path:str|None=None,offset:int=0,limit:int=100,filter:str
                         _data_rows_too_large()
                 frame = table.read(use_pandas_metadata=True).to_pandas()
         else:
-            frame = infer_csv_column_types(pd.read_csv(source, dtype=str, keep_default_na=False, na_values=['']))
+            from pyarrow import ArrowInvalid, csv
+            # Validate the same bounded bytes we display, even if the file is being edited.
+            contents = source.read(_DATA_ROWS_MAX_BYTES + 1)
+            if len(contents) > _DATA_ROWS_MAX_BYTES:
+                _data_rows_too_large()
+            # Arrow needs a terminated header even for a header-only file. Treat
+            # EOF as a record terminator for validation; display the original bytes.
+            validation = io.BytesIO(contents if contents.endswith((b'\r', b'\n')) else contents + b'\n')
+            # Match pandas' blank-line handling, including leading spaces/tabs and a BOM.
+            # Skip only raw unquoted blank records; whitespace inside quotes still counts.
+            start = 3 if contents.startswith(b'\xef\xbb\xbf') else 0
+            prefix_end = re.compile(rb'[ \t\r\n]*').match(contents, start).end()
+            validation.seek(max(start, contents.rfind(b'\r', start, prefix_end) + 1,
+                                contents.rfind(b'\n', start, prefix_end) + 1))
+
+            def blank_line_or_error(row):
+                return 'skip' if not row.text.strip(' \t') else 'error'
+
+            try:
+                # Pandas infers an index for extra fields and renames duplicate columns.
+                columns = csv.read_csv(validation, read_options=csv.ReadOptions(block_size=_DATA_ROWS_MAX_BYTES + 1),
+                                       parse_options=csv.ParseOptions(newlines_in_values=True,
+                                                                      invalid_row_handler=blank_line_or_error)).column_names
+                if len(columns) != len(set(columns)):
+                    error('TABLE_PARSE_FAILED', 'CSV column names must be unique.', 422)
+                frame = pd.read_csv(io.BytesIO(contents), dtype=str, keep_default_na=False, na_values=[''])
+            except (ArrowInvalid, ValueError):
+                error('TABLE_PARSE_FAILED', 'Cannot read this CSV. Check its encoding, quotes and number of fields per row.', 422)
+            frame = infer_csv_column_types(frame)
     if filter:
         mask=frame.astype(str).apply(lambda col:col.str.contains(filter,case=False,regex=False)).any(axis=1); frame=frame[mask]
     if sort in frame.columns: frame=frame.sort_values(sort,ascending=not descending)

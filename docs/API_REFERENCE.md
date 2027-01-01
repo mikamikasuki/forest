@@ -531,7 +531,7 @@ Known domain failures: `404` NOT_FOUND.
 
 #### `GET /api/data/{ident}/rows`
 
-ident resolves a TaskRun first, then an Analysis record (not a DatasetAsset ID). path defaults to run.output_path/predictions.csv or analysis.data.path. CSV/Parquet is fully read within an 8 MiB file limit. Parquet is additionally limited to 8 MiB of uncompressed row group data and 1,000,000 values. Filter is literal substring across cells and sort is an existing column. Return columns/selected rows/filtered total/origin. offset is clamped at zero; limit is capped at 1000. For larger tables, use /projects/{ident}/file/preview, download the file, or create a smaller slice.
+ident resolves a TaskRun first, then an Analysis record (not a DatasetAsset ID). path defaults to run.output_path/predictions.csv or analysis.data.path. CSV/Parquet is fully read within an 8 MiB file limit. CSV column names must be unique and each record must match the header width. Parquet is additionally limited to 8 MiB of uncompressed row group data and 1,000,000 values. Filter is literal substring across cells and sort is an existing column. Return columns/selected rows/filtered total/origin. offset is clamped at zero; limit is capped at 1000. For larger tables, use /projects/{ident}/file/preview, download the file, or create a smaller slice.
 
 | Parameter | Location | Type | Required | Default / description |
 | --- | --- | --- | --- | --- |
@@ -545,7 +545,7 @@ ident resolves a TaskRun first, then an Analysis record (not a DatasetAsset ID).
 
 Success `200`: `application/json`: `DataRows`.
 
-Known domain failures: `400` NOT_FILE; `403` PATH_ESCAPE; `404` NOT_FOUND or MISSING_ARTIFACT; `413` TABLE_TOO_LARGE.
+Known domain failures: `400` NOT_FILE; `403` PATH_ESCAPE; `404` NOT_FOUND or MISSING_ARTIFACT; `413` TABLE_TOO_LARGE; `422` TABLE_PARSE_FAILED.
 
 #### `POST /api/experiments/compare`
 
