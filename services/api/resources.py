@@ -646,15 +646,16 @@ def layout_paper(ident:str,body:dict=Body(...)):
         return asdict(enqueue_layout(s,p,layout,template,body.get('request_id')))
 @router.post('/api/papers/{ident}/check')
 def check_paper(ident:str):
-    from research.paper.manuscript import cited_keys
+    from research.paper.manuscript import cited_keys, reference_issues
     with Session() as s:
         p=s.get(PaperDocument,ident) or s.scalar(select(PaperDocument).where(PaperDocument.project_id==ident))
         if not p: error('NOT_FOUND','Create a paper first',404)
         source=p.data.get('source',''); refs=p.data.get('bibtex',''); issues=[]
         keys=set(re.findall(r'@\w+\s*\{\s*([^,]+)',refs)); citations=set(cited_keys(source))
         for k in citations-keys: issues.append({'kind':'missing_citation','text':k,'severity':'error'})
-        labels=set(re.findall(r'\\label\{([^}]+)\}',source)); used=set(re.findall(r'\\(?:ref|eqref|autoref)\{([^}]+)\}',source))
-        for label in used-labels: issues.append({'kind':'undefined_reference','text':label,'severity':'error'})
+        folder=safe_path(project_dir(p.project_id),'paper')
+        for finding in reference_issues(source,folder):
+            issues.append({'kind':finding['code'],'text':finding['message'],'severity':'error'})
         from research.paper.writing import review_defensive_writing
         writing=review_defensive_writing(source)
         for finding in writing['edits']:
@@ -664,7 +665,7 @@ def check_paper(ident:str):
         if p.status=='needs_update' or p.data.get('stale_dependencies'): issues.append({'kind':'stale_material','severity':'warning','text':p.data.get('stale_reason','Compile latest source and review result bindings.')})
         for b in p.data.get('bindings',[]):
             if isinstance(b,dict) and b.get('path') and not safe_path(project_dir(p.project_id),b['path']).exists(): issues.append({'kind':'missing_material','severity':'error','text':b['path']})
-        return {'issues':issues,'writing_profile':writing['profile'],'coverage':'Citation keys, cross references, stale bindings and selected defensive phrases; semantic support remains inspectable in source passages.','status':'needs_review' if issues else 'ready_for_review'}
+        return {'issues':issues,'writing_profile':writing['profile'],'coverage':'Citation keys, literal cross references and figure files, stale bindings and selected defensive phrases; semantic support remains inspectable in source passages.','status':'needs_review' if issues else 'ready_for_review'}
 @router.post('/api/papers/{ident}/revise')
 def revise_paper(ident:str,body:dict=Body(...)):
     with Session.begin() as s:
