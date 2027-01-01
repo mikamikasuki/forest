@@ -86,6 +86,13 @@ def _canonical(value):
         raise ValueError('Statistical identities must be finite JSON values') from exc
 
 
+def _validate_observation_identity(value, axis):
+    # Absence is permitted for the optional repetition or object axis.
+    # Validate blank strings without normalizing legitimate textual identities.
+    if isinstance(value, str) and not value.strip():
+        raise ValueError(f'Observation {axis} identity must not be blank')
+
+
 def _key(row, fields=_IDENTITY):
     return tuple(_canonical(row.get(field)) for field in fields)
 
@@ -362,6 +369,8 @@ def _observations(protocols, definitions, conditions):
                 value = _number(row.get('value'), 'Observation value')
                 if row.get('seed') is None and row.get('unit_id') is None:
                     raise ValueError('Every observation requires seed or unit_id')
+                for axis in ('seed', 'unit_id'):
+                    _validate_observation_identity(row.get(axis), axis)
                 for axis in ('seed', 'unit_id', 'condition', 'x'):
                     _canonical(row.get(axis))
                 observation = {**_identity(row), 'condition': _row_condition(row, conditions[run_id]),
@@ -377,6 +386,7 @@ def _observations(protocols, definitions, conditions):
                     raise ValueError('per_seed rows must be objects')
                 if row.get('seed') is None:
                     raise ValueError('per_seed rows require a seed identity')
+                _validate_observation_identity(row['seed'], 'seed')
                 metric_names = set(definitions) | (set(row) & set(_KNOWN))
                 for metric in sorted(metric_names):
                     if row.get(metric) is None:
