@@ -106,6 +106,13 @@ def _label(value, name):
     return str(value)
 
 
+def _identity_value(value, name):
+    if value is not None and isinstance(value, str) and not value.strip():
+        raise ValueError(f'{name} must not be blank')
+    _canonical(value)
+    return value
+
+
 def _pointer(*parts):
     return '/' + '/'.join(str(part).replace('~', '~0').replace('/', '~1') for part in parts)
 
@@ -362,7 +369,9 @@ def _observations(protocols, definitions, conditions):
                 value = _number(row.get('value'), 'Observation value')
                 if row.get('seed') is None and row.get('unit_id') is None:
                     raise ValueError('Every observation requires seed or unit_id')
-                for axis in ('seed', 'unit_id', 'condition', 'x'):
+                for axis in ('seed', 'unit_id'):
+                    _identity_value(row.get(axis), f'Observation {axis}')
+                for axis in ('condition', 'x'):
                     _canonical(row.get(axis))
                 observation = {**_identity(row), 'condition': _row_condition(row, conditions[run_id]),
                                'dataset': _label(row.get('dataset'), 'dataset'),
@@ -377,6 +386,7 @@ def _observations(protocols, definitions, conditions):
                     raise ValueError('per_seed rows must be objects')
                 if row.get('seed') is None:
                     raise ValueError('per_seed rows require a seed identity')
+                _identity_value(row.get('seed'), 'per_seed seed')
                 metric_names = set(definitions) | (set(row) & set(_KNOWN))
                 for metric in sorted(metric_names):
                     if row.get(metric) is None:
