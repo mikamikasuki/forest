@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from research.figures.render import render_figure
-from research.figures.statistical import uncertainty_bounds
+from research.figures.statistical import uncertainty_bounds, validate_statistical_data
 from research.paper.evidence import collect_evidence, manuscript_prompt, validate_draft
 from research.paper.manuscript import check_paper, compile_paper, generate_paper
 from research.paper.statistical_workflow import prepare_statistical_presentation
@@ -237,3 +237,49 @@ def test_many_facets_are_paginated_without_losing_measurements(tmp_path):
         reports = [figure['render_metadata'] for figure in figures if figure['render_metadata']['metric'] == metric]
         assert sum(report['displayed_points'] for report in reports) == 10 * 3 * 3
         assert all(report['panels'] <= 4 and report['height_in'] <= 8 and report['minimum_font_pt'] >= 8 for report in reports)
+
+
+@pytest.mark.parametrize('endpoint', ['ci_low', 'ci_high'])
+@pytest.mark.parametrize('omit', [False, True], ids=['null', 'absent'])
+@pytest.mark.parametrize(('collection', 'kind', 'entrypoint'), [
+    ('records', 'line', 'validate'), ('records', 'line', 'render'),
+    ('comparisons', 'forest', 'validate'),
+])
+def test_plot_rejects_partial_interval(tmp_path, endpoint, omit, collection, kind, entrypoint):
+    data = plot_data(measured_evidence(tmp_path, (16, 64), paired=kind == 'forest'))
+    validate_statistical_data(data)
+    record = data['statistical_results'][collection][0]
+    assert record['ci_low'] is not None and record['ci_high'] is not None
+    if omit:
+        del record[endpoint]
+    else:
+        record[endpoint] = None
+    with pytest.raises(ValueError, match='both interval endpoints'):
+        if entrypoint == 'validate':
+            validate_statistical_data(data)
+        else:
+            render_figure(tmp_path / 'partial', data, {'metric': 'absolute_error'}, kind)
+
+
+@pytest.mark.parametrize('uncertainty', ['none', 'sd', 'se'])
+def test_plot_retains_ordinary_noninterval_estimates(tmp_path, uncertainty):
+    measured_evidence(tmp_path, (16, 64))
+    # Rebuild from actual measurements using the declared non-interval uncertainty.
+    runs = []
+    for folder in sorted(tmp_path.glob('run-*')):
+        artifact = json.loads((folder / 'metrics.json').read_text())
+        artifact['statistics']['uncertainty']['type'] = uncertainty
+        (folder / 'metrics.json').write_text(json.dumps(artifact))
+        runs.append({'id': folder.name, 'status': 'completed', 'directory': str(folder)})
+    data = plot_data(collect_evidence(runs))
+    for record in validate_statistical_data(data)['records']:
+        assert record['ci_low'] is None and record['ci_high'] is None
+        if uncertainty == 'none':
+            assert uncertainty_bounds(record) is None
+        else:
+            assert uncertainty_bounds(record) == (record['estimate'] - record[uncertainty],
+                                                  record['estimate'] + record[uncertainty])
+    paths = render_figure(tmp_path / 'valid', data, {'metric': 'absolute_error'}, 'line')
+    report = json.loads(Path(paths['report']).read_text())
+    assert report['displayed_points'] == 12
+    assert Path(paths['svg']).is_file()

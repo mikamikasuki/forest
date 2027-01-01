@@ -58,6 +58,8 @@ def validate_statistical_data(data):
                 for name, expected in identity.items():
                     if expected != record.get(name):
                         raise ValueError('Statistical plot identity differs from its source binding: ' + name)
+        if (record.get('ci_low') is None) != (record.get('ci_high') is None):
+            raise ValueError('Statistical records require both interval endpoints or neither')
         if record.get('ci_low') is not None and record.get('ci_high') is not None and record['ci_low'] > record['ci_high']:
             raise ValueError('Statistical interval endpoints are reversed')
         for name in ('sd', 'se'):
