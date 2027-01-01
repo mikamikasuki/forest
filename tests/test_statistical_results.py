@@ -785,6 +785,57 @@ def comparison_context(version, **overrides):
         'budget': {'evaluations': 10}, **overrides}}
 
 
+@pytest.mark.parametrize('source', ['protocol', 'experimental_condition', 'condition'])
+def test_explicit_conditions_keep_comparison_scope(source):
+    runs = []
+    for seed, version, value in [(0, 'v1', 1), (1, 'v2', 99)]:
+        run = explicit([{**observations([value])[0], 'seed': seed}], run_id=version)
+        run['method_context'] = comparison_context(version, split='test')
+        if source == 'protocol':
+            run['metrics']['statistics']['condition'] = 'nominal'
+        else:
+            run['method_context'][source] = 'nominal'
+        runs.append(run)
+    saved = deepcopy(runs)
+    for order in (runs, runs[::-1]):
+        result = build_statistical_results(order)
+        assert len(result['records']) == len(result['groups']) == 2
+        for row in result['records']:
+            version = row['condition']['comparison_scope']['dataset_version']
+            assert row['condition']['row_condition'] == 'nominal'
+            assert row['estimate'] == {'v1': 1, 'v2': 99}[version]
+            assert row['n_units'] == 1
+            assert row['source_locations'] == [{'run_id': version, 'pointer': '/statistics/observations/0/value'}]
+    assert runs == saved
+
+
+def test_scoped_condition_precedence_and_design():
+    run = explicit(observations([1, 2]), condition='default', design={'conditions': ['default']})
+    run['method_context'] = {**comparison_context('v1'), 'experimental_condition': 'experiment', 'condition': 'context'}
+    result = build_statistical_results([run])
+    condition = result['records'][0]['condition']
+    assert condition['row_condition'] == 'default'
+    assert result['coverage']['complete']
+    assert result['coverage']['expected'][0]['condition'] == condition
+    run['metrics']['statistics']['condition'] = condition
+    assert build_statistical_results([run])['records'][0]['condition'] == condition
+    for row in run['metrics']['statistics']['observations']:
+        row['condition'] = 'override'
+    result = build_statistical_results([run])
+    assert result['records'][0]['condition'] == {**condition, 'row_condition': 'override'}
+    assert result['coverage']['missing'][0]['condition'] == condition
+
+
+@pytest.mark.parametrize('source', ['protocol', 'experimental_condition', 'condition'])
+def test_explicit_condition_cannot_relabel_comparison_scope(source):
+    run = explicit(observations([1]))
+    run['method_context'] = comparison_context('v1')
+    target = run['metrics']['statistics'] if source == 'protocol' else run['method_context']
+    target['condition' if source == 'protocol' else source] = {'comparison_scope': {'dataset_version': 'v2'}}
+    with pytest.raises(ValueError, match='comparison scope'):
+        build_statistical_results([run])
+
+
 def test_incompatible_declared_dataset_versions_are_not_pooled():
     first = explicit(observations([0, 2]), run_id='a')
     first['method_context'] = comparison_context('v1')
