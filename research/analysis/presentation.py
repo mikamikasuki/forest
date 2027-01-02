@@ -604,14 +604,24 @@ def _inherit_coverage(coverage, protocols, observations, records):
                 coverage['unexpected'].append(deepcopy(row))
         if source.get('design_declared') is True:
             coverage['design_declared'] = True
-        coverage['expected_count'] = max(coverage['expected_count'], source.get('expected_count', 0))
+        expected = source.get('expected_count', 0)
+        if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
+            raise ValueError('Computed coverage expected_count must be a nonnegative integer')
+        coverage['expected_count'] = max(coverage['expected_count'], expected)
         if source.get('complete') is False and not source.get('missing') and not source.get('unexpected'):
             coverage['unverified_upstream'] = True
     if inherited:
         coverage['inherited'] = inherited
         if not observations:
             coverage['unit_grid_verified'] = all(item['unit_grid_verified'] for item in inherited)
-        coverage['complete'] = not coverage['missing'] and not coverage['unexpected'] and not coverage.get('unverified_upstream', False)
+        if coverage['observed_count'] < coverage['expected_count'] and not coverage['missing'] and not coverage['unexpected']:
+            coverage['unverified_upstream'] = True
+        coverage['complete'] = (
+            not coverage['missing']
+            and not coverage['unexpected']
+            and not coverage.get('unverified_upstream', False)
+            and coverage['observed_count'] >= coverage['expected_count']
+        )
     return coverage
 
 
