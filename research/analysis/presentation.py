@@ -494,6 +494,10 @@ def _reported_results(protocols, definitions):
                 if (collection == 'comparisons' and (row['n_pairs'] == 1 or row['n_units'] == 1)
                         and any(row.get(field) is not None for field in ('test', 'p_value', 'adjusted_p'))):
                     raise ValueError('A paired hypothesis test requires at least two independent pairs')
+                if (collection == 'comparisons'
+                        and any(row.get(field) is not None for field in ('test', 'p_value', 'adjusted_p'))
+                        and uncertainty.get('independent') is not True):
+                    raise ValueError('A paired hypothesis test requires explicitly independent statistical units')
                 row['sampling_unit'] = row.get('sampling_unit', uncertainty['unit'])
                 _validate_reported_sampling(row)
                 # Preserve historical provenance without treating it as a current

@@ -632,6 +632,24 @@ def test_computed_paired_contrasts_preserve_actual_ci_and_holm_adjustment():
     assert merged['comparisons'][0]['n_pairs'] == 3
 
 
+def test_computed_paired_hypothesis_test_requires_independent_units():
+    rows = observations([10, 12, 14], method='B') + observations([1, 2, 3], method='A')
+    raw = explicit(rows, uncertainty={'type': 't_ci', 'independent': True},
+                   comparisons=[{'candidate': 'B', 'baseline': 'A', 'test': 'paired_t'}])
+    analysis = publication_analysis([raw])
+    comparison = analysis['metrics']['statistical_results']['comparisons'][0]
+    assert comparison['p_value'] == pytest.approx(.00331675872235686)
+    comparison['uncertainty']['independent'] = False
+    with pytest.raises(ValueError, match='explicitly independent statistical units'):
+        build_statistical_results([analysis])
+
+    # Descriptive point estimates remain importable after inference is removed.
+    comparison.update(test=None, p_value=None, adjusted_p=None)
+    result = build_statistical_results([analysis])['comparisons'][0]
+    assert result['n_pairs'] == 3
+    assert result['p_value'] is result['adjusted_p'] is None
+
+
 @pytest.mark.parametrize('test', ['paired_t', 'permutation'])
 def test_computed_single_pair_cannot_report_hypothesis_test(test):
     rows = observations([2], method='candidate') + observations([1], method='baseline')
