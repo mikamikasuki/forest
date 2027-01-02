@@ -4550,6 +4550,33 @@ def case_resource_revisions_survive_project_roundtrips(client, app):
     legacy = ok(client.post("/api/projects/import", files={"file": ("legacy.zip", output.getvalue(), "application/zip")}))
     check(legacy, 0)
 
+
+def case_library_doi_case_identity(client, app):
+    project = create(client)
+    def imported(pid, doi):
+        return ok(client.post("/api/library/import", json={"project_id": pid,
+            "paper": {"title": "Synthetic DOI source", "doi": doi,
+                      "passages": [{"text": "Saved measurement", "page": 1}]}}))
+    for first, second in [("10.1234/Mixed.ABC", "10.1234/mixed.abc"),
+                          ("10.1234/second.def", "10.1234/SECOND.DEF")]:
+        original = imported(project["id"], first)
+        repeated = imported(project["id"], second)
+        assert repeated["id"] == original["id"]
+        assert repeated["data"]["doi"] == first
+        assert repeated["data"]["citation_key"] == original["data"]["citation_key"]
+        assert ok(client.get(f"/api/library/{original['id']}/passages"))
+        separate = imported(create(client)["id"], second)
+        assert separate["id"] != original["id"]
+    assert len(ok(client.get("/api/library", params={"project_id": project["id"]}))) == 2
+    # DOI equivalence folds Basic Latin A-Z only, not Unicode case pairs.
+    for left, right in [("10.1234/Ä", "10.1234/ä"),
+                        ("10.1234/ß", "10.1234/ss")]:
+        first = imported(project["id"], left)
+        second = imported(project["id"], right)
+        assert first["id"] != second["id"]
+        assert first["data"]["doi"] == left
+        assert second["data"]["doi"] == right
+
 CASES = [name.removeprefix("case_") for name in list(globals()) if name.startswith("case_")]
 
 
