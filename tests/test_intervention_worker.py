@@ -37,6 +37,70 @@ def intervention_harness(tmp_path, request):
                            capture_output=True, text=True, timeout=20)
 
 
+def test_queued_run_rebinds_evaluation_feedback_at_dispatch(intervention_harness):
+    h = intervention_harness
+    h.start_api()
+    project = h.request('POST', '/api/projects', json={
+        'name': 'Late feedback before dispatch', 'mode': 'manual',
+        'goal': 'Classify queued confirmation using feedback known at dispatch',
+        'budget': {'max_runs': 20, 'seconds': 180, 'allow_paid': False}})
+    protocols = f"/api/projects/{project['id']}/evaluation-protocols"
+    definition = {'dataset': 'D', 'dataset_version': '1', 'split': 'test'}
+    fixed = h.request('POST', protocols, json={
+        'definition': definition, 'classification': 'independent_confirmation'})
+    assert fixed['classification'] == 'independent_confirmation'
+
+    first_node = add_node(h, project, type='experiment', title='First observed run', config={
+        'kind': 'experiment', 'command': arithmetic_command(5),
+        'evaluation_protocol_version_id': fixed['id']})
+    h.start_worker()
+    first = h.terminal(h.launch(first_node))
+    assert first['status'] == 'completed', first
+    assert first['config']['evaluation_context']['classification'] == 'independent_confirmation'
+    h.stop(h.worker)
+
+    second_node = add_node(h, project, type='experiment', title='Queued confirmation', config={
+        'kind': 'experiment', 'command': arithmetic_command(5),
+        'evaluation_protocol_version_id': fixed['id']})
+    second = h.launch(second_node)
+    assert second['status'] == 'queued'
+    queued_context = second['config']['evaluation_context']
+    assert queued_context['protocol_version_id'] == fixed['id']
+    assert queued_context['classification'] == 'independent_confirmation'
+    assert queued_context['feedback_run_ids'] == []
+
+    revised = h.request('POST', protocols, json={
+        'protocol_id': fixed['protocol_id'],
+        'expected_protocol_revision': fixed['revision'],
+        'definition': definition, 'classification': 'independent_confirmation',
+        'feedback_run_ids': [first['id']]})
+    assert revised['classification'] == 'adaptive'
+    assert revised['feedback_run_ids'] == [first['id']]
+
+    h.start_worker()
+    completed = h.terminal(second, timeout=30)
+    assert completed['status'] == 'completed', completed
+    context = completed['config']['evaluation_context']
+    # The original requested protocol stays bound, but known feedback applies.
+    assert context['protocol_version_id'] == fixed['id']
+    assert context['protocol_id'] == fixed['protocol_id']
+    assert context['protocol_revision'] == fixed['revision']
+    assert context['classification'] == 'adaptive'
+    assert context['feedback_run_ids'] == [first['id']]
+    declaration = completed['config']['comparison_signature']['evaluation_protocol']
+    assert declaration['id'] == fixed['protocol_id']
+    assert declaration['revision'] == fixed['revision']
+    transition = context['dispatch_history'][-1]
+    assert transition['from_classification'] == 'independent_confirmation'
+    assert transition['to_classification'] == 'adaptive'
+    assert transition['from_feedback_run_ids'] == []
+    assert transition['to_feedback_run_ids'] == [first['id']]
+    historical = h.request('GET', f"/api/runs/{first['id']}")
+    assert historical['config']['evaluation_context']['classification'] == 'independent_confirmation'
+    assert historical['config']['evaluation_context']['feedback_run_ids'] == []
+    assert 'dispatch_history' not in historical['config']['evaluation_context']
+
+
 def test_pause_does_not_suspend_executor_with_database_transaction(intervention_harness):
     """A real descendant holds an actual transaction while its owner pauses."""
     import sys

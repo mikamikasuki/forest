@@ -742,6 +742,11 @@ class WorkerLoop:
                     continue
                 output=safe_path(project_dir(r.project_id),r.output_path); output.mkdir(parents=True,exist_ok=True)
                 old_attempt=r.config.get('execution_attempt',{})
+                if not old_attempt:
+                    # Bind late feedback at the real first execution boundary;
+                    # the enqueue snapshot stays provisional until dispatch.
+                    from services.research_evolution.service import bind_evaluation_context
+                    r.config=bind_evaluation_context(s,p,r.config,dispatch=True)
                 attempt={'id':uid(),'number':int(old_attempt.get('number',0))+1,'mode':r.config.get('_next_attempt',{}).get('mode','initial' if not old_attempt else 'continue'), 'started_at':now()}
                 attempt.update(r.config.get('_next_attempt',{}))
                 if (output/'result.json').exists():

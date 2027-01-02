@@ -214,6 +214,48 @@ def test_completed_equivalent_work_requires_new_configuration_or_real_new_eviden
     assert clone['id'] in build_recovery_context(project,graph,runs,node_id='failed')['alternative_ready_node_ids']
 
 
+def test_dispatch_rebinding_records_late_feedback_transition(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    environment = {**os.environ, 'FOREST_DATABASE_URL': 'sqlite:///' + str(tmp_path / 'rebind.db'),
+        'FOREST_DATA_DIR': str(tmp_path / 'data'), 'FOREST_MODEL': '', 'PYTHONPATH': str(root)}
+    script = """
+from services.api.db import Session, Project, TaskRun, migrate
+from services.research_evolution.models import EvaluationProtocolVersion
+from services.research_evolution.service import bind_evaluation_context, revise_protocol
+migrate()
+with Session.begin() as s:
+    p = Project(id='p', name='x', goal='g', budget={'allow_paid': False}, config={})
+    s.add(p); s.flush()
+    s.add(TaskRun(id='r1', project_id='p', request_id='first', kind='experiment', status='completed'))
+    row = EvaluationProtocolVersion(project_id='p', protocol_id='proto', revision=1, name='n',
+        reason='r', definition={'dataset': 'D', 'dataset_version': '1', 'split': 'test'},
+        feedback_run_ids=[], classification='independent_confirmation')
+    s.add(row); s.flush()
+    definition = {'dataset': 'D', 'dataset_version': '1', 'split': 'test'}
+    queued = bind_evaluation_context(s, p, {'evaluation_protocol_version_id': row.id,
+        'comparison_signature': definition})
+    assert queued['evaluation_context']['classification'] == 'independent_confirmation'
+    revised = revise_protocol(s, p, {'protocol_id': 'proto', 'expected_protocol_revision': 1,
+        'definition': definition, 'classification': 'independent_confirmation',
+        'feedback_run_ids': ['r1']})
+    assert revised.classification == 'adaptive'
+    rebound = bind_evaluation_context(s, p, queued, dispatch=True)
+    context = rebound['evaluation_context']
+    assert context['protocol_version_id'] == row.id
+    assert context['classification'] == 'adaptive'
+    assert context['feedback_run_ids'] == ['r1']
+    assert rebound['comparison_signature']['evaluation_protocol']['id'] == 'proto'
+    transition = context['dispatch_history'][-1]
+    assert transition['from_classification'] == 'independent_confirmation'
+    assert transition['to_classification'] == 'adaptive'
+    assert transition['from_feedback_run_ids'] == []
+    assert transition['to_feedback_run_ids'] == ['r1']
+"""
+    result = subprocess.run([sys.executable, '-c', script], cwd=root, env=environment,
+        capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_goal_version_migration_is_idempotent_for_legacy_project(tmp_path):
     root=Path(__file__).resolve().parents[1]
     environment={**os.environ,'FOREST_DATABASE_URL':'sqlite:///'+str(tmp_path/'legacy.db'),
