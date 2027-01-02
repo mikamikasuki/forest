@@ -223,3 +223,15 @@ def test_reproduction_compares_exact_sample_ids(tmp_path, repeated, status):
     result = verify_reproduction(tmp_path / "first", tmp_path / "second")
     assert result["status"] == status
     assert result["exact_predictions"] is (status == "VERIFIED")
+
+
+@pytest.mark.parametrize("probability", [-0.1, 1.5, float("nan")])
+def test_reproduction_rejects_invalid_probabilities(tmp_path, probability):
+    frame = _predictions()
+    frame.loc[0, "probability"] = probability
+    for name in ("first", "second"):
+        directory = tmp_path / name
+        directory.mkdir()
+        frame.to_csv(directory / "predictions.csv", index=False)
+    with pytest.raises(ValueError, match=r"finite probabilities in \[0, 1\]"):
+        verify_reproduction(tmp_path / "first", tmp_path / "second")
