@@ -171,7 +171,15 @@ def remap_identifiers(value,mapping,*,project_id=None,new_project_id=None):
     original wording, so a copy cannot silently rewrite a provenance note (#126).
     """
     if isinstance(value,dict):
-        return {key:remap_identifiers(item,mapping,project_id=project_id,new_project_id=new_project_id) for key,item in value.items()}
+        result={}
+        for key,item in value.items():
+            if key=='goal_scope' and isinstance(item,dict):
+                # Service-owned goal-scope snapshots are keyed by goal node ID.
+                result[key]={mapping.get(scope_key,scope_key):remap_identifiers(scope_item,mapping,project_id=project_id,new_project_id=new_project_id)
+                    for scope_key,scope_item in item.items()}
+            else:
+                result[key]=remap_identifiers(item,mapping,project_id=project_id,new_project_id=new_project_id)
+        return result
     if isinstance(value,list):
         return [remap_identifiers(item,mapping,project_id=project_id,new_project_id=new_project_id) for item in value]
     if not isinstance(value,str):
