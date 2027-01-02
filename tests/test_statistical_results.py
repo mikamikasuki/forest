@@ -964,3 +964,16 @@ def test_legacy_brier_direction_guard_keeps_other_conditions_and_x_separate():
     assert result['comparisons'][0]['improvement'] == .8
     assert result['comparisons'][0]['condition'] == 'C'
     assert result['comparisons'][0]['x'] == 10
+
+
+@pytest.mark.parametrize('test', ['paired_t', 'permutation'])
+def test_computed_paired_test_requires_explicit_pair_counts(test):
+    rows = observations([2], method='candidate') + observations([1], method='baseline')
+    raw = explicit(rows, uncertainty={'type': 'sd', 'independent': True},
+                   comparisons=[{'candidate': 'candidate', 'baseline': 'baseline'}])
+    analysis = publication_analysis([raw])
+    comparison = analysis['metrics']['statistical_results']['comparisons'][0]
+    comparison.update(test=test, p_value=.001, adjusted_p=.001, family='main',
+                      n_pairs=None, n_units=None, n_seeds=None)
+    with pytest.raises(ValueError, match='at least two independent pairs'):
+        build_statistical_results([analysis])
