@@ -747,6 +747,40 @@ def case_edited_run_configuration_cannot_relabel_scientific_evidence(client):
         assert record['estimate'] == 1
 
 
+def case_configuration_patch_type_change_is_persisted_and_marks_scope_stale(client):
+    from services.api.db import Session, TaskRun, uid
+
+    pid = project(client)
+    with Session.begin() as session:
+        parameter_run = TaskRun(
+            project_id=pid, request_id=uid(), kind='command', status='completed',
+            config={'parameters': {'flag': True}, 'timeout': 60}, resource={})
+        signature_run = TaskRun(
+            project_id=pid, request_id=uid(), kind='command', status='completed',
+            config={'comparison_signature': {'dataset': 'D', 'strict': True}}, resource={})
+        session.add_all([parameter_run, signature_run])
+        session.flush()
+        parameter_id, signature_id = parameter_run.id, signature_run.id
+
+    response = ok(client.patch('/api/runs/' + parameter_id + '/configuration',
+                               json={'parameters': {'flag': 1}}))
+    assert response['config']['parameters'] == {'flag': 1}
+    assert type(response['config']['parameters']['flag']) is int
+    saved = ok(client.get('/api/runs/' + parameter_id))
+    assert saved['config']['parameters'] == {'flag': 1}
+    assert type(saved['config']['parameters']['flag']) is int
+    assert saved['resource'].get('configuration_changed_after_execution') is True
+
+    response = ok(client.patch('/api/runs/' + signature_id + '/configuration',
+                               json={'comparison_signature': {'dataset': 'D', 'strict': 1}}))
+    assert response['config']['comparison_signature'] == {'dataset': 'D', 'strict': 1}
+    assert type(response['config']['comparison_signature']['strict']) is int
+    saved = ok(client.get('/api/runs/' + signature_id))
+    assert saved['config']['comparison_signature'] == {'dataset': 'D', 'strict': 1}
+    assert type(saved['config']['comparison_signature']['strict']) is int
+    assert saved['resource'].get('configuration_changed_after_execution') is True
+
+
 def case_saved_response_rerenders_with_actual_evidence_without_model(client):
     """An authored replay fixture exercises reuse; no model response is faked."""
     from sqlalchemy import select, func

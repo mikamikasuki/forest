@@ -4,6 +4,7 @@ import filecmp
 from pathlib import Path
 from fastapi import APIRouter, Body
 from sqlalchemy import func, literal, or_, select, union_all
+from sqlalchemy.orm.attributes import flag_modified
 from .db import *
 from .common import get,project_dir,safe_path,emit,error
 router=APIRouter()
@@ -207,6 +208,13 @@ def agent_session(ident:str,summary:bool=False):
                   'usage':usage,'usage_error':usage_error,'transcript_count':len(data.get('transcript',[]))}
         return {'run_id':ident,'status':run.status,'session':data}
 
+def _json_value_changed(before,after):
+    if isinstance(before,dict) and isinstance(after,dict):
+        return before.keys()!=after.keys() or any(_json_value_changed(before[key],after[key]) for key in before)
+    if isinstance(before,list) and isinstance(after,list):
+        return len(before)!=len(after) or any(_json_value_changed(a,b) for a,b in zip(before,after))
+    return type(before) is not type(after) or before!=after
+
 @router.patch('/api/runs/{ident}/configuration')
 def configure_run(ident:str,body:dict=Body(...)):
     from research.agents.tool_policy import validate_permissions
@@ -246,7 +254,8 @@ def configure_run(ident:str,body:dict=Body(...)):
             value=body['timeout']
             if type(value) not in (int,float) or not math.isfinite(value) or value<=0:
                 error('INVALID_TIMEOUT','Task timeout must be a finite positive number or null',422)
-        changed={key for key,value in body.items() if value!=run.config.get(key)}
+        changed={key for key,value in body.items()
+                 if key not in run.config or _json_value_changed(run.config[key], value)}
         operational={'budget','agent_budget','timeout','priority','allow_paid','context_char_budget'}
         if changed and (run.started_at or run.config.get('execution_attempt') or run.status=='completed'):
             scientific = bool(changed - operational)
@@ -271,6 +280,10 @@ def configure_run(ident:str,body:dict=Body(...)):
             resource.pop('verification_receipt',None)
             run.resource=resource
         run.config={**run.config,**body}
+        if changed:
+            # SQLAlchemy JSON history uses Python equality, where True == 1
+            # and 1 == 1.0. A type-only JSON change must still be persisted.
+            flag_modified(run,'config')
         emit(s,run.project_id,'run_changed',{'run_id':ident,'status':run.status,'configuration_updated':True})
         return {'run_id':ident,'config':{k:v for k,v in run.config.items() if k not in ('provider_snapshot','env')}}
 
