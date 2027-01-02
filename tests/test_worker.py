@@ -2181,3 +2181,48 @@ def test_split_preserves_explicit_first_input_actual_worker(actual_worker):
     for node in (first, last):
         assert nodes[node["id"]]["inputs"] == [replacement]
         assert (run(node) / "checked.txt").read_text() == "99"
+
+
+def test_lineage_marks_configuration_changed_run_not_current(monkeypatch, tmp_path):
+    import types
+    if 'fcntl' not in sys.modules:
+        fcntl = types.ModuleType('fcntl')
+        fcntl.flock = lambda *args: None
+        fcntl.LOCK_EX = 1
+        sys.modules['fcntl'] = fcntl
+    from services.api import research_runtime as runtime
+    run = SimpleNamespace(id='run-1', project_id='project-1', node_id='node-1',
+        config={'dataset_version': 'v1'}, output_path='output', status='completed',
+        node_revision=1, metrics={'score': 1}, resource={}, dependencies=[], branch_id=None)
+    node = SimpleNamespace(id='node-1', revision=1,
+        extra={'last_run_id': 'run-1', 'latest_run_id': 'run-1',
+               'results_current': True, 'result_revision': 1})
+
+    class Session:
+        def __init__(self, *args, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def get(self, model, ident):
+            if model is runtime.TaskRun and ident == run.id: return run
+            if model is runtime.Node and ident == node.id: return node
+            return None
+
+    monkeypatch.setattr(runtime, 'Session', Session)
+    monkeypatch.setattr(runtime, 'get', lambda session, model, ident: run if model is runtime.TaskRun else None)
+    monkeypatch.setattr(runtime, 'project_dir', lambda project_id: tmp_path)
+    monkeypatch.setattr(runtime, 'safe_path', lambda root, value: Path(root) / value)
+
+    def row():
+        return runtime.run_lineage(run.id)['runs'][0]
+
+    assert row()['current'] is True
+    # An operational edit keeps the executed scientific result current.
+    run.resource = {}
+    assert row()['current'] is True
+    # A scientific scope edit requires a rerun before the result is current again.
+    run.resource = {'configuration_changed_after_execution': True}
+    stale = row()
+    assert stale['current'] is False
+    assert stale['rerun_required'] is True
+    assert 'configuration_changed_after_execution' in stale['freshness_reason']
+    assert stale['resource']['configuration_changed_after_execution'] is True

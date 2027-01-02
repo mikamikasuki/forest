@@ -166,10 +166,22 @@ def run_lineage(ident:str):
             # last_run_id identifies the result which the worker actually promoted.
             extra = n.extra or {} if n else {}
             result_id = extra.get('last_run_id') or extra.get('latest_run_id')
+            configuration_changed = bool((r.resource or {}).get('configuration_changed_after_execution'))
             is_current = bool(n and r.status == 'completed' and n.revision == r.node_revision
                               and result_id == r.id and extra.get('results_current', True)
-                              and extra.get('result_revision', r.node_revision) == r.node_revision)
-            rows.append({'source_freshness':freshness,'id':r.id,'node_id':r.node_id,'node_title':cfg.get('node_title'),'status':r.status,'node_revision':r.node_revision,'current_node_revision':n.revision if n else None,'current':is_current,'dependencies':r.dependencies,'config':cfg,'metrics':r.metrics,'resource':r.resource,'files':files})
+                              and extra.get('result_revision', r.node_revision) == r.node_revision
+                              and not configuration_changed)
+            if is_current:
+                freshness_reason = 'current'
+            elif configuration_changed:
+                freshness_reason = 'configuration_changed_after_execution: rerun required before using this result as current'
+            elif not n:
+                freshness_reason = 'node_missing'
+            elif r.status != 'completed':
+                freshness_reason = 'run_not_completed'
+            else:
+                freshness_reason = 'superseded_or_node_revision_changed'
+            rows.append({'source_freshness':freshness,'id':r.id,'node_id':r.node_id,'node_title':cfg.get('node_title'),'status':r.status,'node_revision':r.node_revision,'current_node_revision':n.revision if n else None,'current':is_current,'freshness_reason':freshness_reason,'current_reason':freshness_reason,'rerun_required':configuration_changed,'dependencies':r.dependencies,'config':cfg,'metrics':r.metrics,'resource':r.resource,'files':files})
             pending.extend(r.dependencies)
         return {'run_id':ident,'project_id':original.project_id,'runs':rows}
 
