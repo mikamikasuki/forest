@@ -673,13 +673,20 @@ def _record_rows(observations, definitions):
 def _summary_records(summaries, records, definitions, observations):
     indexed = {_key(record): record for record in records}
     standalone = {}
+    # Some inputs contain only standalone aggregates. Build the index
+    # only when a summary actually overlaps recomputed observations.
+    by_identity = None
     for row in summaries:
         identity = _key(row)
         if identity in indexed and indexed[identity]['origin'] == 'recomputed_observations':
             record = indexed[identity]
             # A same-run summary is redundant, never an additional repetition.
-            observation_runs = {loc['run_id'] for item in observations if _key(item) == identity
-                                for loc in item['source_locations']}
+            if by_identity is None:
+                by_identity = defaultdict(list)
+                for observation in observations:
+                    by_identity[_key(observation)].append(observation)
+            matching = by_identity[identity]
+            observation_runs = {loc['run_id'] for item in matching for loc in item['source_locations']}
             summary_runs = {loc['run_id'] for loc in row['source_locations']}
             if not summary_runs <= observation_runs:
                 if row['policy'] != 'merge_identical' or not math.isclose(row['value'], record['estimate'], rel_tol=1e-10, abs_tol=1e-12) or (row['n'] is not None and row['n'] != record['n_units']):
@@ -689,8 +696,8 @@ def _summary_records(summaries, records, definitions, observations):
                 record['source_locations'] = _locations(record['source_locations'] + row['source_locations'])
                 record['overlap_policy'] = 'Exact aggregate with identical estimate, repetition count and reported SD; not a new repetition'
                 continue
-            source_rows = [item for item in observations if _key(item) == identity and
-                           any(location['run_id'] in summary_runs for location in item['source_locations'])]
+            source_rows = [item for item in matching
+                           if any(location['run_id'] in summary_runs for location in item['source_locations'])]
             source_units = defaultdict(list)
             for item in source_rows:
                 source_units[_canonical(item[record['sampling_unit']])].append(item['value'])
