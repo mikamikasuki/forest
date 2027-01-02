@@ -175,8 +175,15 @@ def retrieve_citations(context, config):
     citations = [_citation(record, 'library:' + record['id'])
                  for record in context['resources'].get('source_papers', [])]
     for passage in context['resources'].get('source_passages', []):
+        if passage.get('status') == 'historical':
+            continue
         target = next((c for c in citations if c['library_id'] == passage['data'].get('paper_id')), None)
-        if target and passage['data'] not in target['passages']:
+        embedded = {k: v for k, v in passage['data'].items() if k != 'paper_id'}
+        if (
+            target
+            and embedded not in target['passages']
+            and passage['data'] not in target['passages']
+        ):
             target['passages'] = [*target['passages'], passage['data']]
     query = config.get('literature_query') or ' '.join(filter(None, [
         context['project']['goal'],

@@ -189,7 +189,13 @@ def export_bibtex(project_id:str):
 @router.get('/api/library/{ident}/passages')
 def passages(ident:str):
     with Session() as s:
-        r=get(s,SourcePaper,ident); existing=[asdict(x) for x in s.scalars(select(SourcePassage).where(SourcePassage.project_id==r.project_id)) if x.data.get('paper_id')==ident]
+        r = get(s, SourcePaper, ident)
+        current = select(SourcePassage).where(
+            SourcePassage.project_id == r.project_id,
+            SourcePassage.data['paper_id'].as_string() == ident,
+            SourcePassage.status != 'historical',
+        )
+        existing = [asdict(row) for row in s.scalars(current)]
         return existing or r.data.get('passages',[])
 @router.post('/api/library/compare')
 def compare_papers(body:dict=Body(...)):
