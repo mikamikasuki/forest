@@ -93,15 +93,40 @@ def _method_context(config):
                'paper_snapshot', 'agent_memory', 'messages', 'source', 'source_snapshot',
                'file_contents', 'allow_paid'}
     sensitive = re.compile(r'password|secret|credential|token|api[_-]?key|authorization', re.I)
+    token_sensitive = re.compile(r'token', re.I)
+    credential_token = re.compile(r'api|auth|access|bearer|refresh|session|csrf|oauth', re.I)
+
+    def numeric_resource(value):
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, (int, float)):
+            return math.isfinite(value)
+        if isinstance(value, dict):
+            return bool(value) and all(numeric_resource(item) for item in value.values())
+        if isinstance(value, list):
+            return bool(value) and all(numeric_resource(item) for item in value)
+        return False
+
+    def is_sensitive_key(key, value):
+        key = str(key)
+        if not sensitive.search(key):
+            return False
+        if token_sensitive.search(key):
+            if credential_token.search(key):
+                return True
+            # Numeric token counts are scientific budgets, not authentication secrets.
+            if numeric_resource(value):
+                return False
+        return True
 
     def clean(value):
         if isinstance(value, dict):
-            return {k: clean(v) for k, v in value.items() if not sensitive.search(str(k))}
+            return {k: clean(v) for k, v in value.items() if not is_sensitive_key(k, v)}
         if isinstance(value, list):
             return [clean(v) for v in value]
         return value
 
-    result = {k: clean(v) for k, v in config.items() if k not in private and not sensitive.search(str(k))}
+    result = {k: clean(v) for k, v in config.items() if k not in private and not is_sensitive_key(k, v)}
     # Commands may contain inline credentials even when their dictionary keys do not.
     command = result.get('command')
     if command and sensitive.search(' '.join(map(str, command)) if isinstance(command, list) else str(command)):
