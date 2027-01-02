@@ -230,7 +230,7 @@ def duplicate_project(ident:str):
         from services.worker.scheduler import _lock_project
         p=_lock_project(s,ident)
         graph=copy.deepcopy(graph_from_db(s,p)); graph.pop('_history',None)
-        resources={key:[asdict(r) for r in s.scalars(select(model).where(model.project_id==p.id))] for key,model in RESOURCE_MODELS.items()}
+        resources=project_resources(s,p.id)
         papers=[asdict(r) for r in s.scalars(select(PaperDocument).where(PaperDocument.project_id==p.id))]
         runs=[asdict(r) for r in s.scalars(select(TaskRun).where(TaskRun.project_id==p.id))]
         from services.interventions.history import export_history,history_ids,import_history,historical_resource
@@ -275,7 +275,7 @@ def duplicate_project(ident:str):
             elif path.is_file(): target.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(path,target)
         save_graph(s,new,graph,historical=True)
         for key,rows in resources.items():
-            model=RESOURCE_MODELS[key]
+            model=PROJECT_RESOURCE_MODELS[key]
             for row in rows:
                 data=remap_resource_data(key,row['data'],source_root,remap)
                 s.add(model(id=mapping[row['id']],project_id=new.id,title=row['title'],status=row['status'],data=data,revision=row['revision']))

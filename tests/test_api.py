@@ -275,6 +275,67 @@ def case_project_metadata_edit_without_request_id_has_no_receipt(client, app):
     assert ok(client.get(f"/api/projects/{project['id']}/interventions")) == []
 
 
+def case_indexed_passages_follow_project_copies(client, app):
+    from research.planning.workspace_analysis import build_analysis_context
+    from services.api.db import Project, Session
+
+    project_id = create(client)["id"]
+    root = f"/api/projects/{project_id}"
+    original_ids = set()
+    for title in ("First study", "Second study"):
+        paper = ok(client.post("/api/library/import", json={
+            "project_id": project_id,
+            "paper": {"title": title, "passages": [{"id": "p-1", "text": title, "page": 2}]},
+        }))
+        passage, = ok(client.get(f"/api/library/{paper['id']}/passages"))
+        original_ids.update((paper["id"], passage["id"]))
+
+    duplicate = ok(client.post(root + "/duplicate"))
+    archive = client.post(root + "/export", json={})
+    assert archive.status_code == 200
+    restored = ok(client.post("/api/projects/import", files={
+        "file": ("project.zip", archive.content, "application/zip"),
+    }))
+    for target in (duplicate, restored):
+        papers = ok(client.get("/api/library", params={"project_id": target["id"]}))
+        assert {p["title"] for p in papers} == {"First study", "Second study"}
+        indexed = set()
+        for paper in papers:
+            passage, = ok(client.get(f"/api/library/{paper['id']}/passages"))
+            assert passage["project_id"] == target["id"]
+            assert passage["data"] == {
+                "paper_id": paper["id"], "id": "p-1", "text": paper["title"], "page": 2,
+            }
+            assert original_ids.isdisjoint((paper["id"], passage["id"]))
+            indexed.add(passage["id"])
+        with Session() as session:
+            context = build_analysis_context(session, session.get(Project, target["id"]))
+            rows = context["resources"]["source_passages"]
+            assert len(rows) == 2
+            assert {row["id"] for row in rows} == indexed
+
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as saved:
+        manifest = json.loads(saved.read("forest-project.json"))
+
+    def import_manifest():
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as edited:
+            edited.writestr("forest-project.json", json.dumps(manifest))
+        return client.post("/api/projects/import", files={
+            "file": ("edited.zip", output.getvalue(), "application/zip"),
+        })
+
+    manifest["resources"]["source_passages"][0]["data"]["paper_id"] = "missing"
+    assert import_manifest().status_code == 422
+    # Older exports only carried the paper's embedded passages.
+    del manifest["resources"]["source_passages"]
+    legacy = ok(import_manifest())
+    papers = ok(client.get("/api/library", params={"project_id": legacy["id"]}))
+    for paper in papers:
+        passage, = ok(client.get(f"/api/library/{paper['id']}/passages"))
+        assert passage["text"] == paper["title"]
+
+
 def case_library_pdf_paths_follow_project_copies(client, app):
     from services.api.common import project_dir
 

@@ -641,7 +641,7 @@ def project_export(s,p,selection=None):
     root=project_dir(p.id); out=io.BytesIO(); project=asdict(p); project.pop('graph_meta',None)
     project['config']={k:v for k,v in project.get('config',{}).items() if k!='host_id'}
     graph=graph_from_db(s,p); graph.pop('_history',None)
-    resources={k:[asdict(r) for r in s.scalars(select(m).where(m.project_id==p.id))] for k,m in RESOURCE_MODELS.items()}
+    resources=project_resources(s,p.id)
     papers=[asdict(r) for r in s.scalars(select(PaperDocument).where(PaperDocument.project_id==p.id))]
     runs=[]
     for r in s.scalars(select(TaskRun).where(TaskRun.project_id==p.id)):
@@ -788,6 +788,16 @@ async def import_project(file:UploadFile=File(...)):
         validate_origins(manifest.get('workspace_origins',[]),manifest.get('workspace_origin_root'))
     except ValueError as exc: error('INVALID_ARCHIVE',str(exc),422)
     validate_graph(manifest['graph'])
+    resources = manifest.get('resources', {})
+    paper_ids = {paper['id'] for paper in resources.get('library', [])}
+    passages = resources.get('source_passages', [])
+    if not isinstance(passages, list):
+        error('INVALID_ARCHIVE', 'Indexed passages must be a list', 422)
+    for passage in passages:
+        data = passage.get('data') if isinstance(passage, dict) else None
+        paper_id = data.get('paper_id') if isinstance(data, dict) else None
+        if not isinstance(paper_id, str) or paper_id not in paper_ids:
+            error('INVALID_ARCHIVE', 'An indexed passage refers to a missing library paper', 422)
     run_timestamps={}
     for r in manifest.get('runs',[]):
         run_timestamps[r['id']]={
@@ -813,7 +823,7 @@ async def import_project(file:UploadFile=File(...)):
         p=make_project(s,orig['name']+' · Imported',orig.get('goal',''),orig.get('description',''),mode=mode,budget=orig.get('budget',{}),config=config)
         root=project_dir(p.id); remember_import_root(root)
         graph=manifest['graph']; old_id=graph['project_id']; mapping={item['id']:uid() for key in ('nodes','edges','branches') for item in graph[key]}
-        for rows in list(manifest.get('resources',{}).values())+[manifest.get('papers',[]),manifest.get('runs',[])]:
+        for rows in list(resources.values())+[manifest.get('papers',[]),manifest.get('runs',[])]:
             for item in rows: mapping.setdefault(item['id'],uid())
         from services.interventions.history import history_ids,import_history,historical_resource
         for ident in history_ids(manifest):mapping.setdefault(ident,uid())
@@ -854,8 +864,8 @@ async def import_project(file:UploadFile=File(...)):
                 base=safe_path(root,remap(base_markers[info.filename]))
                 if not base.exists():
                     base.mkdir(parents=True,exist_ok=True)
-        for key,rows in manifest.get('resources',{}).items():
-            model=RESOURCE_MODELS.get(key)
+        for key,rows in resources.items():
+            model=PROJECT_RESOURCE_MODELS.get(key)
             if model:
                 for r in rows:
                     data=remap_resource_data(key,r['data'],manifest.get('workspace_origin_root'),remap)
