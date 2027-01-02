@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import shlex
+from stat import S_ISREG
 import subprocess
 import sys
 import time
@@ -25,6 +26,7 @@ RECONCILIATION = 'reconciliation'
 _FILE_COMPARISON_CACHE={}
 _SOURCE_SUFFIXES={'.py','.pyi','.js','.jsx','.mjs','.cjs','.ts','.tsx','.r','.R',
     '.jl','.c','.h','.cpp','.cc','.cu','.f','.f90','.sh'}
+_IGNORED_SOURCE_DIRS={'__pycache__','node_modules','build','dist','venv'}
 _CHECKPOINT_FILES={'agent_session.json','agent_transcript.json','task_progress.json',
     'context_packet.json','agent_result.json','agent_usage.json','research_memory.json'}
 
@@ -103,10 +105,37 @@ def binding_matches(request, record):
     return all(record.get(key)==value for key,value in record_binding(request).items())
 
 
+def _declared_directory_files(directory):
+    """Yield regular, non-hidden, non-ignored file descendants of a declared dir."""
+    for dirpath,dirnames,filenames in os.walk(directory,followlinks=False):
+        current=Path(dirpath)
+        dirnames[:]=sorted(
+            name for name in dirnames
+            if not name.startswith('.') and name not in _IGNORED_SOURCE_DIRS
+            and not (current/name).is_symlink())
+        for name in sorted(filenames):
+            if name.startswith('.'):
+                continue
+            candidate=current/name
+            try:
+                if not S_ISREG(os.lstat(candidate).st_mode):
+                    continue
+            except OSError:
+                continue
+            yield candidate
+
+
 def request_sources(command,workspace,cwd,code_inputs=None):
     """Bind argv inputs and the authorized workspace method source tree.
 
     Config/data inputs beyond argv may be named explicitly by ``code_inputs``.
+    When a ``code_inputs`` entry resolves to a directory inside the workspace,
+    every regular file descendant of that directory is bound regardless of
+    suffix under a bounded walk: symlinks (files and directories) and
+    non-regular files are skipped, and hidden entries (starting with ``.``,
+    such as ``.git`` or ``.forest-processes``) and ignored directories
+    (``__pycache__``, ``node_modules``, ``build``, ``dist``, ``venv``) are
+    skipped relative to the declared directory.
     Imports through PYTHONPATH/sys.path may reach outside the command cwd, so
     every editable source module in the workspace participates in job identity.
     File metadata supports caching. Original bytes are saved with the request
@@ -116,14 +145,17 @@ def request_sources(command,workspace,cwd,code_inputs=None):
     sources={}
     candidates=set()
     roots={workspace}
+    input_dirs=set()
     arguments=list(command)
+    declared_inputs=list(code_inputs or [])
     # Shell command strings reach the manager as /bin/sh -c. The executable
     # script still establishes its own import directory outside a nested cwd.
     if (len(command)>=3 and Path(command[0]).name in {'sh','bash','dash','zsh'}
             and command[1]=='-c'):
         try: arguments.extend(shlex.split(command[2]))
         except ValueError: pass
-    for value in [*arguments,*(code_inputs or [])]:
+    for value,declared in [*((item,False) for item in arguments),
+            *((item,True) for item in declared_inputs)]:
         try:
             path=(Path(cwd)/value).resolve()
             if path.is_relative_to(workspace) and not path.is_symlink():
@@ -131,8 +163,8 @@ def request_sources(command,workspace,cwd,code_inputs=None):
                     candidates.add(path)
                     if path.suffix in _SOURCE_SUFFIXES:
                         roots.add(path.parent)
-                elif value in (code_inputs or []) and path.is_dir():
-                    roots.add(path)
+                elif declared and path.is_dir():
+                    input_dirs.add(path)
         except OSError:
             # Inline source, flags, and other argv values are not file paths.
             continue
@@ -142,8 +174,13 @@ def request_sources(command,workspace,cwd,code_inputs=None):
         for path in root.rglob('*'):
             relative=path.relative_to(workspace)
             if (path.suffix in _SOURCE_SUFFIXES and not path.is_symlink() and path.is_file()
-                    and not any(part.startswith('.') or part in ('__pycache__','node_modules','build','dist','venv') for part in relative.parts)):
+                    and not any(part.startswith('.') or part in _IGNORED_SOURCE_DIRS for part in relative.parts)):
                 candidates.add(path)
+    for directory in input_dirs:
+        if not directory.is_relative_to(workspace):
+            continue
+        for path in _declared_directory_files(directory):
+            candidates.add(path)
     for path in sorted(candidates):
         sources[path.relative_to(workspace).as_posix()]={'path':str(path),**file_metadata(path)}
     return sources
