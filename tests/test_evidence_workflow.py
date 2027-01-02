@@ -269,6 +269,27 @@ def test_method_context_excludes_credentials_but_retains_actual_parameters(tmp_p
     assert 'private' not in json.dumps(context)
 
 
+def test_conflicting_saved_config_scope_is_not_pooled_or_relabelled(tmp_path):
+    signature_v1 = {'dataset': 'D', 'dataset_version': 'v1', 'split': 'test',
+                    'evaluation_protocol': 'fixed', 'statistical_unit': 'seed',
+                    'budget': {'evaluations': 1}}
+    signature_v2 = {**signature_v1, 'dataset_version': 'v2'}
+    run_dir = tmp_path / 'run'
+    run_dir.mkdir()
+    (run_dir / 'metrics.json').write_text(json.dumps({'statistics': {
+        'observations': [
+            {'dataset': 'D', 'method': 'A', 'metric': 'score', 'seed': 0, 'value': 1},
+            {'dataset': 'D', 'method': 'A', 'metric': 'score', 'seed': 1, 'value': 99},
+        ],
+        'metrics': {'score': {'direction': 'higher', 'unit': 'points'}},
+    }}))
+    (run_dir / 'config.json').write_text(json.dumps({'comparison_signature': signature_v2}))
+    run = {'id': 'run', 'status': 'completed', 'directory': str(run_dir),
+           'config': {'comparison_signature': signature_v1}}
+    with pytest.raises(ValueError, match='Conflicting dataset_version'):
+        collect_evidence([run])
+
+
 def test_statistical_catalog_coverage_is_not_a_fabricated_pass():
     review = {'checks': [{'id': key, 'status': 'not_assessed', 'finding': 'No relevant study material supplied',
                           'evidence': [], 'resolution': question} for key, question in CHECKS.items()],

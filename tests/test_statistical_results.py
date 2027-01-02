@@ -855,6 +855,16 @@ def test_row_condition_conflicting_with_declared_scope_is_rejected():
         build_statistical_results([run])
 
 
+def test_conflicting_task_and_saved_method_scope_is_rejected():
+    run = explicit(observations([1, 99]), run_id='a')
+    run['method_context'] = {
+        **comparison_context('v1'),
+        'config.json': {'comparison_signature': comparison_context('v2')['comparison_signature']},
+    }
+    with pytest.raises(ValueError, match='Conflicting dataset_version'):
+        build_statistical_results([run])
+
+
 def _legacy_brier_contrast(left, right, difference, *, run_id='r', condition=None, x=None,
                            left_seeds=None, right_seeds=None, metric='brier'):
     rows = [{'dataset': 'D', 'method': method, 'seed': seed, metric: value,
