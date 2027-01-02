@@ -247,7 +247,8 @@ def duplicate_project(ident:str):
         mode=p.mode if p.mode in ('auto','assisted','manual') else 'assisted'
         duplicate_id=uid()
         remember_project(duplicate_id)
-        new=make_project(s,p.name+' · Copy',p.goal,p.description,id=duplicate_id,mode=mode,budget=copy.deepcopy(p.budget),config=copy.deepcopy(p.config))
+        new=make_project(s,p.name+' · Copy',p.goal,p.description,id=duplicate_id,mode=mode,
+                         current_direction=p.current_direction,budget=copy.deepcopy(p.budget),config=copy.deepcopy(p.config))
         def remap(value):
             return remap_identifiers(value,mapping,project_id=p.id,new_project_id=new.id)
         new.config=remap(new.config)

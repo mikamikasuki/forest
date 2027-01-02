@@ -767,6 +767,9 @@ async def import_project(file:UploadFile=File(...)):
     mode=orig.get('mode','assisted')
     if mode not in ('auto','assisted','manual'):
         error('INVALID_ARCHIVE','Project mode must be auto, assisted, or manual')
+    direction=orig.get('current_direction','')
+    if not isinstance(direction,str):
+        error('INVALID_ARCHIVE','Project current_direction must be a string')
     if sum(x.file_size for x in member_infos)>_ARCHIVE_MAX_UNCOMPRESSED_BYTES: error('ARCHIVE_TOO_LARGE','Uncompressed archive exceeds 500 MB',413)
     for info in member_infos:
         if info.filename.startswith('/') or '..' in Path(info.filename).parts or (info.external_attr>>16)&0o170000==0o120000: error('UNSAFE_ARCHIVE','Archive contains unsafe paths or symbolic links')
@@ -810,7 +813,8 @@ async def import_project(file:UploadFile=File(...)):
                 # Import is not an instruction to resume a research controller.
                 controller.update(status='paused',phase='PLAN')
             config['controller']=controller
-        p=make_project(s,orig['name']+' · Imported',orig.get('goal',''),orig.get('description',''),mode=mode,budget=orig.get('budget',{}),config=config)
+        p=make_project(s,orig['name']+' · Imported',orig.get('goal',''),orig.get('description',''),mode=mode,
+                       current_direction=direction,budget=orig.get('budget',{}),config=config)
         root=project_dir(p.id); remember_import_root(root)
         graph=manifest['graph']; old_id=graph['project_id']; mapping={item['id']:uid() for key in ('nodes','edges','branches') for item in graph[key]}
         for rows in list(manifest.get('resources',{}).values())+[manifest.get('papers',[]),manifest.get('runs',[])]:
