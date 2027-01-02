@@ -25,6 +25,16 @@ def _node_created_before_run(node, run):
         return False
 
 
+def _current_completed_node_run(s, node):
+    runs = s.scalars(select(TaskRun).where(
+        TaskRun.project_id == node.project_id,
+        TaskRun.node_id == node.id,
+        TaskRun.status == 'completed',
+        TaskRun.node_revision == node.revision,
+    ).order_by(TaskRun.created_at.desc(), TaskRun.id.desc()))
+    return next((run for run in runs if _node_created_before_run(node, run)), None)
+
+
 def _node_config_at_revision(s, run):
     node = s.get(Node, run.node_id)
     if (node and node.revision == run.node_revision and
@@ -461,8 +471,7 @@ def _validate_inputs(s, node, graph, selected):
                 # Producer outputs remain in their run workspace until an owner
                 # explicitly promotes them. A current completed run is a valid
                 # dependency for a later single-node consumer run too.
-                previous = s.scalar(select(TaskRun).where(TaskRun.node_id == parent.id, TaskRun.status == 'completed', TaskRun.node_revision == parent.revision)
-                                    .order_by(TaskRun.created_at.desc()))
+                previous = _current_completed_node_run(s, parent)
                 if previous and previous.node_revision == parent.revision:
                     from research.kernel import safe_path
                     root = project_dir(node.project_id)
@@ -526,7 +535,7 @@ def enqueue_selected(s, node_ids, request_id=None, overrides=None):
                 dependencies.append(created[edge['source']].id)
             else:
                 parent = get(s, Node, edge['source'])
-                previous = s.scalar(select(TaskRun).where(TaskRun.node_id == parent.id, TaskRun.status == 'completed', TaskRun.node_revision == parent.revision).order_by(TaskRun.created_at.desc(), TaskRun.id.desc()))
+                previous = _current_completed_node_run(s, parent)
                 if not previous or previous.node_revision != parent.revision or parent.extra.get('results_current') is False:
                     error('INPUT_UNAVAILABLE', f'Input node {parent.title} has no current completed run', 409,
                           'Run ancestors first or explicitly rebind this dependency.')

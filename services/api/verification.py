@@ -26,9 +26,14 @@ def _contract(config):
 
 
 def latest_node_run(session, node):
-    """Only attempts of the current revision can supersede current evidence."""
-    return session.scalar(select(TaskRun).where(TaskRun.node_id == node.id, TaskRun.node_revision == node.revision)
-                          .order_by(TaskRun.created_at.desc(), TaskRun.id.desc()).limit(1))
+    """Only attempts of the current node incarnation and revision can supersede current evidence."""
+    from services.worker.scheduler import _node_created_before_run
+    runs = session.scalars(select(TaskRun).where(
+        TaskRun.project_id == node.project_id,
+        TaskRun.node_id == node.id,
+        TaskRun.node_revision == node.revision,
+    ).order_by(TaskRun.created_at.desc(), TaskRun.id.desc()))
+    return next((run for run in runs if _node_created_before_run(node, run)), None)
 
 
 def _lock_verification_run(session, run_id):
@@ -200,9 +205,10 @@ def _binding_valid(session, run):
         if contract != binding.get('contract') or _execution_spec(run.config) != binding.get('execution_spec'):
             return binding, None, 'Verification configuration changed; run the verifier again'
         verifier = session.get(Node, run.node_id) if run.node_id else None
+        latest_verifier = latest_node_run(session, verifier) if verifier else None
         if run.node_id and (verifier is None or verifier.archived or verifier.revision != run.node_revision or
                             verifier.config.get('kind') != 'verification' or _contract(verifier.config) != contract or
-                            latest_node_run(session, verifier).id != run.id):
+                            latest_verifier is None or latest_verifier.id != run.id):
             return binding, None, 'Verifier node or its latest run changed; run the current verifier again'
         producer = get(session, Node, binding['producer_node_id'])
         source = get(session, TaskRun, binding['producer_run_id'])
