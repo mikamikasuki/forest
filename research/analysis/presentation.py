@@ -491,6 +491,12 @@ def _reported_results(protocols, definitions):
                 for field in ('p_value', 'adjusted_p'):
                     if row[field] is not None and not 0 <= row[field] <= 1:
                         raise ValueError('Computed p-values must be in [0,1]')
+                if (collection == 'comparisons' and row.get('p_value') is not None
+                        and row.get('test') == 'permutation' and row.get('n_pairs') is not None
+                        and 2 <= row['n_pairs'] <= 16):
+                    steps = row['p_value'] * (2 ** (row['n_pairs'] - 1))
+                    if steps < 1 - 1e-9 or not math.isclose(steps, round(steps), rel_tol=0, abs_tol=1e-9):
+                        raise ValueError('Exact sign-permutation p-value is not feasible for the declared pair count')
                 if (collection == 'comparisons' and (row['n_pairs'] == 1 or row['n_units'] == 1)
                         and any(row.get(field) is not None for field in ('test', 'p_value', 'adjusted_p'))):
                     raise ValueError('A paired hypothesis test requires at least two independent pairs')

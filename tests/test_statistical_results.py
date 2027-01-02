@@ -964,3 +964,17 @@ def test_legacy_brier_direction_guard_keeps_other_conditions_and_x_separate():
     assert result['comparisons'][0]['improvement'] == .8
     assert result['comparisons'][0]['condition'] == 'C'
     assert result['comparisons'][0]['x'] == 10
+
+
+def test_imported_exact_sign_permutation_p_value_must_be_feasible():
+    rows = observations([1, 2], method='A') + observations([10, 12], method='B')
+    raw = explicit(rows, uncertainty={'type': 't_ci', 'independent': True},
+                   comparisons=[{'candidate': 'B', 'baseline': 'A', 'test': 'permutation',
+                                 'exchangeable_signs': True}])
+    analysis = publication_analysis([raw])
+    comparison = analysis['metrics']['statistical_results']['comparisons'][0]
+    assert comparison['n_pairs'] == 2
+    assert comparison['p_value'] == .5
+    comparison.update(p_value=.001, adjusted_p=.001, family='main')
+    with pytest.raises(ValueError, match='sign-permutation'):
+        build_statistical_results([analysis])
