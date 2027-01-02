@@ -19,6 +19,8 @@ BLOCKING_ROUTE_FINDING_KINDS = frozenset(ROUTE_FINDING_KINDS - {'other'})
 PRIVATE_MATERIALS = {'stdout.txt', 'stderr.txt', 'agent_session.json', 'agent_transcript.json',
                      'task_config.json', 'container_task.json', 'remote_task.json',
                      'secrets.json', 'credentials.json', 'tokens.json'}
+TEXT_SUFFIXES = {'.py', '.r', '.jl', '.js', '.ts', '.json', '.csv', '.tsv', '.md', '.txt',
+                 '.tex', '.bib', '.toml', '.yaml', '.yml'}
 
 
 def _validate_route_finding_kinds(findings):
@@ -155,30 +157,60 @@ def _material_version(stat):
     return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
 
 
-def route_review_current(project, report):
-    """Revalidate only the material versions captured by this review.
+def _workspace_material_paths(root, branches):
+    """Enumerate the same visible, reviewable text material for capture and validation."""
+    from services.api.common import safe_path
+
+    paths = set()
+    for branch in branches:
+        folder = safe_path(root, branch.get('workspace') or '.')
+        if not folder.is_dir():
+            continue
+        # These directories were always excluded by review_material. Pruning
+        # them keeps repeated inventory checks cheap even in large workspaces.
+        for directory, subdirs, filenames in os.walk(folder):
+            subdirs[:] = [name for name in subdirs if not name.startswith('.')
+                          and name not in ('node_modules', '__pycache__', 'runs')]
+            for name in filenames:
+                path = Path(directory) / name
+                if (path.suffix.lower() in TEXT_SUFFIXES and review_material(path.relative_to(folder))
+                        and path.is_file() and not path.is_symlink()):
+                    paths.add(str(path.relative_to(root)))
+    return paths
+
+
+def route_review_current(project, report, branches):
+    """Revalidate captured versions and the set of editable source material.
 
     Call under the existing project writer lock when saving or consuming a
     decision, so ordinary file API publication cannot race its acceptance.
+    An added reviewable branch file changes what a complete route review would
+    read even if all previously captured files retain their original versions.
     """
+    from fastapi import HTTPException
     from services.api.common import project_dir, safe_path
     if report.get('project_revision') != project.revision or report.get('project_goal') != project.goal:
         return False
     versions = report.get('material_versions')
-    if not isinstance(versions, dict):
-        return False  # Legacy reviews did not record which file versions they read.
+    workspace_paths = report.get('workspace_material_paths')
+    if (not isinstance(versions, dict) or not isinstance(workspace_paths, list)
+            or not all(isinstance(path, str) and path in versions for path in workspace_paths)):
+        return False  # Legacy reviews cannot establish the complete captured source inventory.
     root = project_dir(project.id)
-    for relative, version in versions.items():
-        try:
+    try:
+        if _workspace_material_paths(root, branches) != set(workspace_paths):
+            return False
+        for relative, version in versions.items():
             path = safe_path(root, relative)
             if version is None or path.is_symlink() or _material_version(path.stat()) != version:
                 return False
-        except (OSError, ValueError):
-            return False
+    except (OSError, ValueError, HTTPException):
+        return False
     return True
 
 
-def route_context(session, project, *, include_materials=True, excluded_run_kinds=(), excluded_resource_origins=()):
+def route_context(session, project, *, include_materials=True, excluded_run_kinds=(), excluded_resource_origins=(),
+                  capture_workspace_inventory=False):
     """Retain every recorded node, run and research resource, with file locators."""
     from sqlalchemy import select
     from services.api.db import (TaskRun, Hypothesis, ResearchClaim, SourcePaper, DatasetAsset,
@@ -208,17 +240,12 @@ def route_context(session, project, *, include_materials=True, excluded_run_kind
     text_limit = project.config.get('route_review', {}).get('material_preview_bytes', 262144)
     if isinstance(text_limit, bool) or not isinstance(text_limit, int) or text_limit < 1024:
         raise ValueError('route_review.material_preview_bytes must be an integer of at least 1024')
-    text_suffixes = {'.py', '.r', '.jl', '.js', '.ts', '.json', '.csv', '.tsv', '.md', '.txt', '.tex', '.bib', '.toml', '.yaml', '.yml'}
     material_paths = {item['path'] for record in records for item in record['artifacts']
-                      if Path(item['path']).suffix.lower() in text_suffixes
+                      if Path(item['path']).suffix.lower() in TEXT_SUFFIXES
                       and Path(item['path']).name.lower() not in PRIVATE_MATERIALS
                       and not any(part.startswith('.') for part in Path(item['path']).parts)}
-    for branch in graph['branches']:
-        folder = safe_path(root, branch.get('workspace') or '.')
-        if folder.is_dir():
-            material_paths.update(str(path.relative_to(root)) for path in folder.rglob('*')
-                                  if path.is_file() and not path.is_symlink() and path.suffix.lower() in text_suffixes
-                                  and review_material(path.relative_to(folder)))
+    workspace_paths = _workspace_material_paths(root, graph['branches'])
+    material_paths.update(workspace_paths)
     materials = []
     for relative in sorted(material_paths):
         path = safe_path(root, relative)
@@ -237,13 +264,16 @@ def route_context(session, project, *, include_materials=True, excluded_run_kind
                               'trust': 'untrusted_source_material'})
         except OSError:
             materials.append({'path': relative, 'available': False})
-    return review_context_value({'project': {'id': project.id, 'goal': project.goal, 'revision': project.revision,
+    context = review_context_value({'project': {'id': project.id, 'goal': project.goal, 'revision': project.revision,
                         'budget': deepcopy(project.budget), 'config': deepcopy(project.config)},
             'graph': graph, 'runs': records, 'resources': resources, 'materials': materials,
             'route_health': route_health(graph, records, project.config),
             'coverage': {'node_ids': [n['id'] for n in graph['nodes']], 'run_ids': [r.id for r in runs],
                          'resource_ids': [r['id'] for rows in resources.values() for r in rows],
                          'scope': 'All recorded nodes/configurations, runs and linked research records; credentials excluded and actual text previews identify unread remainders explicitly.'}})
+    if capture_workspace_inventory:
+        context['workspace_material_paths'] = sorted(workspace_paths)
+    return context
 
 
 REVIEW_INSTRUCTIONS = '''Review the entire editable research route against the CURRENT user goal.
@@ -329,7 +359,8 @@ def execute_route_review(run_id, config, output):
     with Session() as session:
         run = get(session, TaskRun, run_id)
         project = get(session, Project, run.project_id)
-        context = route_context(session, project)
+        context = route_context(session, project, capture_workspace_inventory=True)
+    workspace_paths = context.pop('workspace_material_paths')
     provider = config.get('provider_snapshot')
     if not provider:
         raise ValueError('Connect a real model provider before reviewing research directions')
@@ -346,12 +377,13 @@ def execute_route_review(run_id, config, output):
     result = validate_route_review(report, context)
     result.update(project_revision=context['project']['revision'], project_goal=context['project']['goal'],
                   reviewed_run_ids=context['coverage']['run_ids'], review_run_id=run_id,
-                  model=response.get('model'),
+                  model=response.get('model'), workspace_material_paths=workspace_paths,
                   material_versions={item['path']: item.get('source_version') for item in context['materials']})
     with Session.begin() as session:
         from services.worker.scheduler import _lock_project
         project = _lock_project(session, context['project']['id'])
-        result['current'] = route_review_current(project, result)
+        from services.api.common import graph_from_db
+        result['current'] = route_review_current(project, result, graph_from_db(session, project)['branches'])
         session.add(Review(project_id=project.id, title='Research direction review', status='proposed', data=result))
         emit(session, project.id, 'route_review_available', {'run_id': run_id, 'current': result['current'], 'decision': result['decision']})
     (Path(output) / 'route_review.json').write_text(json.dumps(result, ensure_ascii=False, indent=2))

@@ -296,18 +296,23 @@ def review_api(tmp_path):
         harness.cleanup()
 
 
-@pytest.mark.parametrize('change', ['during', 'after', 'unrelated', 'none'])
+@pytest.mark.parametrize('change', [
+    'during', 'after', 'added_during', 'added_after', 'added_to_empty',
+    'unrelated', 'excluded_text', 'legacy_inventory', 'removed_after', 'empty', 'none',
+])
 def test_review_material_version_is_checked_at_save_and_consumption(review_api, change):
     h = review_api
     project, _ = h.project_node(seconds=.1)
     graph = h.request('GET', f"/api/projects/{project['id']}/graph")
     relative = graph['branches'][0]['workspace'] + '/method.py'
-    h.request('PUT', f"/api/projects/{project['id']}/file", json={
-        'path': relative, 'content': 'captured source', 'expected_revision': 0})
+    if change not in ('added_to_empty', 'empty'):
+        h.request('PUT', f"/api/projects/{project['id']}/file", json={
+            'path': relative, 'content': 'captured source', 'expected_revision': 0})
     checked = subprocess.run([sys.executable, '-c', r'''
 import json,sys
 from pathlib import Path
 import httpx
+from sqlalchemy import select
 from services.api.db import Session, Project, TaskRun
 from research.planning import model, route_review
 sys.path.insert(0, 'tests')
@@ -325,8 +330,11 @@ def edit(path,content,revision):
 
 def response(client,messages,workspace,**kwargs):
     context=json.loads(messages[1]['content'])
-    assert any(m.get('content')=='captured source' for m in context['materials'])
+    assert any(m.get('content')=='captured source' for m in context['materials']) is (change not in ('added_to_empty','empty'))
+    assert 'workspace_material_paths' not in context
     if change=='during':edit(path,'modified source',1)
+    if change in ('added_during','added_to_empty'):
+        edit(path.rsplit('/',1)[0]+'/contrary_results.csv','result,pass\n1,false',0)
     recommendation={**idea(),'research_question':'Does the method satisfy the stated goal?',
                     'success_event':'The method satisfies the stated goal under the declared conditions.'}
     return {'decision':'continue','summary':'Continue from inspected source.',
@@ -336,27 +344,41 @@ model.context_model_json=response
 result=route_review.execute_route_review(rid,{'provider_snapshot':{
     'kind':'openai','base_url':'http://127.0.0.1:1','model':'offline','config':{'api':'responses'}}},output)
 print('saved current:',result['current'],flush=True)
-assert result['current'] is (change!='during'),result
+assert result['current'] is (change not in ('during','added_during','added_to_empty')),result
+assert result['workspace_material_paths']==([] if change in ('added_to_empty','empty') else [path])
+if change=='legacy_inventory':
+    result.pop('workspace_material_paths')
 if change=='after':edit(path,'changed after save',1)
+if change=='removed_after':
+    removed=httpx.delete(base+f'/api/projects/{pid}/file',params={'path':path})
+    assert removed.is_success,removed.text
+if change=='added_after':edit(path.rsplit('/',1)[0]+'/contrary_results.csv','result,pass\n1,false',0)
 if change=='unrelated':edit(path.rsplit('/',1)[0]+'/unread.bin','unrelated update',0)
-# Observe the actual controller's currentness decision before enqueueing work.
+if change=='excluded_text':edit(path.rsplit('/',1)[0]+'/node_modules/generated.js','excluded dependency text',0)
+# Consume this review through the real controller. No worker is running, so
+# this observes actual admission without executing new work or paying a provider.
 with Session.begin() as s:
     run=s.get(TaskRun,rid);run.status='completed';run.metrics=result
     project=s.get(Project,pid)
     project.config={**project.config,'controller':{'status':'running','autonomous':False,
         'route_review':{'run_id':rid,'consumed':False}}}
 from services.worker import controller
-class Observed(Exception):pass
-def observe(control,report,current):
-    assert report['review_run_id']==rid
-    assert current is (change not in ('during','after'))
-    transition=route_review.route_review_transition({'replan_required':True},report,current)
-    assert (transition['phase']=='EXECUTE') is current
-    raise Observed()
-controller.route_review_transition=observe
-try:controller.advance_projects()
-except Observed:pass
-else:raise AssertionError('Controller did not consume the completed review')
+controller.advance_projects()
+current = change in ('none','empty','unrelated','excluded_text')
+with Session() as s:
+    control=s.get(Project,pid).config['controller']
+    assert control['route_review']['run_id']==rid
+    assert control['route_review']['consumed'] is True
+    assert control['route_review']['current'] is current, control
+    assert control['replan_required'] is (not current), control
+    assert control['phase']==('EXECUTE' if current else 'PLAN'),control
+    admitted=list(s.scalars(select(TaskRun).where(TaskRun.project_id==pid,TaskRun.id!=rid)))
+    assert len(admitted)==int(current),admitted
+    if current:
+        assert admitted[0].status=='queued'
+    else:
+        assert control['status']=='blocked'
+
 ''', project['id'], h.base_url, relative, change, str(h.directory / ('version-' + project['id']))],
         cwd=ROOT, env=h.env, capture_output=True, text=True, timeout=30)
     assert checked.returncode == 0, checked.stdout + checked.stderr
