@@ -78,7 +78,74 @@ def process_group_exists(process_group_id):
     return False
 
 
+def _owned_group_members(process_group_id, started_at=None):
+    """Return live non-zombie members that belong to our launched command group."""
+    members = []
+    for process in psutil.process_iter():
+        try:
+            if os.getpgid(process.pid) != int(process_group_id):
+                continue
+            if process.status() == psutil.STATUS_ZOMBIE:
+                continue
+            if started_at is not None and process.create_time() + 1.0 < float(started_at):
+                continue
+            members.append(process)
+        except (ProcessLookupError, psutil.NoSuchProcess, PermissionError, psutil.AccessDenied):
+            continue
+    return members
+
+
+def signal_owned_group(process_group_id, signum, started_at=None):
+    """Signal a command group only while an owned live member proves it is ours."""
+    if not process_group_id:
+        return False
+    try:
+        group_id = int(process_group_id)
+    except (TypeError, ValueError):
+        return False
+    if not _owned_group_members(group_id, started_at):
+        return False
+    try:
+        os.killpg(group_id, signum)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def stop_owned_group(process, started_at=None, grace_seconds=3.0):
+    """Stop the owned command group after control-folder loss or interruption."""
+    group_id = process.pid
+    for signum in (signal.SIGCONT, signal.SIGTERM):
+        signal_owned_group(group_id, signum, started_at)
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        process.poll()
+        if process.poll() is not None and not process_group_exists(group_id):
+            return True
+        time.sleep(.05)
+    signal_owned_group(group_id, signal.SIGKILL, started_at)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        process.poll()
+        if process.poll() is not None and not process_group_exists(group_id):
+            return True
+        time.sleep(.05)
+    process.poll()
+    return process.poll() is not None and not process_group_exists(group_id)
+
+
+def _control_folder_present(folder):
+    return folder.is_dir() and (folder / 'request.json').is_file()
+
+
 def supervise(folder):
+    interrupted = False
+    previous_handlers = {}
+
+    def remember_interrupt(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
     with (folder / 'supervisor.lease').open('a') as lease:
         try:
             fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -90,77 +157,100 @@ def supervise(folder):
         request = read_json(folder / 'request.json')
         if (request.get('record_version')!=2 or request.get('configuration')!=configuration_record(request)):
             raise RuntimeError('Launch request configuration changed')
-        # Committing before Popen closes the crash window that otherwise lets
-        # another supervisor launch a second command while its identity is late.
-        state = {'status': 'starting', 'host_pid': os.getpid(), 'host_created': psutil.Process().create_time(),
-            'started_at': time.time(),'launch_committed':True,'launch_id':str(uuid.uuid4()),
-            **record_binding(request)}
-        atomic_json(folder / 'state.json', state)
-        with (folder / 'stdout.log').open('ab') as stdout, (folder / 'stderr.log').open('ab') as stderr:
-            process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), str(folder), '--child'],
-                                       cwd=request['cwd'], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-                                       start_new_session=True, close_fds=True)
-            state.update(status='running', process_group_id=process.pid)
+        for name in ('SIGTERM', 'SIGINT', 'SIGHUP'):
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            try:
+                previous_handlers[signum] = signal.getsignal(signum)
+                signal.signal(signum, remember_interrupt)
+            except (ValueError, OSError):
+                pass
+        try:
+            # Committing before Popen closes the crash window that otherwise lets
+            # another supervisor launch a second command while its identity is late.
+            state = {'status': 'starting', 'host_pid': os.getpid(), 'host_created': psutil.Process().create_time(),
+                'started_at': time.time(),'launch_committed':True,'launch_id':str(uuid.uuid4()),
+                **record_binding(request)}
             atomic_json(folder / 'state.json', state)
-            cancelled_at = None
-            timed_out = False
-            # The command owns its process group. A shell or script may exit
-            # while a descendant is still writing to the task workspace, so
-            # keep this receipt nonterminal until the complete group is gone.
-            while process.poll() is None or process_group_exists(process.pid):
-                cancel = (folder / 'cancel.json').exists()
-                timed_out = bool(request.get('timeout') and time.time() - state['started_at'] >= float(request['timeout']))
-                if cancel or timed_out:
-                    if cancelled_at is None:
-                        cancelled_at = time.monotonic()
-                        try:
-                            os.killpg(process.pid, signal.SIGCONT)
-                            os.killpg(process.pid, signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
-                    elif time.monotonic() - cancelled_at >= 3:
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                time.sleep(.1)
-            state.update(status='cancelled' if (folder / 'cancel.json').exists() else ('completed' if process.returncode == 0 else 'failed'),
-                         exit_code=process.returncode, finished_at=time.time(), elapsed_seconds=time.time() - state['started_at'])
-            if timed_out:
-                state.update(status='failed', error='Configured process timeout exceeded')
-            artifacts=[]
-            artifact_errors=[]
-            workspace=Path(request['workspace'])
-            before=request.get('workspace_inventory') or {}
-            for relative,metadata in workspace_inventory(workspace).items():
-                if before.get(relative)==metadata: continue
-                path=workspace/relative
-                # Preserve original observations outside the editable working
-                # file. A later scientific code/result edit does not erase the
-                # evidence that actually belonged to this completed launch.
-                snapshot=folder/'artifacts'/relative
-                snapshot.parent.mkdir(parents=True,exist_ok=True)
+            with (folder / 'stdout.log').open('ab') as stdout, (folder / 'stderr.log').open('ab') as stderr:
+                process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), str(folder), '--child'],
+                                           cwd=request['cwd'], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                                           start_new_session=True, close_fds=True)
+                state.update(status='running', process_group_id=process.pid)
+                atomic_json(folder / 'state.json', state)
+                cancelled_at = None
+                timed_out = False
+                # The command owns its process group. A shell or script may exit
+                # while a descendant is still writing to the task workspace, so
+                # keep this receipt nonterminal until the complete group is gone.
+                while process.poll() is None or process_group_exists(process.pid):
+                    if not _control_folder_present(folder):
+                        # The owning control record is gone; stop our command group
+                        # and exit without recreating or writing into the folder.
+                        stop_owned_group(process, state.get('started_at'))
+                        return
+                    cancel = interrupted or (folder / 'cancel.json').exists()
+                    timed_out = bool(request.get('timeout') and time.time() - state['started_at'] >= float(request['timeout']))
+                    if cancel or timed_out:
+                        if cancelled_at is None:
+                            cancelled_at = time.monotonic()
+                            signal_owned_group(process.pid, signal.SIGCONT, state.get('started_at'))
+                            signal_owned_group(process.pid, signal.SIGTERM, state.get('started_at'))
+                        elif time.monotonic() - cancelled_at >= 3:
+                            signal_owned_group(process.pid, signal.SIGKILL, state.get('started_at'))
+                    time.sleep(.1)
+                if not _control_folder_present(folder):
+                    return
+                cancelled = interrupted or (folder / 'cancel.json').exists()
+                state.update(status='cancelled' if cancelled else ('completed' if process.returncode == 0 else 'failed'),
+                             exit_code=process.returncode, finished_at=time.time(), elapsed_seconds=time.time() - state['started_at'])
+                if timed_out:
+                    state.update(status='failed', error='Configured process timeout exceeded')
+                elif interrupted:
+                    state.update(error='Supervisor interrupted; owned process group was stopped')
+                artifacts=[]
+                artifact_errors=[]
+                workspace=Path(request['workspace'])
+                before=request.get('workspace_inventory') or {}
+                for relative,metadata in workspace_inventory(workspace).items():
+                    if before.get(relative)==metadata: continue
+                    if not _control_folder_present(folder): return
+                    path=workspace/relative
+                    # Preserve original observations outside the editable working
+                    # file. A later scientific code/result edit does not erase the
+                    # evidence that actually belonged to this completed launch.
+                    snapshot=folder/'artifacts'/relative
+                    snapshot.parent.mkdir(parents=True,exist_ok=True)
+                    try:
+                        shutil.copy2(path,snapshot)
+                        with snapshot.open('rb') as handle: os.fsync(handle.fileno())
+                    except OSError as exc:
+                        # A separately executing job/editor can change a working
+                        # file during capture. Preserve the command's observed
+                        # outcome and the exact capture failure without claiming
+                        # complete evidence or leaving an unknown live launch.
+                        artifact_errors.append({'relative_path':relative,'error':str(exc)})
+                        continue
+                    artifacts.append({'path':str(snapshot),'original_path':str(path),
+                        'relative_path':relative,'artifact_id':str(uuid.uuid4()),
+                        'metadata':file_metadata(snapshot),**metadata})
+                if not _control_folder_present(folder):
+                    return
+                for stream in ('stdout','stderr'):
+                    path=folder/(stream+'.log')
+                    artifacts.append({'path':str(path),'stream':stream,'artifact_id':str(uuid.uuid4()),
+                        'metadata':file_metadata(path)})
+                # Publish immutable observations before marking executor terminal.
+                atomic_json(folder/'completion.json',{**state,'artifacts':artifacts,
+                    'artifact_errors':artifact_errors})
+                atomic_json(folder / 'state.json', state)
+        finally:
+            for signum, handler in previous_handlers.items():
                 try:
-                    shutil.copy2(path,snapshot)
-                    with snapshot.open('rb') as handle: os.fsync(handle.fileno())
-                except OSError as exc:
-                    # A separately executing job/editor can change a working
-                    # file during capture. Preserve the command's observed
-                    # outcome and the exact capture failure without claiming
-                    # complete evidence or leaving an unknown live launch.
-                    artifact_errors.append({'relative_path':relative,'error':str(exc)})
-                    continue
-                artifacts.append({'path':str(snapshot),'original_path':str(path),
-                    'relative_path':relative,'artifact_id':str(uuid.uuid4()),
-                    'metadata':file_metadata(snapshot),**metadata})
-            for stream in ('stdout','stderr'):
-                path=folder/(stream+'.log')
-                artifacts.append({'path':str(path),'stream':stream,'artifact_id':str(uuid.uuid4()),
-                    'metadata':file_metadata(path)})
-            # Publish immutable observations before marking executor terminal.
-            atomic_json(folder/'completion.json',{**state,'artifacts':artifacts,
-                'artifact_errors':artifact_errors})
-            atomic_json(folder / 'state.json', state)
+                    signal.signal(signum, handler)
+                except (ValueError, OSError):
+                    pass
 
 
 if __name__ == '__main__':
