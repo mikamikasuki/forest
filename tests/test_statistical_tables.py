@@ -283,3 +283,13 @@ def test_checkpoint_caption_and_note_bind_named_axis_value(tmp_path):
     block = materialize_statistical_tables(draft, evidence)['sections'][0]['blocks'][0]
     assert block['notes'][0] == 'Training data = [[metric:checkpoint0]] examples.'
     assert not any('setting' in note or 'supplied' in note for note in block['notes'])
+
+
+@pytest.mark.parametrize(('estimate', 'bound_value'), [(1, True), (0, False)])
+def test_statistical_table_rejects_boolean_metric_binding(tmp_path, estimate, bound_value):
+    evidence = calculated_evidence(tmp_path, datasets=1)
+    row = evidence['statistics']['records'][0]
+    row['estimate'] = estimate
+    next(m for m in evidence['metrics'] if m['id'] == row['refs']['estimate'])['value'] = bound_value
+    with pytest.raises(ValueError, match='reference does not match'):
+        materialize_statistical_tables(table_draft(evidence), evidence)

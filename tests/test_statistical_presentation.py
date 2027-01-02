@@ -237,3 +237,16 @@ def test_many_facets_are_paginated_without_losing_measurements(tmp_path):
         reports = [figure['render_metadata'] for figure in figures if figure['render_metadata']['metric'] == metric]
         assert sum(report['displayed_points'] for report in reports) == 10 * 3 * 3
         assert all(report['panels'] <= 4 and report['height_in'] <= 8 and report['minimum_font_pt'] >= 8 for report in reports)
+
+
+@pytest.mark.parametrize(('estimate', 'bound_value'), [(1, True), (0, False)])
+def test_statistical_plot_rejects_boolean_metric_binding(tmp_path, estimate, bound_value):
+    from research.figures.statistical import validate_statistical_data
+
+    data = plot_data(measured_evidence(tmp_path))
+    record = data['statistical_results']['records'][0]
+    record['estimate'] = estimate
+    bindings = {item['id']: item for item in data['metric_bindings']}
+    bindings[record['refs']['estimate']]['value'] = bound_value
+    with pytest.raises(ValueError, match='binding'):
+        validate_statistical_data(data)

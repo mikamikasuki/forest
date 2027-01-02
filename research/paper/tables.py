@@ -110,7 +110,9 @@ def _token(record, field, metrics):
     reference = record.get('refs', {}).get(field)
     if not _finite(value) or not isinstance(reference, str) or not _TOKEN_ID.fullmatch(reference):
         raise ValueError('Statistical table values require finite computations and bound ' + field + ' references')
-    if reference not in metrics or metrics[reference].get('value') != value:
+    bound = metrics.get(reference)
+    bound_value = bound.get('value') if isinstance(bound, dict) else None
+    if reference not in metrics or not _finite(bound_value) or bound_value != value:
         raise ValueError('Statistical table ' + field + ' reference does not match its computed record')
     return '[[metric:' + reference + ']]'
 
