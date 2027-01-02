@@ -964,3 +964,13 @@ def test_legacy_brier_direction_guard_keeps_other_conditions_and_x_separate():
     assert result['comparisons'][0]['improvement'] == .8
     assert result['comparisons'][0]['condition'] == 'C'
     assert result['comparisons'][0]['x'] == 10
+
+
+def test_computed_coverage_claim_cannot_hide_missing_records():
+    artifact = publication_analysis([explicit(observations([2, 5, 11]))])
+    artifact['metrics']['statistical_results']['coverage']['expected_count'] = 2
+    result = build_statistical_results([artifact])
+    assert result['coverage']['expected_count'] == 2
+    assert result['coverage']['observed_count'] == 1
+    assert not result['coverage']['complete']
+    assert result['coverage'].get('unverified_upstream') is True
