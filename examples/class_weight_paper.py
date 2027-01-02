@@ -10,6 +10,7 @@ import subprocess
 import zipfile
 import httpx
 
+from research.figures.calibration import read_calibration_csv
 from research.figures.render import render_figure, LABELS
 from research.paper.manuscript import apply_template
 
@@ -77,10 +78,9 @@ def generate_example_paper(research_dir, output_dir, title=None, template="artic
         missing = required - {m for d, m in lookup if d == dataset}
         if missing:
             raise ValueError(f"Manuscript needs completed methods for {dataset}: {sorted(missing)}")
+    predictions = read_calibration_csv(research / "predictions.csv")
     figures = render_figure(output / "figures" / "comparison", metrics, {"title": "Measured effects of class-weight probability correction"})
     render_figure(output / "figures" / "method", {}, {"title": "Known-weight correction of a fitted balanced classifier", "example": "class_weight_calibration"}, "method")
-    import pandas as pd
-    predictions = pd.read_csv(research / "predictions.csv")
     first_dataset = metrics["datasets"][0]
     render_figure(output / "figures" / "calibration", predictions[(predictions.dataset == first_dataset) & (predictions.seed == config["seeds"][0])].to_dict("records"), {"title": f"{first_dataset.title()}: held-out reliability, seed {config['seeds'][0]}"}, "calibration")
     bindings, macros = [], []

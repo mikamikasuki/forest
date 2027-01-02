@@ -757,12 +757,13 @@ def execute(run_id):
         elif fig.get('data'): data=fig['data']
         elif fig.get('kind')=='calibration' and selected:
             import pandas as pd
+            from research.figures.calibration import read_calibration_csv
             frames=[]
             for r in selected:
                 source=safe_path(root,r.output_path,True)
                 prediction_file=source/'predictions.csv'
                 if not prediction_file.is_file(): prediction_file=source/'workspace'/'predictions.csv'
-                frame=pd.read_csv(prediction_file)
+                frame=read_calibration_csv(prediction_file)
                 frame['source_run_id']=r.id
                 frames.append(frame)
             data=pd.concat(frames,ignore_index=True).to_dict('records')

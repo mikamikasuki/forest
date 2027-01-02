@@ -151,6 +151,11 @@ def test_case_manuscript_leaves_legacy_single_object_inference_unbound(tmp_path)
     assert all(not pointer.endswith(("/ci_low", "/ci_high", "/p_holm", "/p_bootstrap")) for pointer in bindings)
     assert "interval unavailable" in (paper / "paper.tex").read_text()
 
+    header, *rows = source.read_text().splitlines()
+    source.write_text(header + ",probability\n" + "".join(row + ",0.1\n" for row in rows))
+    with pytest.raises(ValueError, match="Duplicate.*probability"):
+        generate_example_paper(run, tmp_path / "ambiguous")
+
 
 def test_reanalysis_from_predictions_reacts_to_actual_data(tmp_path):
     frame = _predictions()

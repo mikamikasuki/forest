@@ -218,6 +218,28 @@ def _render_calibration_entrypoint(entrypoint, output, source):
 
 
 @pytest.mark.parametrize('entrypoint', ['direct', 'figure'])
+@pytest.mark.parametrize('column', ['probability', 'y_true', 'sample_id'])
+def test_csv_calibration_rejects_duplicate_headers_before_rendering(tmp_path, entrypoint, column):
+    csv = tmp_path / 'predictions.csv'
+    csv.write_text(
+        f'\ufeffdataset,seed,method,sample_id,y_true,probability,"{column}"\n'
+        'D,0,A,001,1,0.9,0.1\n', encoding='utf-8')
+    output = tmp_path / entrypoint
+    with pytest.raises(ValueError, match=f'Duplicate.*{column}'):
+        _render_calibration_entrypoint(entrypoint, output, csv)
+    assert not list(output.glob('*'))
+
+
+def test_csv_calibration_accepts_a_distinct_suffixed_header(tmp_path):
+    csv = tmp_path / 'predictions.csv'
+    csv.write_text('dataset,seed,method,sample_id,y_true,probability,probability.1\n'
+                   'D,0,A,001,1,0.9,0.1\n')
+    rows, _, _ = _build_calibration(csv)
+    assert rows[0]['probability'] == 0.9
+    assert rows[0]['sample_id'] == '001'
+
+
+@pytest.mark.parametrize('entrypoint', ['direct', 'figure'])
 def test_csv_calibration_rejects_different_object_ids_like_json(tmp_path, entrypoint):
     rows = [
         ('D', 0, 'baseline', '001', 0, 0.1),
