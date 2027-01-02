@@ -2181,3 +2181,25 @@ def test_split_preserves_explicit_first_input_actual_worker(actual_worker):
     for node in (first, last):
         assert nodes[node["id"]]["inputs"] == [replacement]
         assert (run(node) / "checked.txt").read_text() == "99"
+
+
+def test_scheduler_rejects_producer_after_scientific_configuration_edit():
+    import types
+    if 'fcntl' not in sys.modules:
+        fcntl = types.ModuleType('fcntl')
+        fcntl.flock = lambda *args: None
+        fcntl.LOCK_EX = 1
+        sys.modules['fcntl'] = fcntl
+    from services.worker import scheduler
+    parent = SimpleNamespace(id='node-1', title='Producer', revision=1,
+                             extra={'results_current': True})
+    previous = SimpleNamespace(node_revision=1,
+        resource={'configuration_changed_after_execution': True})
+    session = SimpleNamespace(scalar=lambda statement: previous)
+    with pytest.raises(Exception) as excinfo:
+        scheduler._current_producer_run(session, parent)
+    assert getattr(excinfo.value, 'status_code', None) == 409
+    assert excinfo.value.detail['code'] == 'INPUT_UNAVAILABLE'
+    assert 'configuration changed after execution' in excinfo.value.detail['suggestion']
+    previous.resource = {}
+    assert scheduler._current_producer_run(session, parent) is previous
