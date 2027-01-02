@@ -844,7 +844,10 @@ async def import_project(file:UploadFile=File(...)):
             except (zipfile.BadZipFile, EOFError, lzma.LZMAError, NotImplementedError, OSError,
                     RuntimeError, ValueError, zlib.error):
                 error('INVALID_ARCHIVE','Archive contains a corrupt or unreadable file member')
-            dest=safe_path(root,remap(info.filename[6:])); dest.parent.mkdir(parents=True,exist_ok=True); dest.write_bytes(contents)
+            relative=info.filename[6:]; dest=safe_path(root,remap(relative)); dest.parent.mkdir(parents=True,exist_ok=True)
+            from research.publication.copy import remap_publication_artifact
+            remapped=remap_publication_artifact(relative,contents,p.config,remap)
+            dest.write_bytes(contents if remapped is None else remapped)
         # Only an explicit directory member for a graph-owned merge base
         # can restore an empty ancestor. Older ZIPs without one stay two-way.
         base_markers={'files/'+'/'.join(parts)+'/': '/'.join(parts)
