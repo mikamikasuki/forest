@@ -67,6 +67,31 @@ class ScoreboardPrecisionTests(unittest.TestCase):
         self.assertFalse(row['independent_held_out_confirmation'])
         self.assertIsNone(row['comparator_run_id'])
 
+    def test_unbound_evaluation_claim_is_not_independent_confirmation(self):
+        signature = {
+            'dataset': 'D', 'dataset_version': 'v1', 'split': 'test',
+            'evaluation_protocol': 'fixed', 'metric': 'error',
+            'statistical_unit': 'object', 'budget': {'evaluations': 20},
+        }
+        base = {'id': 'run-1', 'kind': 'experiment', 'status': 'completed',
+                'metrics': {'error': 0.1},
+                'config': {'comparison_signature': signature,
+                           'evaluation_context': {'classification': 'independent_confirmation'}},
+                'verification_status': 'accepted',
+                'numerical_verification': {'ready': True}}
+        unbound, = compare_trials([base], {'metric': 'error'})
+        self.assertEqual(unbound['evaluation_classification'], 'exploratory')
+        self.assertFalse(unbound['held_out_confirmation_eligible'])
+        self.assertFalse(unbound['independent_held_out_confirmation'])
+        bound = {**base, 'config': {**base['config'],
+            'evaluation_protocol_version_id': 'version-1',
+            'evaluation_context': {'protocol_version_id': 'version-1',
+                'classification': 'independent_confirmation'}}}
+        row, = compare_trials([bound], {'metric': 'error'})
+        self.assertEqual(row['evaluation_classification'], 'independent_confirmation')
+        self.assertTrue(row['held_out_confirmation_eligible'])
+        self.assertTrue(row['independent_held_out_confirmation'])
+
 
 if __name__ == '__main__':
     unittest.main()

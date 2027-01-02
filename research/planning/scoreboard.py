@@ -1,6 +1,6 @@
 """Declared measured trial comparison without discarding editable work."""
 import math
-from research.validation.comparability import comparison_declaration, execution_scope_changed, same_declaration
+from research.validation.comparability import comparison_declaration, evaluation_classification, execution_scope_changed, same_declaration, _bound_evaluation_context
 
 def metric_value(metrics,path):
     value=metrics
@@ -38,8 +38,8 @@ def compare_trials(runs,objective):
                    verification_status=verification,numerical_verification=numerical,
                    evidence_label='MEASURED' if run.get('kind')!='agent' or numerical_ready else 'REPORTED')
         changed = execution_scope_changed(run)
-        evaluation = {} if changed else (run.get('config') or {}).get('evaluation_context') or {}
-        classification='adaptive' if evaluation.get('feedback_run_ids') else evaluation.get('classification','exploratory')
+        evaluation = {} if changed else (_bound_evaluation_context(run) or {})
+        classification = evaluation_classification([run])
         row.update(evaluation_context=evaluation,evaluation_classification=classification,
             held_out_confirmation_eligible=classification=='independent_confirmation',
             independent_held_out_confirmation=classification=='independent_confirmation' and verification=='accepted' and numerical_ready)
