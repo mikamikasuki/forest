@@ -36,6 +36,10 @@ def _finite(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _metric_identity(value):
+    return re.sub(r'[^a-z0-9]+', ' ', value.casefold()).strip()
+
+
 def _identity(record):
     return {field: record.get(field) for field in ('dataset', 'method', 'metric', 'condition', 'x')}
 
@@ -247,8 +251,24 @@ def _record_table(block, evidence, spec):
     methods = spec.get('methods', _unique(record['method'] for record in selected))
     datasets = spec.get('datasets', _unique(record['dataset'] for record in selected))
     metric_names = spec.get('metrics', _unique(record['metric'] for record in selected))
-    if set(spec.get('metric_labels', {})) - set(metric_names):
+    metric_labels = spec.get('metric_labels', {})
+    if set(metric_labels) - set(metric_names):
         raise ValueError('Statistical metric labels must identify selected metrics')
+    metric_identities = {}
+    for metric in metric_names:
+        identity = _metric_identity(metric)
+        if identity in metric_identities:
+            raise ValueError('Statistical table metrics must have distinct scientific identities')
+        metric_identities[identity] = metric
+    displayed_identities = {}
+    for metric in metric_names:
+        label = metric_labels.get(metric, metric.replace('_', ' ').capitalize())
+        identity = _metric_identity(label)
+        if identity in metric_identities and metric_identities[identity] != metric:
+            raise ValueError('Statistical metric labels cannot name another selected metric identity')
+        if identity in displayed_identities:
+            raise ValueError('Statistical metric labels must keep every selected metric identity distinct')
+        displayed_identities[identity] = metric
     settings = _unique([record.get('condition'), record.get('x')] for record in selected)
     index = {}
     for record in selected:
@@ -269,7 +289,7 @@ def _record_table(block, evidence, spec):
             if len(definitions) != 1:
                 raise ValueError('A statistical column must preserve metric direction and units')
             direction, unit = next(iter(definitions))
-            title = spec.get('metric_labels', {}).get(metric, metric.replace('_', ' ').capitalize())
+            title = metric_labels.get(metric, metric.replace('_', ' ').capitalize())
             title += ' ↑' if direction == 'higher' else ' ↓'
             if unit:
                 title += ' (' + unit + ')'

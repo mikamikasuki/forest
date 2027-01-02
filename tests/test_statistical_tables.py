@@ -283,3 +283,27 @@ def test_checkpoint_caption_and_note_bind_named_axis_value(tmp_path):
     block = materialize_statistical_tables(draft, evidence)['sections'][0]['blocks'][0]
     assert block['notes'][0] == 'Training data = [[metric:checkpoint0]] examples.'
     assert not any('setting' in note or 'supplied' in note for note in block['notes'])
+
+
+@pytest.mark.parametrize('labels', [
+    {'absolute_error': 'Squared error', 'squared_error': 'Absolute error'},
+    {'absolute_error': 'squared_error'},
+    {'absolute_error': '  SQUARED ERROR '},
+    {'squared_error': 'Absolute_error'},
+    {'absolute_error': 'Error', 'squared_error': 'error'},
+])
+def test_metric_labels_cannot_exchange_or_duplicate_measured_metric_identities(tmp_path, labels):
+    evidence = calculated_evidence(tmp_path, datasets=1)
+    with pytest.raises(ValueError, match='identit'):
+        materialize_statistical_tables(table_draft(evidence, {'metric_labels': labels}), evidence)
+
+
+def test_descriptive_metric_label_keeps_measured_metric_identities_distinct(tmp_path):
+    evidence = calculated_evidence(tmp_path, datasets=1)
+    draft = materialize_statistical_tables(
+        table_draft(evidence, {'metric_labels': {'absolute_error': 'Mean absolute deviation'}}),
+        evidence,
+    )
+    headers = table(draft)['columns']
+    assert 'Mean absolute deviation ↓ (integral units)' in headers
+    assert 'Squared error ↓ (squared integral units)' in headers
