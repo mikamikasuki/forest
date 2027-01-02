@@ -793,6 +793,93 @@ def case_library_title_fallback_requires_unidentified_records(client, app):
     assert len(ok(client.get("/api/library", params={"project_id": other_project["id"]}))) == 2
 
 
+def passage_history(project_id, paper_id):
+    from sqlalchemy import select
+
+    from services.api.db import Session, SourcePassage
+
+    with Session() as session:
+        rows = session.scalars(select(SourcePassage).where(SourcePassage.project_id == project_id))
+        return sorted(
+            (row.revision, row.data["text"]) for row in rows if row.data["paper_id"] == paper_id
+        )
+
+
+def case_agent_reimport_replaces_current_passages(client, app):
+    from research.literature import agent_tools
+    from research.planning import workspace_analysis
+    from services.api.common import project_dir
+    from services.api.db import Project, Session
+
+    pid = create(client)["id"]
+
+    def fetch(identifier, folder):
+        return {
+            "title": "Fixture",
+            "doi": "10.9999/fixture",
+            "passages": [{"id": "p1", "page": 1, "text": identifier}],
+        }
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(agent_tools, "import_identifier", fetch)
+        first = agent_tools.import_source(pid, project_dir(pid), {"identifier": "old"}, "a")
+        second = agent_tools.import_source(pid, project_dir(pid), {"identifier": "new"}, "b")
+
+    paper = first["source"]["id"]
+    assert second["source"]["id"] == paper
+    expected = [{"id": "p1", "page": 1, "text": "new"}]
+    rows = ok(client.get(f"/api/library/{paper}/passages"))
+    assert [row["data"] for row in rows] == [{"paper_id": paper, **expected[0]}]
+    assert agent_tools.read_source(pid, paper)["passages"] == expected
+    with Session() as session:
+        context = workspace_analysis.build_analysis_context(session, session.get(Project, pid))
+    history = context["resources"]["source_passages"]
+    assert sorted((r["revision"], r["status"], r["data"]["text"]) for r in history) == [
+        (0, "historical", "old"),
+        (1, "available", "new"),
+    ]
+    citations, _ = workspace_analysis.retrieve_citations(context, {"literature_sources": []})
+    assert citations[0]["passages"] == expected
+
+
+def case_agent_metadata_refresh_keeps_full_text(client, app):
+    from research.literature import agent_tools
+    from services.api.common import project_dir
+
+    pid = create(client)["id"]
+    pages = [{"id": "p1", "page": 1, "text": "Full page"}]
+
+    def fetch(identifier, folder):
+        passages = {
+            "full_text": pages,
+            "metadata": [],
+            "abstract": [{"id": "abstract", "text": "Summary"}],
+        }
+        return {
+            "title": "Fixture",
+            "doi": "10.9999/fixture",
+            "read_scope": identifier,
+            "passages": passages[identifier],
+            "journal": identifier,
+        }
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(agent_tools, "import_identifier", fetch)
+        first = agent_tools.import_source(pid, project_dir(pid), {"identifier": "full_text"}, "a")
+        paper = first["source"]["id"]
+        path = f"/api/library/{paper}/passages"
+        before = ok(client.get(path))
+        for scope in ("metadata", "abstract"):
+            result = agent_tools.import_source(pid, project_dir(pid), {"identifier": scope}, scope)
+            current = agent_tools.read_source(pid, paper)
+            assert current["passages"] == pages
+            assert current["read_scope"] == result["read_scope"] == "full_text"
+            assert result["passage_count"] == 1
+            assert result["source"]["data"]["journal"] == scope
+            assert ok(client.get(path)) == before
+            assert passage_history(pid, paper) == [(0, "Full page")]
+
+
 def case_agent_import_replay_after_update(client, app):
     from sqlalchemy import select
     from research.literature import agent_tools
@@ -824,7 +911,10 @@ def case_agent_import_replay_after_update(client, app):
         before = ok(client.get(url))
         passages = ok(client.get(url + "/passages"))
         emitted = events()
-        assert len(emitted) == len(passages) == 2
+        assert len(emitted) == 2
+        assert [row["data"]["text"] for row in passages] == ["two"]
+        history = passage_history(pid, first["id"])
+        assert history == [(0, "one"), (1, "two")]
 
         for action in ("a", "a", "b"):
             replay = deliver(action, "one" if action == "a" else "two")
@@ -832,6 +922,7 @@ def case_agent_import_replay_after_update(client, app):
             assert replay["source"]["data"]["passages"][0]["text"] == "two"
         assert ok(client.get(url)) == before
         assert ok(client.get(url + "/passages")) == passages
+        assert passage_history(pid, first["id"]) == history
         assert events() == emitted
         assert calls == ["one", "two"]
         assert deliver("a", "one", create(client)["id"])["source"]["id"] != first["id"]
@@ -887,7 +978,8 @@ def case_agent_import_concurrent_retry(client, app):
             assert len(list(session.scalars(select(Event.id).where(
                 Event.project_id == pid, Event.type == "artifact_available")))) == 1
         assert deliver("retry")["source"]["revision"] == 1
-        assert len(ok(client.get(url + "/passages"))) == 2
+        assert [row["data"]["text"] for row in ok(client.get(url + "/passages"))] == ["retry"]
+        assert passage_history(pid, results[0]["source"]["id"]) == [(0, "concurrent"), (1, "retry")]
 
 
 def case_agent_import_legacy_receipt(client, app):
@@ -966,16 +1058,24 @@ def case_agent_import_stable_identifiers_preserve_sources(client, app):
         assert alpha_update["source"]["id"] == alpha["source"]["id"]
         alpha_passages = [row["data"]["text"] for row in ok(
             client.get(f"/api/library/{alpha['source']['id']}/passages"))]
-        assert alpha_passages == ["AGENT ALPHA", "AGENT ALPHA UPDATE"]
+        assert alpha_passages == ["AGENT ALPHA UPDATE"]
+        assert passage_history(project["id"], alpha["source"]["id"]) == [
+            (0, "AGENT ALPHA"),
+            (1, "AGENT ALPHA UPDATE"),
+        ]
         assert "AGENT BETA" not in alpha_passages
 
         arxiv_v1 = import_agent(project["id"], "arxiv-v1", "agent-arxiv-v1")
         arxiv_v2 = import_agent(project["id"], "arxiv-v2", "agent-arxiv-v2")
         assert arxiv_v2["source"]["id"] == arxiv_v1["source"]["id"]
-        assert [row["data"]["text"] for row in ok(
-            client.get(f"/api/library/{arxiv_v1['source']['id']}/passages"))] == [
-                "AGENT ARXIV V1", "AGENT ARXIV V2"
-            ]
+        assert [
+            row["data"]["text"]
+            for row in ok(client.get(f"/api/library/{arxiv_v1['source']['id']}/passages"))
+        ] == ["AGENT ARXIV V2"]
+        assert passage_history(project["id"], arxiv_v1["source"]["id"]) == [
+            (0, "AGENT ARXIV V1"),
+            (1, "AGENT ARXIV V2"),
+        ]
 
         title_only = import_agent(project["id"], "title-only", "agent-title-only")
         title_repeat = import_agent(project["id"], "title-only-repeat", "agent-title-repeat")

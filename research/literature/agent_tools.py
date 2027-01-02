@@ -28,6 +28,40 @@ def _replay_import(session,project_id,action_id):
     return {'source':asdict(source),'replayed':True,'exit_code':0}
 
 
+def _refresh_source(session, source, record):
+    previous = source.data
+    scope = previous.get('read_scope') or previous.get('reading_scope')
+    incoming = record.get('read_scope')
+    # A bibliographic refresh can update the citation without replacing a PDF.
+    if (
+        previous.get('passages')
+        and not record.get('pdf_path')
+        and incoming in ('metadata', 'abstract')
+        and (scope in ('full_text', 'fulltext') or not record.get('passages'))
+    ):
+        retained = previous['passages']
+        if record.get('acceptance_url'):
+            retained = [p for p in retained if p.get('id') != 'acceptance-record']
+            retained += [p for p in record['passages'] if p.get('id') == 'acceptance-record']
+        record = {**record, 'passages': retained, 'read_scope': scope}
+
+    updated = {**previous, **record}
+    source.revision += 1
+    source.data = updated
+    if updated.get('passages') == previous.get('passages'):
+        return []
+
+    # Keep the original rows and their import revisions for historical evidence.
+    current = select(SourcePassage).where(
+        SourcePassage.project_id == source.project_id,
+        SourcePassage.data['paper_id'].as_string() == source.id,
+        SourcePassage.status == 'available',
+    )
+    for row in session.scalars(current):
+        row.status = 'historical'
+    return updated.get('passages', [])
+
+
 def import_source(project_id,workspace,arguments,action_id):
     """Retain observed PDF/pages and final-proceedings provenance, not a claim."""
     if not isinstance(action_id,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,160}',action_id):
@@ -109,15 +143,29 @@ def import_source(project_id,workspace,arguments,action_id):
         ) if matches_publication(record,candidate.data,candidate.title)),None)
         if source is None:
             source=SourcePaper(project_id=project_id,title=record['title'],data=record,status='available');session.add(source);session.flush()
+            passages = source.data.get('passages', [])
         else:
-            source.data={**source.data,**record};source.revision+=1
-        for passage in record.get('passages',[]):
-            session.add(SourcePassage(project_id=project_id,title=source.title,data={'paper_id':source.id,**passage},status='available'))
+            passages = _refresh_source(session, source, record)
+        for passage in passages:
+            session.add(
+                SourcePassage(
+                    project_id=project_id,
+                    title=source.title,
+                    data={**passage, 'paper_id': source.id},
+                    revision=source.revision,
+                    status='available',
+                )
+            )
         session.add(LiteratureImportReceipt(project_id=project_id,action_id=action_id,source_id=source.id))
         emit(session,project_id,'artifact_available',{'kind':'library','id':source.id})
         result=asdict(source)
-    return {'source':result,'read_scope':record.get('read_scope'),'passage_count':len(record.get('passages',[])),
-            'verification_scope':'Actual imported material and observed official page; a decision must be read before labeling the paper accepted.','exit_code':0}
+    return {
+        'source': result,
+        'read_scope': result['data'].get('read_scope'),
+        'passage_count': len(result['data'].get('passages', [])),
+        'verification_scope': 'Actual imported material and observed official page; a decision must be read before labeling the paper accepted.',
+        'exit_code': 0,
+    }
 
 
 def _citation_metadata(source):
