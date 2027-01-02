@@ -660,7 +660,7 @@ def project_export(s,p,selection=None):
     task_records={f"{run['output_path']}/{name}" for run in runs if run.get('output_path')
                   for name in ('task_config.json','agent_job_bindings.json')}
     with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
-        z.writestr('forest-project.json',json.dumps(payload,ensure_ascii=False,indent=2))
+        origins=project_file_origins(s,p.id)
         for parts in sorted(bases):
             base=root.joinpath(*parts)
             if not base.parent.is_symlink() and not base.is_symlink() and base.is_dir() and not any(base.iterdir()):
@@ -681,7 +681,7 @@ def project_export(s,p,selection=None):
                     # An unreadable record is left out.
                     try: record=json.loads(f.read_text())
                     except (ValueError,UnicodeDecodeError): continue
-                    z.writestr('files/'+rel,json.dumps(_without_task_environment(record,f.name=='task_config.json'),
+                    z.writestr('files/'+relative.as_posix(),json.dumps(_without_task_environment(record,f.name=='task_config.json'),
                                                        ensure_ascii=False,indent=2))
                     continue
                 z.write(f,'files/'+rel)
@@ -697,7 +697,11 @@ def project_export(s,p,selection=None):
                         'Repair or remove this file, or select other paths to export.',
                     )
                 if isinstance(value,dict): value.pop('provider_snapshot',None); value.pop('credential_ref',None)
-                z.writestr('files/'+rel,json.dumps(value))
+                z.writestr('files/'+relative.as_posix(),json.dumps(value))
+        # A filtered export must not disclose paths of excluded or deleted files.
+        exported=set(z.namelist())
+        payload['file_origins']={path:origin for path,origin in origins.items() if 'files/'+path in exported}
+        z.writestr('forest-project.json',json.dumps(payload,ensure_ascii=False,indent=2))
     _require_importable(z)
     return out.getvalue()
 @router.post('/api/projects/{ident}/export')
@@ -773,9 +777,14 @@ async def import_project(file:UploadFile=File(...)):
     # Multiple archive members must not resolve to one destination; the later
     # write would silently replace the first. Reject before creating a project.
     from services.api.archive_paths import case_collision
-    colliding = case_collision(
+    file_paths = [
         info.filename[6:] for info in member_infos
-        if info.filename.startswith('files/') and not info.is_dir())
+        if info.filename.startswith('files/') and not info.is_dir()]
+    file_origins = manifest.get('file_origins', {})
+    if (not isinstance(file_origins, dict) or not file_origins.keys() <= set(file_paths)
+            or any(origin not in TRANSFER_FILE_ORIGINS for origin in file_origins.values())):
+        error('INVALID_ARCHIVE', 'Invalid workspace file origin', 422)
+    colliding = case_collision(file_paths)
     if colliding:
         error('INVALID_ARCHIVE',
               f'Archive contains members that target the same destination: {colliding[0]!r} and {colliding[1]!r}')
@@ -845,6 +854,7 @@ async def import_project(file:UploadFile=File(...)):
                     RuntimeError, ValueError, zlib.error):
                 error('INVALID_ARCHIVE','Archive contains a corrupt or unreadable file member')
             dest=safe_path(root,remap(info.filename[6:])); dest.parent.mkdir(parents=True,exist_ok=True); dest.write_bytes(contents)
+            copy_file_origin(s,p.id,root,dest,file_origins.get(info.filename[6:]))
         # Only an explicit directory member for a graph-owned merge base
         # can restore an empty ancestor. Older ZIPs without one stay two-way.
         base_markers={'files/'+'/'.join(parts)+'/': '/'.join(parts)

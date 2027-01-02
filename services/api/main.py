@@ -267,12 +267,16 @@ def duplicate_project(ident:str):
         for node in graph['nodes']:
             node['config']=relocate_permission_config(node_configs[node['id']],node['config'],destination,source_root,remap)
         import_origins(destination,origins,remap,source_root)
+        file_origins=project_file_origins(s,p.id)
         for path in source.rglob('*'):
             if path.is_symlink() or '.forest-interventions' in path.relative_to(source).parts: continue
             relative=path.relative_to(source).as_posix()
             target=safe_path(destination,remap(relative))
             if path.is_dir(): target.mkdir(parents=True,exist_ok=True)
-            elif path.is_file(): target.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(path,target)
+            elif path.is_file():
+                target.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copy2(path,target)
+                copy_file_origin(s,new.id,destination,target,file_origins.get(relative))
         save_graph(s,new,graph,historical=True)
         for key,rows in resources.items():
             model=RESOURCE_MODELS[key]
