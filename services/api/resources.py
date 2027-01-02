@@ -752,6 +752,9 @@ def install_resource_routes(name,model):
                 inputs = _library_key_inputs(s, r.project_id)
                 keys, used = _library_citation_keys(inputs)
                 previous_pdf = _effective_library_pdf(r.project_id, r.data)
+                passages_edited = body.get('replace_data') is True or (
+                    isinstance(body.get('data'), dict) and 'passages' in body['data']
+                )
             invalidated_figure=False
             if 'title' in body: r.title=body['title']
             if 'data' in body:
@@ -793,6 +796,19 @@ def install_resource_routes(name,model):
                     used.discard(key.casefold())
                     key = unique_citation_key(requested, used)
                 r.data = _library_data(r.data, r.title, key)
+                if passages_edited:
+                    # The passages endpoint prefers normalized rows. Keep those
+                    # rows in sync when the source metadata edits passages so it
+                    # never serves contradictory old text for the same passage.
+                    for passage in s.scalars(select(SourcePassage).where(
+                        SourcePassage.project_id==r.project_id
+                    )):
+                        if passage.data.get('paper_id')==ident:
+                            s.delete(passage)
+                    passages = r.data.get('passages', [])
+                    for passage in passages if isinstance(passages, list) else []:
+                        s.add(SourcePassage(project_id=r.project_id,title=r.title,
+                                            data={'paper_id':r.id,**passage},status='available'))
                 updated_inputs = [(row_id, r.data if row_id == ident else data) for row_id, data in inputs]
                 _preserve_library_keys(s, r.project_id, keys, updated_inputs, ident)
             if 'status' in body: r.status=body['status']
