@@ -597,12 +597,16 @@ def cleanup(body:dict=Body(...)):
             project=_lock_project(s,project_id)
             if not project_scope or project_id==project_scope:
                 # Enqueue uses the same project lock when selecting and recording input runs.
-                pinned_run_ids = {
-                    run_id
-                    for dependencies in s.scalars(select(TaskRun.dependencies).where(
-                        TaskRun.project_id == project_id, TaskRun.status.in_(ACTIVE)))
-                    for run_id in dependencies
-                }
+                pinned_run_ids = set()
+                for active_run in s.scalars(select(TaskRun).where(
+                        TaskRun.project_id == project_id, TaskRun.status.in_(ACTIVE))):
+                    pinned_run_ids.update(active_run.dependencies or [])
+                    contract = (active_run.config or {}).get('acceptance_contract')
+                    confirmation_ids = contract.get('confirmation_run_ids') if isinstance(contract, dict) else None
+                    if isinstance(confirmation_ids, list):
+                        pinned_run_ids.update(
+                            run_id for run_id in confirmation_ids if isinstance(run_id, str)
+                        )
                 removed_paths = {}
                 for run in s.scalars(select(TaskRun).where(TaskRun.project_id==project_id,
                         TaskRun.finished_at<cutoff,TaskRun.status.in_(TERMINAL)).with_for_update()):
