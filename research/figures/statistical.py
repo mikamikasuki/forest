@@ -25,6 +25,10 @@ NUMERIC_FIELDS = ('estimate', 'sd', 'se', 'ci_low', 'ci_high', 'n_units', 'n_see
                   'improvement', 'n_pairs', 'p_value', 'adjusted_p', 'confidence')
 
 
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def _key(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
@@ -49,9 +53,11 @@ def validate_statistical_data(data):
             if value is None:
                 continue
             reference = record.get('refs', {}).get(field)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            if not _finite(value):
                 raise ValueError('Statistical plotting values must be finite numbers')
-            if reference not in bindings or bindings[reference]['value'] != value:
+            bound = bindings.get(reference)
+            bound_value = bound.get('value') if isinstance(bound, dict) else None
+            if reference not in bindings or not _finite(bound_value) or bound_value != value:
                 raise ValueError('Statistical plot value does not match its analysis binding: ' + str(identifier) + '/' + field)
             identity = bindings[reference].get('statistical_identity')
             if isinstance(identity, dict):
