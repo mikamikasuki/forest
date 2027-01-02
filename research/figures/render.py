@@ -288,10 +288,17 @@ def render_figure(output_dir, data, style=None, kind="bar"):
         if not np.isfinite(measured).all().all() or (measured[lower] > measured[metric]).any() or (measured[upper] < measured[metric]).any():
             plt.close(fig); raise ValueError('Forest intervals must be finite and contain their observed estimate')
         y = np.arange(len(frame))
-        for i, row in frame.reset_index(drop=True).iterrows():
-            color = palette[list(frame.method.unique()).index(row['method']) % len(palette)]
-            ax.errorbar(row[metric], i, xerr=[[row[metric]-row[lower]], [row[upper]-row[metric]]], fmt='o', color=color, capsize=3)
-        ax.set_yticks(y, [str(row['dataset']) + ' / ' + style.get('labels', {}).get(row['method'], str(row['method'])) for _, row in frame.iterrows()])
+        # Use the same numeric values for validation and drawing. Factorize
+        # once in encounter order so repeated methods keep their color.
+        codes, _ = pd.factorize(frame['method'], sort=False, use_na_sentinel=False)
+        labels = []
+        aliases = style.get('labels', {})
+        for i, (estimate, lo, hi) in enumerate(measured.itertuples(index=False, name=None)):
+            color = palette[codes[i] % len(palette)]
+            ax.errorbar(estimate, i, xerr=[[estimate - lo], [hi - estimate]], fmt='o', color=color, capsize=3)
+        for dataset, method in zip(frame['dataset'], frame['method']):
+            labels.append(str(dataset) + ' / ' + aliases.get(method, str(method)))
+        ax.set_yticks(y, labels)
         ax.invert_yaxis()
         ax.set_xlabel(style.get('xlabel', metric.replace('_', ' ').title() + (' (' + str(style['unit']) + ')' if style.get('unit') else '')))
         if 'reference' in style:
