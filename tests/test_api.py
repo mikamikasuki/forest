@@ -1046,6 +1046,58 @@ def case_agent_local_pdf_does_not_inherit_unrelated_acceptance_title(client, app
         patch.undo()
 
 
+def case_node_config_boolean_number_edits(client, app):
+    project = create(client)
+    config = {"kind": "command", "command": ["echo", "fixture"], "parameters": {"mode": True}}
+    node = add_node(client, project, config=config)
+    url = f"/api/nodes/{node['id']}"
+
+    def check(previous, expected):
+        saved = ok(client.get(url))
+        value = saved["config"]["parameters"]["mode"]
+        assert type(value) is type(expected) and value == expected
+        assert saved["config"]["command"] == config["command"]
+        assert saved["revision"] > previous["revision"]
+        return saved
+
+    ok(client.patch(url, json={"config": {"parameters": {"mode": 1}}}))
+    numeric = check(node, 1)
+    ok(client.patch(url, json={"config": {"parameters": {"mode": 1}}}))
+    assert ok(client.get(url))["revision"] == numeric["revision"]
+    ok(client.patch(url, json={"config": {**numeric["config"], "parameters": {"mode": True}}}))
+    boolean = check(numeric, True)
+    ok(command(client, project, "undo"))
+    undone = check(boolean, 1)
+    ok(command(client, project, "redo"))
+    check(undone, True)
+
+
+def case_graph_replay_distinguishes_booleans_from_numbers(client, app):
+    project = create(client)
+    node = add_node(client, project)
+    url = f"/api/projects/{project['id']}/graph/commands"
+    params = {"setting": True, "options": [False, 1]}
+    request = {
+        "request_id": "edit-settings", "expected_revision": graph(client, project)["revision"],
+        "operation": "edit_node", "targets": [node["id"]],
+        "params": {"config": {"parameters": params}},
+    }
+    first = ok(client.post(url, json=request))
+    revision = graph(client, project)["revision"]
+    # Object order and equivalent JSON numbers do not change intent.
+    request["params"]["config"]["parameters"] = {"options": [False, 1.0], "setting": True}
+    replay = ok(client.post(url, json=request))
+    assert replay["intervention"]["id"] == first["intervention"]["id"]
+    for changed in ({"setting": 1}, {"options": [0, 1]}, {"options": [False, True]}):
+        request["params"]["config"]["parameters"] = {**params, **changed}
+        conflict = client.post(url, json=request)
+        assert conflict.status_code == 409
+        assert conflict.json()["detail"]["code"] == "REQUEST_ID_CONFLICT"
+    assert graph(client, project)["revision"] == revision
+    saved = ok(client.get(f"/api/nodes/{node['id']}"))["config"]["parameters"]
+    assert saved["setting"] is True and saved["options"][0] is False
+
+
 def case_graph_receipts_cycles_and_schema(client, app):
     p = create(client)
     path = f"/api/projects/{p['id']}/graph/commands"

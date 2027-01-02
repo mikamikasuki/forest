@@ -146,6 +146,26 @@ def validate_graph(graph):
     topological_order(graph)
 
 
+def json_equal(left, right):
+    """Compare JSON values without treating booleans as the numbers 0 and 1."""
+    if left is right:
+        return True
+    if isinstance(left, bool) or isinstance(right, bool):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(json_equal(v, right[k]) for k, v in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(json_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _node_field_changed(key, before, after, *, merged=None):
+    if key == "config":
+        # A partial configuration patch is compared against the effective config.
+        return not json_equal(before.get(key), (merged if merged is not None else after).get(key))
+    return before.get(key) != after.get(key)
+
+
 def _deep_merge(original, patch):
     result = deepcopy(original)
     for key, value in patch.items():
@@ -483,11 +503,12 @@ class GraphCommandService:
                     node_patch["position"] = deepcopy(positions[target])
                 if params.get('stop_current_run') and node.get('execution_status') in {"queued", "running", "pausing", "paused", "waiting", "waiting_input", "budget_exhausted"}:
                     actions.append({'action':'cancel_current_run','node_id':target,'run_id':node.get('last_run_id')})
-                changed_fields = {k for k in node_patch if node_patch[k] != node.get(k)}
+                merged = _deep_merge(node, node_patch)
+                changed_fields = {k for k in node_patch if _node_field_changed(k, node, node_patch, merged=merged)}
                 if not changed_fields:
                     continue
                 category = self._category(node, node_patch, changed_fields)
-                node.update(_deep_merge(node, node_patch))
+                node.update(merged)
                 changed(node, category)
                 if node.get("execution_status") in {"queued", "running", "pausing", "paused", "waiting", "waiting_input", "budget_exhausted"} and category not in {"layout", "display"}:
                     node["edited_during_run"] = True
@@ -802,7 +823,8 @@ class GraphCommandService:
             for n in graph["nodes"]:
                 if n["id"] in current_nodes:
                     current = current_nodes[n["id"]]
-                    fields = {key for key in set(n) | set(current) if key not in ignored and n.get(key) != current.get(key)}
+                    fields = {key for key in set(n) | set(current)
+                              if key not in ignored and _node_field_changed(key, current, n)}
                     category = self._category(current, {key: n.get(key) for key in fields}, fields) if fields else "display"
                     if fields:
                         changes.append({"id": n["id"], "category": category, "reason": "Restored editable content; external effects remain unchanged"})
