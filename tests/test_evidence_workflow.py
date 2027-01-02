@@ -35,6 +35,37 @@ json.dump({'integral':integral,'error':abs(integral-2),'intervals':n},open('metr
     return collect_evidence([{'id': 'integration-run', 'status': 'completed', 'directory': str(folder)}])
 
 
+def test_claims_resolve_original_passage_ids_and_prioritize_referenced_passages(tmp_path):
+    evidence = computed_evidence(tmp_path)
+    run = {'id': 'integration-run', 'status': 'completed', 'directory': evidence['runs'][0]['directory']}
+    source = {'id': 'paper1', 'title': 'Fixture paper', 'data': {'passages': [
+        {'id': 'original-1', 'page': 1, 'text': 'A measured statement'}]}}
+    claim = {'id': 'claim1', 'statement': 'Claim', 'scope': 'fixture', 'evidence_label': 'REPORTED',
+             'supporting_evidence': [{'source_id': 'paper1', 'passage_id': 'original-1'}]}
+    collected = collect_evidence([run], sources=[source], claims=[claim])
+    passage = collected['sources'][0]['passages'][0]
+    assert passage['id'] == 'paper1:p0'
+    assert passage['locator']['id'] == 'original-1'
+    assert collected['claims'][0]['supporting_evidence'] == ['paper1:p0']
+
+    many_source = {'id': 'paper-many', 'title': 'Many passages', 'data': {'passages': [
+        {'id': f'original-{i}', 'page': i + 1, 'text': f'Passage {i} ' + 'x' * 1600}
+        for i in range(10)]}}
+    many_claim = {**claim, 'supporting_evidence': [
+        {'source_id': 'paper-many', 'passage_id': 'original-9'}]}
+    collected = collect_evidence([run], sources=[many_source], claims=[many_claim])
+    passages = collected['sources'][0]['passages']
+    assert sum(len(item['text']) for item in passages) <= 6000
+    assert any(item['locator'].get('id') == 'original-9' and item['locator'].get('page') == 10
+               for item in passages)
+    assert collected['claims'][0]['supporting_evidence'] == ['paper-many:p9']
+    assert [item['id'] for item in passages] == sorted(item['id'] for item in passages)
+
+    with pytest.raises(ValueError, match='unavailable evidence original-missing'):
+        collect_evidence([run], sources=[source], claims=[{**claim, 'supporting_evidence': [
+            {'source_id': 'paper1', 'passage_id': 'original-missing'}]}])
+
+
 def authored_draft():
     return {'title': 'Midpoint quadrature of a sine integral',
             'abstract': 'Midpoint integration gives [[metric:m0]] for the sine integral on its positive half period.',
