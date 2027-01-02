@@ -516,6 +516,28 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
     ) or len(set(analysis_ids)) < 2)
     if not analysis_valid:
         gap('independent_analysis', 'List at least two distinct completed analysis runs.', 'Analyst')
+    def _lineage(rid):
+        seen, pending = set(), [rid]
+        while pending:
+            current = pending.pop()
+            if current in seen or not isinstance(current, str):
+                continue
+            seen.add(current)
+            row = run_by_id.get(current, {})
+            config = row.get('config') if isinstance(row.get('config'), dict) else {}
+            metrics = row.get('metrics') if isinstance(row.get('metrics'), dict) else {}
+            provenance = metrics.get('input_provenance') if isinstance(metrics.get('input_provenance'), dict) else {}
+            refs = [*row.get('dependencies', []), *config.get('run_ids', []),
+                    provenance.get('source_run_id')]
+            pending.extend(ref for ref in refs if isinstance(ref, str))
+        return seen
+    analysis_lineage = {}
+    if measured_runs:
+        for rid in dict.fromkeys(analysis_ids):
+            if isinstance(rid, str) and completed(rid):
+                analysis_lineage[rid] = bool((_lineage(rid) - {rid}) & measured_runs)
+                if not analysis_lineage[rid]:
+                    gap('unbound_analysis', f"Analysis run {rid} does not bind any measured experiment run through execution lineage or source-bound receipt.", 'Analyst')
     assessments={}
     for item in array('analysis_assessments'):
         scope=item.get('scope') if isinstance(item,dict) else None
@@ -549,9 +571,15 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
             continue
         if not analysis_valid:
             continue
-        agreements,conflicts,unverified,separate=[],[],[],[]
+        if measured_runs and not analysis_lineage.get(selected):
+            gap('independent_analysis', f"Primary statistic on run {selected} lacks measured input lineage.", 'Analyst')
+            continue
+        agreements,conflicts,unverified,separate,unbound=[],[],[],[],[]
         for rid in dict.fromkeys(analysis_ids):
             if rid==selected:
+                continue
+            if measured_runs and not analysis_lineage.get(rid):
+                unbound.append(rid)
                 continue
             assessment=assessments.get((selected,rid))
             if assessment and assessment[0]=='distinct_scope':
@@ -577,6 +605,8 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
         if not agreements:
             if conflicts:
                 reason='contradictory secondary analysis run(s): '+', '.join(rid for rid,_,_ in conflicts)
+            elif unbound:
+                reason='analysis run(s) not bound to measured input evidence: '+', '.join(unbound)
             elif unverified:
                 reason='different quantity or unrelated secondary run(s) without matching metric pointers: '+', '.join(unverified)
             elif separate:

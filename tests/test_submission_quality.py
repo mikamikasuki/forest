@@ -616,3 +616,27 @@ def test_repeated_source_id_stays_unverified_rather_than_an_alias(tmp_path):
     assert audit['counts']['accepted_papers'] == 15
     assert _alias_reports(audit) == []
     assert any(gap['code'] == 'unverified_peer' and 'fixture-peer-0' in gap['finding'] for gap in audit['gaps'])
+
+
+def test_matching_analysis_runs_must_bind_measured_execution_lineage(tmp_path):
+    runs, manifest = _measured_cell_fixture(tmp_path, ['u1', 'u2'])
+    stats = {'improvement': 0.2, 'ci_low': 0.1, 'ci_high': 0.3}
+    analyses = analysis_runs(tmp_path, {'analysis-a': stats, 'analysis-b': dict(stats)})
+    runs += analyses
+    manifest = {
+        **manifest,
+        'analysis_run_ids': ['analysis-a', 'analysis-b'],
+        'statistics': [{'analysis_run_id': 'analysis-a', 'effect': 0.2, 'ci_low': 0.1, 'ci_high': 0.3}],
+    }
+
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+    codes = {gap['code'] for gap in audit['gaps']}
+    assert 'unbound_analysis' in codes
+    assert 'independent_analysis' in codes
+
+    for run in analyses:
+        run['dependencies'] = ['exp-1']
+    audit = assess_submission(tmp_path, runs=runs, manifest=manifest)
+    codes = {gap['code'] for gap in audit['gaps']}
+    assert 'unbound_analysis' not in codes
+    assert 'independent_analysis' not in codes

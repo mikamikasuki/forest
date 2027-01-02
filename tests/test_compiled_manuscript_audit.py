@@ -53,8 +53,8 @@ def readiness_inputs(root):
     stats = {'improvement': .2, 'ci_low': .1, 'ci_high': .3}
     runs = [
         {'id': 'measure', 'kind': 'experiment', 'output_path': 'runs/measure'},
-        {'id': 'analysis', 'kind': 'analysis', 'output_path': 'runs/analysis', 'metrics': stats},
-        {'id': 'replication', 'kind': 'analysis', 'output_path': 'runs/replication', 'metrics': stats},
+        {'id': 'analysis', 'kind': 'analysis', 'output_path': 'runs/analysis', 'metrics': stats, 'dependencies': ['measure']},
+        {'id': 'replication', 'kind': 'analysis', 'output_path': 'runs/replication', 'metrics': stats, 'dependencies': ['measure']},
         {'id': 'review', 'kind': 'agent', 'output_path': 'runs/review', 'config': {'role': 'Submission Reviewer'}},
         {'id': 'compile', 'kind': 'paper_compile', 'output_path': 'runs/compile'},
     ]
