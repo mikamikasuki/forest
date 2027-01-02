@@ -423,6 +423,36 @@ def csv_check(kind='csv_coverage', **options):
                          {'dataset': 'D', 'seed': 0, 'subject': 'p2', 'method': 'A'}], **options}
 
 
+def test_csv_integrity_rejects_whitespace_only_unit_ids(workspaces):
+    producer, verifier = workspaces
+    source = producer / 'observations.csv'
+    check = csv_check(kind='csv_integrity', required_columns=['id', 'score'],
+                      unique_by=['id'], numeric_columns=['score'], expected=None)
+    source.write_text('id,score\n ,0.2\n\t,0.3\n')
+    result = check_contract(contract(check), producer, verifier)
+    assert result['verification_status'] == 'rejected'
+    assert result['checks'][0]['unique_units'] == 0
+    assert result['checks'][0]['issues'] == [
+        {'check': 'nonempty_required_value', 'row': i, 'column': 'id'} for i in (0, 1)
+    ]
+
+    # A nonblank identifier retains its exact spelling.
+    source.write_text('id,score\na,0.2\n a ,0.3\n')
+    assert check_contract(contract(check), producer, verifier)['verification_status'] == 'accepted'
+
+
+def test_csv_coverage_excludes_incomplete_composite_identity(workspaces):
+    producer, verifier = workspaces
+    (producer / 'observations.csv').write_text('dataset,seed,subject,method,score\nD,0,p1,A,.2\nD,0,  ,A,.4\n')
+    result = check_contract(contract(csv_check()), producer, verifier)
+    assert result['verification_status'] == 'rejected'
+    report = result['checks'][0]
+    assert report['unique_units'] == 1
+    assert report['missing'] == [csv_check()['expected'][1]]
+    assert report['unexpected'] == []
+    assert {'check': 'nonempty_required_value', 'row': 1, 'column': 'subject'} in report['issues']
+
+
 def test_csv_checks_actual_composite_units_and_full_expected_matrix(workspaces):
     producer, verifier = workspaces
     (producer / 'observations.csv').write_text('dataset,seed,subject,method,score\nD,0,p1,A,.2\nD,0,p2,A,.4\n')
