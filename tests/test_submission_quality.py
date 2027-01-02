@@ -228,6 +228,53 @@ def effectiveness_fixture(tmp_path, *, candidate='A', baselines=('A',), ablation
     return runs, manifest
 
 
+def _conflicting_measured_cells_fixture(tmp_path):
+    runs = []
+    for name, rows in (
+        ('short', ['D,A,1,S,u1,0.9', 'D,B,1,S,u1,0.1']),
+        ('complete', ['D,A,1,S,u1,0.1', 'D,A,1,S,u2,0.1', 'D,B,1,S,u1,0.1', 'D,B,1,S,u2,0.1']),
+    ):
+        output = tmp_path / 'runs' / name
+        workspace = output / 'workspace'
+        workspace.mkdir(parents=True)
+        attempt_id = name + '-attempt'
+        (output / 'result.json').write_text(json.dumps({'status': 'completed', 'attempt_id': attempt_id}))
+        (workspace / 'raw.csv').write_text('dataset,method,seed,study,unit_id,score\n' + '\n'.join(rows) + '\n')
+        runs.append({
+            'id': name, 'kind': 'experiment', 'status': 'completed',
+            'output_path': 'runs/' + name, 'config': {'execution_attempt': {'id': attempt_id}},
+            'metrics': {},
+        })
+    manifest = {
+        'datasets': [{'id': 'D', 'sample_size': 2}],
+        'baselines': [{'id': 'B'}],
+        'candidate': 'A',
+        'seeds': [1],
+        'studies': [{'id': 'S', 'argumentative_duty': 'effectiveness'}],
+        'measured_cells': [
+            {'dataset': 'D', 'method': 'A', 'seed': 1, 'study': 'S', 'run_id': name, 'raw_path': 'raw.csv'}
+            for name in ('short', 'complete')
+        ],
+    }
+    return runs, manifest
+
+
+def test_conflicting_duplicate_measured_cells_are_rejected_order_independently(tmp_path):
+    forward_runs, forward_manifest = _conflicting_measured_cells_fixture(tmp_path / 'forward')
+    reverse_runs, reverse_manifest = _conflicting_measured_cells_fixture(tmp_path / 'reverse')
+    reverse_manifest['measured_cells'].reverse()
+
+    forward = assess_submission(tmp_path / 'forward', runs=forward_runs, manifest=forward_manifest)
+    reverse = assess_submission(tmp_path / 'reverse', runs=reverse_runs, manifest=reverse_manifest)
+
+    forward_codes = sorted(gap['code'] for gap in forward['gaps'])
+    reverse_codes = sorted(gap['code'] for gap in reverse['gaps'])
+    assert forward_codes == reverse_codes
+    assert 'ambiguous_measured_cell' in forward_codes
+    assert 'insufficient_real_data' not in forward_codes
+    assert forward['counts']['measured_cells'] == reverse['counts']['measured_cells'] == 1
+
+
 @pytest.mark.parametrize('blank_id', ['', '   '])
 def test_blank_observation_identity_is_rejected(tmp_path, blank_id):
     runs, manifest = _measured_cell_fixture(tmp_path, [blank_id, 's2'])

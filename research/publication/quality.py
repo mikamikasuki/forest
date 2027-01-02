@@ -438,6 +438,8 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
     measured_runs = set()
     units = {}
     raw_cache = {}
+    cell_evidence = {}
+    conflicted_cells = set()
     for cell in array('measured_cells'):
         try:
             rid = cell['run_id']; run = run_by_id.get(rid, {})
@@ -469,10 +471,21 @@ def assess_submission(root, profile=None, *, sources=(), runs=(), manifest=None)
                     continue
             if not numeric:
                 raise ValueError('No finite numeric observations')
+            evidence = (rid, str(raw))
+            previous = cell_evidence.setdefault(key, evidence)
             observed.add(key); measured_runs.add(rid)
-            units[key] = len(identity)
+            if previous != evidence:
+                conflicted_cells.add(key)
+                units.pop(key, None)
+            elif key not in conflicted_cells:
+                units[key] = len(identity)
         except (KeyError, TypeError, ValueError, OSError) as exc:
             gap('unmeasured_cell', str(exc) + ': ' + str(cell), 'Experimenter')
+    if conflicted_cells:
+        labels = ', '.join('/'.join(map(str, key)) for key in sorted(conflicted_cells, key=str))
+        gap('ambiguous_measured_cell',
+            f"{len(conflicted_cells)} measured cell(s) have conflicting duplicate records; choose one run/artifact or declare an explicit aggregation: {labels}.",
+            'Experimenter')
     methods = {x['id'] for x in baselines} | {manifest.get('candidate')}
     expected_cells=set()
     dataset_ids={d['id'] for d in datasets}
