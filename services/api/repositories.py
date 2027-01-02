@@ -14,6 +14,19 @@ from .db import Session, TaskRun, asdict
 router = APIRouter()
 
 
+def _repository_record(data):
+    if not isinstance(data, dict):
+        raise ValueError('Invalid manifest object')
+    spec = normalize_repository({'url': data.get('url'),
+        'ref': data.get('requested_ref'), 'directory': data.get('directory'),
+        'transport': data.get('transport')})
+    commit = data.get('commit')
+    if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit):
+        raise ValueError('Invalid source commit')
+    return {'url': spec['url'], 'requested_ref': spec['ref'],
+        'commit': commit, 'directory': spec['directory'], 'transport': spec['transport']}
+
+
 @router.post('/api/projects/{ident}/repositories/clone')
 def clone_repository(ident: str, body: dict = Body(...)):
     """Validate an input and enqueue work; Git/network calls happen in a worker."""
@@ -51,6 +64,40 @@ def repository_manifest(ident: str):
         if not run.output_path:
             return response
         folder = safe_path(project_dir(run.project_id), run.output_path)
+        resource = getattr(run, 'resource', None)
+        metrics = getattr(run, 'metrics', None)
+        if isinstance(resource, dict) and 'repository_source' in resource:
+            try:
+                source = resource['repository_source']
+                response['repository'] = None if source is None else _repository_record(source)
+            except (OSError, UnicodeError, ValueError, TypeError, RepositoryError):
+                error('INVALID_REPOSITORY_MANIFEST', 'The saved repository manifest is invalid', 422)
+            return response
+        if isinstance(metrics, dict) and 'repository_source' in metrics:
+            try:
+                source = metrics['repository_source']
+                response['repository'] = None if source is None else _repository_record(source)
+            except (OSError, UnicodeError, ValueError, TypeError, RepositoryError):
+                error('INVALID_REPOSITORY_MANIFEST', 'The saved repository manifest is invalid', 422)
+            return response
+        receipt = safe_path(folder, 'result.json')
+        if receipt.exists():
+            # The worker owns result.json and writes the runner's prepared
+            # source into its metrics. A task can write ../repository.json
+            # from its workspace, so that file is not authoritative once the
+            # runner has produced its own receipt.
+            try:
+                if not receipt.is_file() or receipt.stat().st_size > 16 * 1024 * 1024:
+                    raise ValueError('Invalid result receipt')
+                data = json.loads(receipt.read_text(encoding='utf-8'))
+                if not isinstance(data, dict):
+                    raise ValueError('Invalid result receipt')
+                metrics = data.get('metrics')
+                source = metrics.get('repository_source') if isinstance(metrics, dict) else None
+                response['repository'] = None if source is None else _repository_record(source)
+            except (OSError, UnicodeError, ValueError, TypeError, RepositoryError):
+                error('INVALID_REPOSITORY_MANIFEST', 'The saved repository manifest is invalid', 422)
+            return response
         manifest = safe_path(folder, 'repository.json')
         if not manifest.exists():
             return response
@@ -58,16 +105,7 @@ def repository_manifest(ident: str):
             if not manifest.is_file() or manifest.stat().st_size > 65536:
                 raise ValueError('Invalid manifest file')
             data = json.loads(manifest.read_text(encoding='utf-8'))
-            if not isinstance(data, dict):
-                raise ValueError('Invalid manifest object')
-            spec = normalize_repository({'url': data.get('url'),
-                'ref': data.get('requested_ref'), 'directory': data.get('directory'),
-                'transport': data.get('transport')})
-            commit = data.get('commit')
-            if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit):
-                raise ValueError('Invalid source commit')
-        except (OSError, UnicodeError, ValueError, TypeError):
+            response['repository'] = _repository_record(data)
+        except (OSError, UnicodeError, ValueError, TypeError, RepositoryError):
             error('INVALID_REPOSITORY_MANIFEST', 'The saved repository manifest is invalid', 422)
-        response['repository'] = {'url': spec['url'], 'requested_ref': spec['ref'],
-            'commit': commit, 'directory': spec['directory'], 'transport': spec['transport']}
         return response
