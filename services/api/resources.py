@@ -223,7 +223,17 @@ def reindex(ident:str):
             s.add(SourcePassage(project_id=r.project_id,title=r.title,
                                 data={'paper_id':r.id,**passage},status='available'))
         keys, _ = _library_citation_keys(_library_key_inputs(s, pid))
-        data = {**r.data, 'passages': passages, 'reading_scope': 'fulltext'}
+        has_text = any(
+            isinstance(passage, dict) and isinstance(passage.get('text'), str) and bool(passage['text'].strip())
+            for passage in passages
+        )
+        data = {
+            **r.data,
+            'passages': passages,
+            'reading_scope': 'fulltext' if has_text else 'metadata/abstract',
+        }
+        if 'read_scope' in r.data:
+            data['read_scope'] = 'full_text' if has_text else 'metadata/abstract'
         r.data = _library_data(data, r.title, keys[r.id])
         r.revision+=1; touch_dependents(s,r.project_id,ident); return asdict(r)
 @router.post('/api/research/ideas')

@@ -45,6 +45,14 @@ def pdf_bytes(text):
     return output.getvalue()
 
 
+def image_only_pdf_bytes():
+    from PIL import Image
+
+    output = io.BytesIO()
+    Image.new("RGB", (16, 16), "white").save(output, format="PDF")
+    return output.getvalue()
+
+
 def ok(response, status=200):
     assert response.status_code == status, f"{response.status_code}: {response.text[:4000]}"
     return response.json()
@@ -363,8 +371,10 @@ def case_library_reindex_replaces_passage_rows(client, app):
             ]
 
         monkeypatch.setattr(sources, "extract_pdf", lambda _path: [])
-        ok(client.post(endpoint + "/reindex"))
+        empty_reindexed = ok(client.post(endpoint + "/reindex"))
         assert ok(client.get(endpoint + "/passages")) == []
+        assert empty_reindexed["data"]["reading_scope"] == "metadata/abstract"
+        assert "read_scope" not in empty_reindexed["data"]
     finally:
         monkeypatch.undo()
 
@@ -396,7 +406,7 @@ def case_library_pdf_upload_invalidates_replaced_source(client, app):
     source = ok(client.post("/api/library/import", json={
         "project_id": project["id"],
         "paper": {"title": "Replacement source", "pdf_path": first_absolute_path,
-                  "fulltext_path": other_absolute_path},
+                  "fulltext_path": other_absolute_path, "read_scope": "full_text"},
     }))
     unrelated = ok(client.post("/api/library/import", json={
         "project_id": project["id"],
@@ -452,6 +462,9 @@ def case_library_pdf_upload_invalidates_replaced_source(client, app):
     assert ok(client.get(unrelated_endpoint + "/passages")) == []
     assert [row["data"]["text"] for row in ok(
         client.get(other_project_endpoint + "/passages"))] == ["OTHER PROJECT SENTINEL"]
+    source_after_unrelated = ok(client.get(source_endpoint))
+    assert source_after_unrelated["data"]["read_scope"] == "full_text"
+    assert source_after_unrelated["data"]["reading_scope"] == "fulltext"
     with Session() as session:
         after_inactive = session.get(SourcePaper, source["id"])
         unrelated_after = session.get(SourcePaper, unrelated["id"])
@@ -469,6 +482,9 @@ def case_library_pdf_upload_invalidates_replaced_source(client, app):
     assert replacement.status_code == 200, replacement.text
     assert ok(client.get(source_endpoint + "/passages")) == []
     assert ok(client.get(unrelated_endpoint + "/passages")) == []
+    replaced_source = ok(client.get(source_endpoint))
+    assert replaced_source["data"]["read_scope"] == "metadata/abstract"
+    assert replaced_source["data"]["reading_scope"] == "metadata/abstract"
     with Session() as session:
         after = session.get(SourcePaper, source["id"])
         unrelated_after = session.get(SourcePaper, unrelated["id"])
@@ -484,6 +500,9 @@ def case_library_pdf_upload_invalidates_replaced_source(client, app):
     assert [row["data"]["text"] for row in ok(client.get(source_endpoint + "/passages"))] == [
         "NEW PDF SENTINEL"
     ]
+    reindexed_source = ok(client.get(source_endpoint))
+    assert reindexed_source["data"]["read_scope"] == "full_text"
+    assert reindexed_source["data"]["reading_scope"] == "fulltext"
     with Session() as session:
         current_revision = session.get(SourcePaper, source["id"]).revision
         assert current_revision == source_revision + 2
@@ -509,6 +528,42 @@ def case_library_pdf_upload_invalidates_replaced_source(client, app):
     ]
     with Session() as session:
         assert session.get(SourcePaper, source["id"]).revision == current_revision
+
+    scan_pdf = image_only_pdf_bytes()
+    scan_replacement = client.post(
+        upload_endpoint,
+        params={"directory": "library"},
+        files={"file": ("source.pdf", scan_pdf)},
+    )
+    assert scan_replacement.status_code == 200, scan_replacement.text
+    assert ok(client.get(source_endpoint + "/passages")) == []
+    scan_replaced_source = ok(client.get(source_endpoint))
+    assert scan_replaced_source["data"]["read_scope"] == "metadata/abstract"
+    assert scan_replaced_source["data"]["reading_scope"] == "metadata/abstract"
+
+    reindexed_scan = ok(client.post(source_endpoint + "/reindex"))
+    assert reindexed_scan["data"]["passages"] == []
+    assert reindexed_scan["data"]["read_scope"] == "metadata/abstract"
+    assert reindexed_scan["data"]["reading_scope"] == "metadata/abstract"
+    assert ok(client.get(source_endpoint + "/passages")) == []
+    scan_source_after_reindex = ok(client.get(source_endpoint))
+    assert scan_source_after_reindex["data"]["read_scope"] == "metadata/abstract"
+    assert scan_source_after_reindex["data"]["reading_scope"] == "metadata/abstract"
+    with Session() as session:
+        scan_after = session.get(SourcePaper, source["id"])
+        assert scan_after.revision == current_revision + 2
+        assert scan_after.data["passages"] == []
+        rows = list(session.scalars(select(SourcePassage).where(
+            SourcePassage.project_id == project["id"]
+        )))
+        assert [row.data["text"] for row in rows if row.data.get("paper_id") == source["id"]] == []
+
+    from research.literature.agent_tools import read_source
+    agent_view = read_source(project["id"], source["id"])
+    assert agent_view["read_scope"] == "metadata/abstract"
+    assert agent_view["reading_scope"] == "metadata/abstract"
+    assert agent_view["passages"] == []
+    assert agent_view["total"] == 0
 
 
 def case_library_compare_validates_source_ids(client, app):

@@ -185,6 +185,8 @@ def _invalidate_library_sources_for_file(s, project_id, path, *, include_descend
         updated={**data,'passages':[]}
         if updated.get('reading_scope')=='fulltext':
             updated['reading_scope']='metadata/abstract'
+        if updated.get('read_scope')=='full_text':
+            updated['read_scope']='metadata/abstract'
         source.data=updated
         source.revision+=1
         touch_dependents(s,project_id,source.id)
