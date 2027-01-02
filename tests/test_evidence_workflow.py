@@ -160,6 +160,33 @@ def test_edits_change_artifacts_without_locking_and_stale_macro_is_detected(tmp_
         generate_paper(None, out, evidence=evidence, draft=authored_draft())
 
 
+def test_edited_metrics_artifact_cannot_masquerade_as_execution_evidence(tmp_path):
+    import types
+    from types import SimpleNamespace
+
+    try:
+        import fcntl  # noqa: F401
+    except ModuleNotFoundError:
+        fcntl = types.ModuleType('fcntl')
+        fcntl.LOCK_SH, fcntl.LOCK_EX, fcntl.LOCK_NB = 1, 2, 4
+        fcntl.flock = lambda *args: None
+        sys.modules['fcntl'] = fcntl
+    from services.worker.execute import statistical_run_evidence
+
+    output = tmp_path / 'measured-run'
+    output.mkdir()
+    (output / 'metrics.json').write_text(json.dumps({'score': 1}))
+    run = SimpleNamespace(id='measured-run', status='completed', output_path='measured-run',
+                          config={}, resource={}, metrics={'score': 1})
+    evidence = statistical_run_evidence(tmp_path, [run])
+    assert evidence['metrics'][0]['value'] == 1
+    assert evidence['metrics'][0]['evidence_label'] == 'MEASURED'
+
+    (output / 'metrics.json').write_text(json.dumps({'score': 99}))
+    with pytest.raises(ValueError, match='metrics artifact.*execution receipt.*rerun'):
+        statistical_run_evidence(tmp_path, [run])
+
+
 def test_defensive_review_changes_only_matched_spans():
     text = 'Measured error decreased. It may potentially improve resolution. More research is needed.'
     review = review_defensive_writing(text)
