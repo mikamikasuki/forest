@@ -211,6 +211,36 @@ def test_required_table_label_cannot_mask_a_toy_comparison(tmp_path):
         validate_draft(draft, prepared)
 
 
+def test_render_report_selection_without_caption_companion_reaches_statistical_review(tmp_path):
+    from research.figures.statistical import render_statistical_plot
+    from research.paper.statistical_narrative import review_statistical_explanations
+
+    evidence = measured_evidence(tmp_path)
+    output = tmp_path / 'plot'
+    render_statistical_plot(output, plot_data(evidence), {'metric': 'absolute_error'}, 'line')
+    report = json.loads((output / 'figure_report.json').read_text(encoding='utf-8'))
+    assert len(report['selected_record_ids']) == 18
+    figure = {'id': 'curve', 'run_id': evidence['runs'][0]['id'],
+              'source_run_ids': [run['id'] for run in evidence['runs']],
+              'directory': str(output), 'path': 'figure.pdf', 'caption': 'Measured error curve.',
+              'artifacts': {'report': 'figure_report.json'}}
+    bundled = collect_evidence(evidence['runs'], figures=[figure])
+    admitted = bundled['figures'][0]
+    assert 'caption_context' not in admitted
+    assert admitted['render_metadata']['selected_record_ids'] == report['selected_record_ids']
+    draft = {'title': 'Quadrature error', 'abstract': 'The measured error curve is recorded.',
+             'conclusion': 'The measured curve distinguishes the sampling methods.',
+             'sections': [{'title': 'Results', 'role': 'results', 'blocks': [
+                 {'type': 'figure', 'label': 'fig:curve', 'figure_id': 'curve',
+                  'caption': 'Measured absolute-error curve.'}]}]}
+    with pytest.raises(ValueError, match='semantic-review provider'):
+        review_statistical_explanations(None, bundled, draft)
+    report['selected_record_ids'] = ['not-a-bundle-record']
+    (output / 'figure_report.json').write_text(json.dumps(report), encoding='utf-8')
+    with pytest.raises(ValueError, match='selected record'):
+        collect_evidence(evidence['runs'], figures=[figure])
+
+
 def test_many_facets_are_paginated_without_losing_measurements(tmp_path):
     from research.analysis.presentation import attach_statistical_evidence
     from research.paper.evidence import _numbers
