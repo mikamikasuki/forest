@@ -421,6 +421,40 @@ def test_wait_rejects_response_that_is_not_the_requested_run(response):
     assert len(scenario.calls) == 1
 
 
+@pytest.mark.parametrize("response", [
+    {"id": "r1"}, {"id": "r1", "status": None}, {"id": "r1", "status": 1},
+    {"id": "r1", "status": False}, {"id": "r1", "status": []},
+    {"id": "r1", "status": {}},
+])
+@pytest.mark.parametrize("submit", [False, True])
+def test_wait_rejects_missing_or_nonstring_status(monkeypatch, response, submit):
+    monkeypatch.setattr(cli.time, "sleep", lambda _: pytest.fail("Invalid status must not poll again"))
+    scenario = HTTPScenario(lambda call: {"id": "r1"} if call["method"] == "POST" else response)
+    args = ["node", "run", "n1", "--wait"] if submit else ["run", "wait", "r1"]
+    with pytest.raises(CliError) as error:
+        scenario.execute(["--json", *args])
+    assert error.value.code == "INVALID_RESPONSE" and error.value.exit_code == 1
+    assert [c["method"] for c in scenario.calls] == (["POST", "GET"] if submit else ["GET"])
+
+
+def test_wait_keeps_string_status_forward_compatibility(monkeypatch, capsys):
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    responses = iter([{"id": "r1", "status": "future_state"}, {"id": "r1", "status": "completed"}])
+    scenario = HTTPScenario(lambda call: next(responses))
+    assert scenario.execute(["--json", "run", "wait", "r1"]) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "completed"
+    assert [call["method"] for call in scenario.calls] == ["GET", "GET"]
+
+
+def test_wait_late_invalid_status_still_times_out(monkeypatch, capsys):
+    clock = iter([0, 0, 1])
+    monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock))
+    scenario = HTTPScenario(lambda call: {"id": "r1", "status": []})
+    assert scenario.execute(["--json", "run", "wait", "r1", "--timeout", ".5"]) == 6
+    assert json.loads(capsys.readouterr().out)["outcome"] == "wait_timeout"
+    assert len(scenario.calls) == 1
+
+
 def test_wait_http_timeout_reports_observation_timeout(monkeypatch, capsys):
     clock = iter([0.0, 0.1, 0.5])
     monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock))

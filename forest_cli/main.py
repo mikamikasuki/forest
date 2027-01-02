@@ -375,8 +375,10 @@ def wait_runs(client, ids, *, interval=1.0, timeout=None):
                 break
             if not isinstance(run, dict) or run.get("id") != rid:
                 raise CliError("The service did not return the requested run.", code="INVALID_RESPONSE")
-            states[rid] = run
             status = run.get("status")
+            if not isinstance(status, str):
+                raise CliError("The service returned an invalid run status.", code="INVALID_RESPONSE")
+            states[rid] = run
             if status in SUCCESS or status in STOPPED: pending.remove(rid)
         # An observed failure is conclusive even if polling another run reached the deadline.
         if any(r.get("status") in STOPPED for r in states.values()):
