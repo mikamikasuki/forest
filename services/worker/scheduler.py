@@ -225,7 +225,7 @@ def reserve_project_time(s, project, run):
         return True, 0.0
     cap = float(cap)
     runs = list(s.scalars(select(TaskRun).where(TaskRun.project_id == project.id)))
-    used = sum(_elapsed_seconds_at(item, current) for item in runs)
+    used = settled_project_elapsed(s, project.id) + sum(_elapsed_seconds_at(item, current) for item in runs)
     reserved = sum(_time_budget_reservation_remaining(item, current) for item in runs if item.id != run.id)
     remaining = max(0.0, cap - used - reserved)
     resource = {**(run.resource or {}), 'elapsed_seconds': _elapsed_seconds_at(run, current)}
@@ -315,7 +315,7 @@ def enqueue(s, project_id, kind, config, request_id=None, node=None, dependencie
     deferred_reservation = bool(defer_time_budget_reservation or pending_dependency)
     runs = list(s.scalars(select(TaskRun).where(TaskRun.project_id == project_id)))
     current = datetime.now(timezone.utc)
-    used = sum(_elapsed_seconds_at(r, current) for r in runs)
+    used = settled_project_elapsed(s, project_id) + sum(_elapsed_seconds_at(r, current) for r in runs)
     remaining = None
     if budget.get('seconds') is not None:
         reserved = sum(_time_budget_reservation_remaining(r, current) for r in runs)

@@ -115,7 +115,7 @@ def project_usage(ident:str):
             providers.append({'id':provider.id,'name':provider.name,'scope':'all_projects',
                 'allow_paid':provider.allow_paid,'limit_usd':provider_limit,
                 **cost_summary(provider_rows, provider_limit, unpriced=provider.kind=='codex_cli')})
-        elapsed=sum(float(run.resource.get('elapsed_seconds',0)) for run in runs)
+        elapsed=settled_project_elapsed(s,ident)+sum(float(run.resource.get('elapsed_seconds',0)) for run in runs)
         return {'project_id':ident,'allow_paid':bool(project.budget.get('allow_paid',False)),
             'limits':project.budget,**cost_summary(rows, limit),'uncertain_requests':sum(row.status=='uncertain' for row in rows),
             'run_count':len(runs),'elapsed_seconds':elapsed,'providers':providers,

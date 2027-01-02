@@ -604,6 +604,7 @@ def cleanup(body:dict=Body(...)):
                     for run_id in dependencies
                 }
                 removed_paths = {}
+                settled_elapsed = 0.0
                 for run in s.scalars(select(TaskRun).where(TaskRun.project_id==project_id,
                         TaskRun.finished_at<cutoff,TaskRun.status.in_(TERMINAL)).with_for_update()):
                     if run.id in pinned_run_ids:
@@ -632,8 +633,11 @@ def cleanup(body:dict=Body(...)):
                         ObservationScope.object_id==run.id,
                         ObservationScope.kind.in_(('run_output','run_workspace','remote_workspace'))))
                     close_unconsumed(s,run)
+                    settled_elapsed += _elapsed_seconds_at(run)
                     removed_paths[run.id] = run.output_path.rstrip('/')
                     touch_dependents(s,project_id,run.id,removed_file_tree=removed_file_tree); s.delete(run); removed+=1
+                if settled_elapsed:
+                    add_settled_project_elapsed(s,project_id,settled_elapsed)
                 if removed_paths:
                     _invalidate_cleaned_run_results(s, project, removed_paths)
             if body.get('clear_edit_history'):
