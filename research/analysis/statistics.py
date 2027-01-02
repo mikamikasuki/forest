@@ -90,12 +90,18 @@ def paired_comparison(frame, candidate, baseline, samples=1000, seed=0, confiden
 def analyze(predictions_path, output_dir, config=None):
     source_directory = Path(predictions_path).parent
     stored_config = json.loads((source_directory / "config.json").read_text()) if (source_directory / "config.json").is_file() else {}
-    config = {**stored_config, **(config or {})}
+    requested_config = dict(config or {})
+    config = {**stored_config, **requested_config}
+    config.pop("protocol_version_override", None)
     ece_bins = _validate_ece_bins(config.get("ece_bins", 10))
     stored_protocol_two = stored_config.get("protocol_version") == 2
     protocol_two = stored_protocol_two or config.get("protocol_version") == 2
     if stored_protocol_two:
-        # The stored execution grid cannot be narrowed or expanded by reanalysis options.
+        # The stored execution grid and protocol rules cannot be changed by reanalysis options.
+        stored_protocol_version = stored_config.get("protocol_version")
+        if "protocol_version" in requested_config and requested_config.get("protocol_version") != stored_protocol_version:
+            config["protocol_version_override"] = requested_config.get("protocol_version")
+        config["protocol_version"] = stored_protocol_version
         for key in ("datasets", "seeds"):
             if key in stored_config:
                 config[key] = stored_config[key]
