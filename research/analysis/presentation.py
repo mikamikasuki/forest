@@ -730,6 +730,7 @@ def _summary_records(summaries, records, definitions, observations):
 
 def _coverage(protocols, observations, records):
     design = defaultdict(list)
+    keys = defaultdict(set)
     declared = False
     for _, protocol, _, _ in protocols:
         supplied = protocol.get('design', {})
@@ -743,7 +744,9 @@ def _coverage(protocols, observations, records):
             if not isinstance(values, list) or not values:
                 raise ValueError(f'Design {axis} must be a nonempty array')
             for value in values:
-                if _canonical(value) not in {_canonical(item) for item in design[axis]}:
+                key = _canonical(value)
+                if key not in keys[axis]:
+                    keys[axis].add(key)
                     design[axis].append(value)
     if not records:
         return {'complete': False, 'design_declared': declared, 'expected_count': 0,
@@ -760,25 +763,36 @@ def _coverage(protocols, observations, records):
         expected[_key(identity)] = identity
     missing = [{'level': 'record', **value} for key, value in expected.items() if key not in observed]
     unexpected = [{'level': 'record', **value} for key, value in observed.items() if key not in expected]
-    observed_units = {_key(row) + _key(row, ('seed', 'unit_id')) for row in observations}
-    # Only a declared unit/seed grid establishes observation-level completeness.
-    unit_grid = bool(design['seeds'] or design['units'])
+    # A null selector projects onto the other axis. Index only the
+    # projections requested by this design, including mixed null grids.
+    seeds, units = design['seeds'], design['units']
+    unit_grid = bool(seeds or units)
     if unit_grid:
-        expected_units = set()
-        for identity in expected.values():
-            for seed, unit in product(design['seeds'] or [None], design['units'] or [None]):
-                if seed is None and design['units']:
-                    # Unit coverage may include multiple supplied seeds; ignore seed.
-                    present = any(_key(row) == _key(identity) and _canonical(row['unit_id']) == _canonical(unit) for row in observations)
-                elif unit is None and design['seeds']:
-                    present = any(_key(row) == _key(identity) and _canonical(row['seed']) == _canonical(seed) for row in observations)
+        by_unit = bool(units) and (not seeds or None in seeds)
+        by_seed = bool(seeds) and (not units or None in units)
+        pairs, seed_keys, unit_keys = set(), set(), set()
+        for row in observations:
+            key = _key(row)
+            seed_key, unit_key = _key(row, ('seed', 'unit_id'))
+            if by_unit:
+                unit_keys.add((key, unit_key))
+            if by_seed:
+                seed_keys.add((key, seed_key))
+            if seeds and units:
+                pairs.add((key, seed_key, unit_key))
+        for key, identity in expected.items():
+            for seed, unit in product(seeds or [None], units or [None]):
+                if seed is None and units:
+                    present = (key, _canonical(unit)) in unit_keys
+                elif unit is None and seeds:
+                    present = (key, _canonical(seed)) in seed_keys
                 else:
-                    present = _key(identity) + (_canonical(seed), _canonical(unit)) in observed_units
-                expected_units.add(_key(identity) + (_canonical(seed), _canonical(unit)))
+                    present = (key, _canonical(seed), _canonical(unit)) in pairs
                 if not present:
                     missing.append({'level': 'observation', **identity, 'seed': seed, 'unit_id': unit})
         for row in observations:
-            if (design['seeds'] and _canonical(row['seed']) not in {_canonical(value) for value in design['seeds']}) or (design['units'] and _canonical(row['unit_id']) not in {_canonical(value) for value in design['units']}):
+            if ((seeds and _canonical(row['seed']) not in keys['seeds']) or
+                    (units and _canonical(row['unit_id']) not in keys['units'])):
                 unexpected.append({'level': 'observation', **_identity(row), 'seed': row['seed'], 'unit_id': row['unit_id']})
     return {'complete': not missing and not unexpected, 'design_declared': declared,
             'expected_count': len(expected), 'observed_count': len(observed),
