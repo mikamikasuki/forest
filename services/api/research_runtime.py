@@ -221,7 +221,8 @@ def configure_run(ident:str,body:dict=Body(...)):
         blocked={'provider_snapshot','execution_attempt','resolved_inputs','project_goal','_repository_source',
                  '_verification_binding','_verification_contract','_verification_sources',
                  'verification_result','verification_status','analysis_snapshot','analysis_intent',
-                 'analysis_scope','analysis_node_id','analysis_branch_id','analysis_project_revision'}
+                 'analysis_scope','analysis_node_id','analysis_branch_id','analysis_project_revision',
+                 'evaluation_context'}
         if blocked & body.keys(): error('INVALID_CONFIGURATION','Execution identity fields are managed by the runner',422)
         if run.kind=='research_analysis' and set(body)-{'budget','agent_budget','timeout','priority'}:
             error('ANALYSIS_INTENT_BOUND','Submit a new analysis to change its question, scope, literature or model selection',409)
@@ -270,7 +271,42 @@ def configure_run(ident:str,body:dict=Body(...)):
             resource={**run.resource,'verification_status':'unverified'}
             resource.pop('verification_receipt',None)
             run.resource=resource
-        run.config={**run.config,**body}
+        merged_config={**run.config,**body}
+        if 'evaluation_protocol_version_id' in body and body['evaluation_protocol_version_id']!=run.config.get('evaluation_protocol_version_id'):
+            if run.started_at or run.config.get('execution_attempt') or run.status=='completed':
+                error('PROTOCOL_BOUND','Started runs retain their evaluation protocol binding; enqueue a new run to change protocol',409)
+            from services.research_evolution.service import bind_evaluation_context,_evaluation_scope,_scopes_overlap
+            from services.research_evolution.models import EvaluationProtocolVersion
+            new_version_id=body['evaluation_protocol_version_id']
+            if new_version_id:
+                new_row=s.get(EvaluationProtocolVersion,new_version_id)
+                if new_row is None or new_row.project_id!=project_id:
+                    error('INVALID_PROTOCOL','Evaluation protocol version belongs to another project or is missing',422)
+                new_scope=_evaluation_scope(new_row.definition)
+                old_version_id=run.config.get('evaluation_protocol_version_id')
+                old_row=s.get(EvaluationProtocolVersion,old_version_id) if old_version_id else None
+                old_scope=_evaluation_scope(old_row.definition) if old_row else None
+                signature=merged_config.get('comparison_signature')
+                declared_scope=None
+                if isinstance(signature,dict):
+                    dataset=signature.get('dataset')
+                    if isinstance(dataset,dict): dataset=dataset.get('id',dataset.get('name'))
+                    split=signature.get('split')
+                    if isinstance(dataset,str) and dataset.strip() and isinstance(split,str) and split.strip():
+                        version=signature.get('dataset_version')
+                        version=str(version).strip().casefold() if isinstance(version,str) or type(version) is int else ''
+                        declared_scope=(dataset.strip().casefold(),split.strip().casefold(),version or None)
+                reference_scope=old_scope or declared_scope
+                if reference_scope is not None and new_scope is not None and not _scopes_overlap(reference_scope,new_scope):
+                    error('PROTOCOL_SCOPE_CONFLICT','Evaluation protocol scope conflicts with this run; enqueue a new run to change the scientific scope',409)
+                merged_config=bind_evaluation_context(s,project,merged_config)
+            else:
+                merged_config.pop('evaluation_context',None)
+                comparison=merged_config.get('comparison_signature')
+                if isinstance(comparison,dict):
+                    comparison={k:v for k,v in comparison.items() if k!='evaluation_protocol'}
+                    merged_config['comparison_signature']=comparison
+        run.config=merged_config
         emit(s,run.project_id,'run_changed',{'run_id':ident,'status':run.status,'configuration_updated':True})
         return {'run_id':ident,'config':{k:v for k,v in run.config.items() if k not in ('provider_snapshot','env')}}
 

@@ -2346,6 +2346,58 @@ def case_evaluation_feedback_follows_declared_scope(client, app):
     assert historical[distinct["id"]]["feedback_run_ids"] == []
 
 
+def case_queued_protocol_configuration_rebuilds_bound_context(client, app):
+    project = create(client)
+    path = f"/api/projects/{project['id']}/evaluation-protocols"
+    selection = {"dataset": "D", "dataset_version": "v1", "split": "test"}
+
+    def protocol(definition, classification="independent_confirmation"):
+        return ok(client.post(path, json={
+            "definition": definition, "classification": classification,
+        }))
+
+    fixed = protocol(selection)
+    same_scope = protocol(selection, classification="adaptive")
+    other_scope = protocol({**selection, "dataset": "OTHER"})
+    node = add_node(client, project, config={
+        "kind": "command", "command": [sys.executable, "-c", "print('fixture')"],
+        "evaluation_protocol_version_id": fixed["id"],
+        "comparison_signature": {
+            "dataset": "D", "dataset_version": "v1", "split": "test",
+            "metric": "score", "statistical_unit": "item", "budget": {"evaluations": 1},
+        },
+    })
+    queued = ok(client.post(f"/api/nodes/{node['id']}/run", json={"scope": "single"}))
+
+    rejected = client.patch(f"/api/runs/{queued['id']}/configuration", json={
+        "evaluation_context": {"classification": "adaptive"},
+    })
+    assert rejected.status_code == 422
+    assert rejected.json()["detail"]["code"] == "INVALID_CONFIGURATION"
+
+    conflict = client.patch(f"/api/runs/{queued['id']}/configuration", json={
+        "evaluation_protocol_version_id": other_scope["id"],
+    })
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["code"] == "PROTOCOL_SCOPE_CONFLICT"
+    saved = ok(client.get(f"/api/runs/{queued['id']}"))
+    assert saved["config"]["evaluation_protocol_version_id"] == fixed["id"]
+    assert saved["config"]["evaluation_context"]["protocol_version_id"] == fixed["id"]
+
+    updated = ok(client.patch(f"/api/runs/{queued['id']}/configuration", json={
+        "evaluation_protocol_version_id": same_scope["id"],
+    }))
+    assert updated["config"]["evaluation_protocol_version_id"] == same_scope["id"]
+    context = updated["config"]["evaluation_context"]
+    assert context["protocol_version_id"] == same_scope["id"]
+    assert context["protocol_id"] == same_scope["protocol_id"]
+    assert context["protocol_revision"] == same_scope["revision"]
+    assert context["classification"] == "adaptive"
+    signature = updated["config"]["comparison_signature"]["evaluation_protocol"]
+    assert signature["id"] == same_scope["protocol_id"]
+    assert signature["revision"] == same_scope["revision"]
+
+
 def case_incomplete_evaluation_scope_cannot_confirm(client, app):
     project = create(client)
     path = f"/api/projects/{project['id']}/evaluation-protocols"
