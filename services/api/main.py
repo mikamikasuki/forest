@@ -234,7 +234,7 @@ def duplicate_project(ident:str):
         papers=[asdict(r) for r in s.scalars(select(PaperDocument).where(PaperDocument.project_id==p.id))]
         runs=[asdict(r) for r in s.scalars(select(TaskRun).where(TaskRun.project_id==p.id))]
         from services.interventions.history import export_history,history_ids,import_history,historical_resource
-        history=export_history(s,p.id)
+        history=export_history(s,p.id,runs,include_tool_payloads=True)
         from services.research_evolution.history import export_evolution,evolution_ids,import_evolution
         from services.interventions.origin_history import export_origins,import_origins,relocate_permission_config
         evolution=export_evolution(s,p.id)

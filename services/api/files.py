@@ -652,7 +652,7 @@ def project_export(s,p,selection=None):
     payload={'format':'forest-project-v1',**_without_task_environment({'project':project,'graph':graph}),
              'resources':resources,'papers':papers,'runs':_without_task_environment(runs),
              'workspace_origins':export_origins(root),'workspace_origin_root':str(root.resolve()),
-             **_without_task_environment(export_history(s,p.id)),**export_evolution(s,p.id)}
+             **_without_task_environment(export_history(s,p.id,runs)),**export_evolution(s,p.id)}
     # Full backups need the ancestor files referenced by the exported graph.
     # Keep path-filtered exports and other hidden workspace content unchanged.
     bases=_branch_merge_base_paths(graph) if not selection else set()
